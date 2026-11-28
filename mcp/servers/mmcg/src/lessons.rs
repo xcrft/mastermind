@@ -546,7 +546,7 @@ fn today_ymd() -> String {
 ///
 /// Howard Hinnant's civil-calendar algorithm (public domain). Avoids a date
 /// crate (`time` / `chrono`) for a single format call.
-fn ymd_from_unix(secs: u64) -> String {
+pub(crate) fn ymd_from_unix(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

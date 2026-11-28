@@ -169,10 +169,17 @@ fn walk(
                 if name.is_none() || !(has_body || opaque) {
                     continue;
                 }
+                // `enum class Hue : int;` before `enum class Hue : int { }` in
+                // the same file is one enum, so the definition is its row.
+                if opaque && file_defines_enum(&child, source, name.as_deref().unwrap()) {
+                    continue;
+                }
+                // An opaque enum keeps its `;`, which is how a row tells it
+                // from a definition when another file defines the enum.
                 let signature = if has_body {
                     signature_until_body(&child, source)
                 } else {
-                    node_text(&child, source).map(|text| text.trim().to_string())
+                    node_text(&child, source).map(|text| format!("{};", text.trim()))
                 };
                 push_def_with_decorators(
                     pending,
@@ -445,6 +452,58 @@ fn leaf_and_path(node: &Node, source: &[u8]) -> Option<(String, Option<String>, 
         }
         _ => None,
     }
+}
+
+/// Whether the file that holds the opaque enum `declaration` also defines
+/// that enum with a body, in the same scope or out of line as `S::E`.
+fn file_defines_enum(declaration: &Node, source: &[u8], name: &str) -> bool {
+    let key = enum_key(declaration, source, name);
+    let mut root = *declaration;
+    while let Some(parent) = root.parent() {
+        root = parent;
+    }
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "enum_specifier" && node.child_by_field_name("body").is_some() {
+            if let Some(defined) = name_field(&node, source) {
+                if enum_key(&node, source, defined) == key {
+                    return true;
+                }
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return false;
+            }
+        }
+    }
+}
+
+/// `name` qualified by the namespaces and classes around `node`. An
+/// anonymous namespace or class is a scope of its own, so an enum inside one
+/// is not the enum of the same name outside it.
+fn enum_key(node: &Node, source: &[u8], name: &str) -> String {
+    let mut scopes = Vec::new();
+    let mut current = node.parent();
+    while let Some(scope) = current {
+        if matches!(
+            scope.kind(),
+            "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier"
+        ) {
+            scopes.push(name_field(&scope, source).unwrap_or("(anonymous)"));
+        }
+        current = scope.parent();
+    }
+    scopes.reverse();
+    scopes.push(name);
+    scopes.join("::")
 }
 
 /// `enum class` or `enum struct`.
@@ -875,9 +934,9 @@ mod tests {
         assert_eq!(
             enums,
             vec![
-                ("Tone", 1, Some("enum class Tone : int")),
-                ("Level", 2, Some("enum Level : unsigned char")),
-                ("Mode", 3, Some("enum struct Mode")),
+                ("Tone", 1, Some("enum class Tone : int;")),
+                ("Level", 2, Some("enum Level : unsigned char;")),
+                ("Mode", 3, Some("enum struct Mode;")),
                 ("Color", 7, Some("enum Color")),
             ]
         );
@@ -885,6 +944,60 @@ mod tests {
             .symbols
             .iter()
             .any(|s| s.name == "Color" && s.kind == "type"));
+    }
+
+    #[test]
+    fn an_opaque_enum_defined_in_the_same_file_is_one_row() {
+        let path = common::write_tmp(
+            "cpp",
+            "hue.cpp",
+            "enum class Hue : int;\n\
+             namespace paint {\n\
+             enum struct Hue;\n\
+             struct Brush { enum Tip : char; };\n\
+             enum struct Hue { Red };\n\
+             }\n\
+             enum paint::Brush::Tip : char { Round };\n\
+             enum class Hue : int { Red, Green };\n\
+             enum class Shade : int;\n",
+        );
+        let root = path.parent().unwrap();
+        let pending = parse_one(&path, root, &CppExtractor).unwrap();
+        let enums: Vec<(&str, u32)> = pending
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "enum")
+            .map(|s| (s.name.as_str(), s.line_start))
+            .collect();
+        assert_eq!(
+            enums,
+            vec![
+                ("Hue", 5),
+                ("paint::Brush::Tip", 7),
+                ("Hue", 8),
+                ("Shade", 9)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_opaque_enum_in_an_anonymous_namespace_is_not_the_outer_enum() {
+        let path = common::write_tmp(
+            "cpp",
+            "hidden.cpp",
+            "namespace { enum class Hidden : int; }\n\
+             enum class Hidden : int { Visible };\n\
+             namespace { enum class Inner : int; enum class Inner : int { A }; }\n",
+        );
+        let root = path.parent().unwrap();
+        let pending = parse_one(&path, root, &CppExtractor).unwrap();
+        let enums: Vec<(&str, u32)> = pending
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "enum")
+            .map(|s| (s.name.as_str(), s.line_start))
+            .collect();
+        assert_eq!(enums, vec![("Hidden", 1), ("Hidden", 2), ("Inner", 3)]);
     }
 
     #[test]

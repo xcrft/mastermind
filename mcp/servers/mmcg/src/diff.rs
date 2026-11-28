@@ -502,6 +502,27 @@ fn symbols_changed_since_worktree(
     .map_err(|error| worktree_scope_error(git_ref, error))
 }
 
+fn without_left_out_opaque_enums(
+    store: &Store,
+    path: &str,
+    mut symbols: Vec<crate::store::PendingSymbol>,
+) -> rusqlite::Result<Vec<crate::store::PendingSymbol>> {
+    let keys = crate::opaque_enums::left_out_keys(store, path)?;
+    if keys.is_empty() {
+        return Ok(symbols);
+    }
+    let left_out: std::collections::HashSet<usize> = (0..symbols.len())
+        .filter(|&index| {
+            crate::opaque_enums::is_opaque(
+                &symbols[index].kind,
+                symbols[index].signature.as_deref(),
+            ) && keys.contains(&crate::opaque_enums::pending_key(&symbols, index))
+        })
+        .collect();
+    crate::opaque_enums::remove_symbols(&mut symbols, &mut Vec::new(), &mut Vec::new(), &left_out);
+    Ok(symbols)
+}
+
 pub(crate) fn worktree_scope_error(git_ref: &str, error: WorkingTreeDiffError) -> DiffError {
     match error {
         WorkingTreeDiffError::InvalidRef => DiffError::GitRefMissing(git_ref.to_string()),
@@ -754,7 +775,10 @@ pub(crate) fn symbols_changed_in_worktree_with_task(
         let old_blob = old_blobs.get(rel).and_then(|v| v.as_deref());
         let old_symbols = match (old_blob, extractor_for_path(Path::new(rel))) {
             (Some(bytes), Some(extractor)) => match parse_blob(rel, bytes, 0, extractor.as_ref()) {
-                Ok(parsed) => parsed.symbols,
+                // The index left out opaque enums that another file
+                // defines, so the old version leaves them out too.
+                Ok(parsed) => without_left_out_opaque_enums(store, rel, parsed.symbols)
+                    .map_err(|_| WorkingTreeDiffError::IndexStale)?,
                 // A binary or oversized baseline has no symbols, as the
                 // indexer gives the same file.
                 Err(crate::indexer::IndexError::Skipped(_)) => Vec::new(),
@@ -1321,6 +1345,30 @@ mod tests {
             )
             .unwrap();
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_header_edit_does_not_report_an_opaque_enum_defined_elsewhere_as_removed() {
+        let dir = init_repo("opaque_enum_diff");
+        write(&dir, "tone.hpp", "enum class Tone : int;\n");
+        write(&dir, "tone.cpp", "enum class Tone : int { Warm };\n");
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-q", "-m", "baseline"]);
+        write(&dir, "tone.hpp", "// palette\nenum class Tone : int;\n");
+        let database = tempfile::tempdir().unwrap();
+        let mut store = Store::open(database.path().join("graph.db")).unwrap();
+        crate::indexer::Indexer::new(&dir)
+            .index_all(&mut store, false)
+            .unwrap();
+        let changed = symbols_changed_in_worktree(&store, &dir, "HEAD").unwrap();
+        assert_eq!(changed.diff.files_in_diff, vec!["tone.hpp"]);
+        assert!(
+            changed.diff.removed.is_empty(),
+            "{:?}",
+            changed.diff.removed
+        );
+        assert!(changed.diff.added.is_empty(), "{:?}", changed.diff.added);
         fs::remove_dir_all(dir).unwrap();
     }
 

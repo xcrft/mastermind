@@ -2791,7 +2791,7 @@ pub struct IndexedCommit {
     pub changed_paths: BTreeSet<String>,
 }
 
-fn meta_value_on(connection: &Connection, key: &str) -> SqlResult<Option<String>> {
+pub(crate) fn meta_value_on(connection: &Connection, key: &str) -> SqlResult<Option<String>> {
     connection
         .query_row(
             "SELECT value FROM meta WHERE key = ?1",
@@ -2953,7 +2953,7 @@ fn note_file_row_write_on(connection: &Connection, path: &str) -> SqlResult<()> 
     write_recorded_commit_on(connection, &recorded)
 }
 
-fn set_meta_on(connection: &Connection, key: &str, value: &str) -> SqlResult<()> {
+pub(crate) fn set_meta_on(connection: &Connection, key: &str, value: &str) -> SqlResult<()> {
     connection.execute(
         "INSERT INTO meta(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -3036,6 +3036,14 @@ pub struct PendingFile {
     pub language: String,
     pub symbols: Vec<PendingSymbol>,
     pub edges: Vec<PendingEdge>,
+}
+
+/// A C/C++ enum row, keyed by its name and the names of its parents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppEnumRow {
+    pub file_path: String,
+    pub key: String,
+    pub signature: Option<String>,
 }
 
 #[derive(Debug)]
@@ -5743,17 +5751,20 @@ impl Store {
         } else {
             Some(PendingConceptCorpus::default())
         };
-        let result = self.commit_file_inner(pending, corpus);
+        let result = self.commit_file_inner(pending, corpus, |_| Ok(()));
         if result.is_err() {
             let _ = self.mark_concept_contract_dirty();
         }
         result
     }
 
-    pub(crate) fn commit_file_with_concepts(
+    /// Commit a parsed file with its concept documents. `also` runs in the
+    /// same transaction, and when it fails the file is not written.
+    pub(crate) fn commit_file_with_concepts_and(
         &mut self,
         pending: PendingFile,
         corpus: PendingConceptCorpus,
+        also: impl FnOnce(&Connection) -> SqlResult<()>,
     ) -> SqlResult<()> {
         if corpus.language_supported != concept_documentation_language_supported(&pending.language)
         {
@@ -5761,7 +5772,7 @@ impl Store {
                 "concept documentation language support mismatch".to_string(),
             ));
         }
-        let result = self.commit_file_inner(pending, Some(corpus));
+        let result = self.commit_file_inner(pending, Some(corpus), also);
         if result.is_err() {
             let _ = self.mark_concept_contract_dirty();
         }
@@ -5772,6 +5783,7 @@ impl Store {
         &mut self,
         pending: PendingFile,
         corpus: Option<PendingConceptCorpus>,
+        also: impl FnOnce(&Connection) -> SqlResult<()>,
     ) -> SqlResult<()> {
         let mut documentation_by_symbol = vec![None; pending.symbols.len()];
         if let Some(corpus) = corpus.as_ref() {
@@ -5901,6 +5913,7 @@ impl Store {
         if restore_production {
             Self::set_production_classification_current(&tx)?;
         }
+        also(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -6348,6 +6361,33 @@ impl Store {
 
     /// All paths currently in the index. The indexer uses this to detect
     /// deletions — paths no longer on disk get purged at the end of an index run.
+    /// Every C/C++ enum row with its name qualified by its parent rows.
+    pub(crate) fn cpp_enum_rows(&self) -> SqlResult<Vec<CppEnumRow>> {
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE chain(enum_id, parent, key) AS (
+                 SELECT id, parent_id, name FROM symbols
+                  WHERE kind = 'enum' AND language = 'cpp'
+                 UNION ALL
+                 SELECT chain.enum_id, symbols.parent_id,
+                        CASE WHEN symbols.name = '<module>' THEN chain.key
+                             ELSE symbols.name || '::' || chain.key END
+                   FROM chain JOIN symbols ON symbols.id = chain.parent
+             )
+             SELECT symbols.file_path, chain.key, symbols.signature
+               FROM chain JOIN symbols ON symbols.id = chain.enum_id
+              WHERE chain.parent IS NULL
+              ORDER BY symbols.file_path, symbols.id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CppEnumRow {
+                file_path: row.get(0)?,
+                key: row.get(1)?,
+                signature: row.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
     pub fn indexed_paths(&self) -> SqlResult<Vec<String>> {
         let mut stmt = self.conn.prepare("SELECT path FROM files ORDER BY path")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;

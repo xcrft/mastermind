@@ -152,11 +152,36 @@ fn rebuild_outdated_extractor_within(
             mmcg::rebuild::RebuildError::BudgetExceeded => OutdatedIndex::RebuildRequired,
             error => OutdatedIndex::Failed(error.to_string()),
         })?;
-    eprintln!(
-        "re-indexed: the index was built by an older extractor, so {} files were indexed again before the answer",
-        rebuilt.map_or(0, |rebuilt| rebuilt.files_indexed)
-    );
-    Ok(true)
+    if let Some(notice) = rebuild_notice(rebuilt) {
+        eprintln!("{notice}");
+    }
+    Ok(rebuilt.is_some())
+}
+
+/// `None` when the copy was already current, as when another process rebuilt
+/// the index first. Nothing was written then, so nothing is reported.
+fn rebuild_notice(rebuilt: Option<mmcg::rebuild::Rebuilt>) -> Option<String> {
+    rebuilt.map(|rebuilt| {
+        format!(
+            "re-indexed: the index was built by an older extractor, so {} files were indexed again before the answer",
+            rebuilt.files_indexed
+        )
+    })
+}
+
+/// A newer extractor or concept contract means a newer mastermind wrote the
+/// index. `impact` then prints the same sentence as `query`, which names the
+/// contract, instead of `schema_incompatible`.
+pub(crate) fn newer_contract_error(index_path: &Path) -> Option<String> {
+    match Store::open_read_only(index_path) {
+        Err(error)
+            if mmcg::store::is_newer_index_error(&error)
+                && error.to_string().contains(" contract ") =>
+        {
+            Some(error.to_string())
+        }
+        _ => None,
+    }
 }
 
 /// `query`, `map` and `repo-map` have no `--root`. The repository they run on
@@ -2772,6 +2797,13 @@ mod outdated_extractor_tests {
         assert!(matches!(error, OutdatedIndex::RebuildRequired), "{error}");
         assert!(error.to_string().starts_with("index_rebuild_required:"));
         assert!(!contract_current(&index));
+    }
+
+    #[test]
+    fn a_rebuild_that_wrote_nothing_prints_no_notice() {
+        assert_eq!(rebuild_notice(None), None);
+        let notice = rebuild_notice(Some(mmcg::rebuild::Rebuilt { files_indexed: 2 })).unwrap();
+        assert!(notice.starts_with("re-indexed:") && notice.contains(" 2 files "));
     }
 
     #[test]

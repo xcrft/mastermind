@@ -89,7 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back in one SQLite transaction only when it is complete. A failed or killed
   rebuild leaves the old index as it was. The rebuild runs under
   `MMCG_QUERY_BUDGET_MS`, as an MCP refresh does, and a rebuild that does not
-  fit exits 1 with `index_rebuild_required`.
+  fit exits 1 with `index_rebuild_required`. `impact` on an index with a newer
+  extractor or concept contract prints the sentence `query` prints, which names
+  the contract, instead of `schema_incompatible`.
 
 ## [5.0.0] - 2026-11-27
 

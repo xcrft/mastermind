@@ -234,7 +234,7 @@ for a source that differs from the recorded commit and
 | Code | Meaning | Fix |
 |---|---|---|
 | `index_missing` | No index file, an empty one, or one that never indexed a repository | `mastermind index .` |
-| `schema_incompatible` | The index has an older or newer schema than this binary | `mastermind index .` for an older one, a newer mastermind for a newer one |
+| `schema_incompatible` | The index has an older or newer schema than this binary. A newer extractor or concept contract prints the same sentence as `query` instead, which names the contract | `mastermind index .` for an older one, a newer mastermind for a newer one |
 | `index_unavailable` | The file exists but does not open as an index | Move it away and run `mastermind index .` |
 | `index_stale` | A source file differs from the index, or the index was built by an older extractor and could not be rebuilt | `mastermind index .` |
 | `index_rebuild_required` | The index was built by an older extractor and its rebuild did not fit `MMCG_QUERY_BUDGET_MS` | `mastermind index .` or a larger `MMCG_QUERY_BUDGET_MS` |

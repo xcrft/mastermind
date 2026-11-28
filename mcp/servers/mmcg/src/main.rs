@@ -2363,7 +2363,16 @@ fn run_cli_inner(
                     return Err(mmcg::queries::ChangeImpactError::IndexStale.into());
                 }
             }
-            let store = commands::query::open_impact_store(&index_path)?;
+            let store = match commands::query::open_impact_store(&index_path) {
+                Ok(store) => store,
+                Err(mmcg::queries::ChangeImpactError::SchemaIncompatible) => {
+                    if let Some(message) = commands::query::newer_contract_error(&index_path) {
+                        return Err(message.into());
+                    }
+                    return Err(mmcg::queries::ChangeImpactError::SchemaIncompatible.into());
+                }
+                Err(error) => return Err(error.into()),
+            };
             let top =
                 usize::try_from(top).map_err(|_| mmcg::queries::ChangeImpactError::InvalidRef)?;
             store.set_default_work_budget_ms(mmcg::store::query_budget_ms_from_env(

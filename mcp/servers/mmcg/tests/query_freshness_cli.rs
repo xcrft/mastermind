@@ -467,6 +467,28 @@ fn impact_on_an_index_with_no_recorded_commit_falls_back_to_the_full_scan() {
 }
 
 #[test]
+fn impact_names_a_newer_extractor_contract_as_query_does() {
+    let repo = indexed(|_| {});
+    set_meta(
+        &repo.index,
+        "extractor_contract_version",
+        "mmcg-extractors-v999",
+    );
+    let root = repo.source.path().to_str().unwrap();
+    let query = run(&repo.index, &["query", "search", "pending_file"]);
+    let impact = run(&repo.index, &["impact", "--since", "HEAD", "--root", root]);
+    assert_eq!(query.status.code(), Some(1));
+    assert_eq!(impact.status.code(), Some(1));
+    let said = stderr(&impact);
+    assert!(
+        said.contains("extractor contract mmcg-extractors-v999"),
+        "{said}"
+    );
+    assert!(!said.contains("schema_incompatible"), "{said}");
+    assert_eq!(said, stderr(&query));
+}
+
+#[test]
 fn impact_names_a_newer_or_damaged_index() {
     let repo = indexed(|_| {});
     set_meta(&repo.index, "schema_version", "999");

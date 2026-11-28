@@ -32,7 +32,8 @@ fields and one-based source lines:
 Paths must be canonical repository-relative POSIX paths. The `from` endpoint
 must be Markdown. The `to` endpoint can be documentation, code, a test, or a
 text evidence artifact. The source lines must exist. Unknown fields, duplicate
-relations, malformed types, and unsafe paths are errors.
+relations, malformed types, and unsafe paths are errors. A path with a control
+character is unsafe: C0 (U+0000 to U+001F), DEL, or C1 (U+0080 to U+009F).
 
 Supported relation names are:
 

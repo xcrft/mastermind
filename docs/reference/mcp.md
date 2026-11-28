@@ -39,7 +39,7 @@ against the stored index identity.
 
 | Condition | Result |
 |---|---|
-| Source files or extractor contract drifted | One refresh of `.mastermind/mmcg.db`, then the query runs |
+| Source files or extractor contract drifted | One refresh of `.mastermind/mmcg.db`, then the query runs. When the refresh rebuilt an index from an older extractor, the answer has an `index_refreshed` object with `reason: extractor_contract` and `files_reindexed`, so the client knows the rows are new |
 | More than 100,000 source files or 512 MiB of source | `refresh_limit_exceeded`, with no partial refresh |
 | Rebuild does not fit the request budget | `index_rebuild_required`. Run `mastermind index .` or raise `MMCG_QUERY_BUDGET_MS` |
 | Another writer holds the index | `index_busy` with `retryable: true`. Retry the same call |

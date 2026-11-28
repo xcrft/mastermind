@@ -2348,6 +2348,12 @@ fn run_cli_inner(
                 .canonicalize()
                 .map_err(|_| mmcg::queries::ChangeImpactError::RootMismatch)?;
             let index_path = index_path_for_root(index_override.as_deref(), &root);
+            if commands::query::rebuild_outdated_extractor(&index_path, Some(&root)).is_err() {
+                eprintln!(
+                    "the index was built by an older extractor and could not be rebuilt, run `mastermind index .`"
+                );
+                return Err(mmcg::queries::ChangeImpactError::IndexStale.into());
+            }
             let store = commands::query::open_impact_store(&index_path)?;
             let top =
                 usize::try_from(top).map_err(|_| mmcg::queries::ChangeImpactError::InvalidRef)?;
@@ -4139,6 +4145,84 @@ mod tests {
             assert!(!transcript.contains(injected_detail));
         }
         std::fs::remove_dir_all(root).ok();
+    }
+
+    fn outdated_impact_cli(index: &std::path::Path, root: &std::path::Path, custom: bool) -> Cli {
+        let mut args = vec!["mastermind".to_string()];
+        if custom {
+            args.extend(["--index".into(), index.to_str().unwrap().into()]);
+        }
+        args.extend([
+            "impact".into(),
+            "--since".into(),
+            "main".into(),
+            "--root".into(),
+            root.to_str().unwrap().into(),
+        ]);
+        Cli::try_parse_from(args).unwrap()
+    }
+
+    fn outdated_impact_repository() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("app.py"), "def value():\n    return 1\n").unwrap();
+        let index = root.join(".mastermind/mmcg.db");
+        let mut store = Store::open(&index).unwrap();
+        mmcg::indexer::Indexer::new(&root)
+            .index_all(&mut store, false)
+            .unwrap();
+        store
+            .set_meta(
+                mmcg::indexer::EXTRACTOR_CONTRACT_META_KEY,
+                "mmcg-extractors-v1",
+            )
+            .unwrap();
+        (directory, root, index)
+    }
+
+    #[test]
+    fn impact_cli_rebuilds_an_older_extractor_index_before_it_answers() {
+        let (_directory, root, index) = outdated_impact_repository();
+        let seen = std::cell::Cell::new(None);
+        let engine = |store: &Store, _: &std::path::Path, _: &str, _: u32, _: usize| {
+            seen.set(Some(store.extractor_contract_current().unwrap()));
+            Err(mmcg::queries::ChangeImpactError::GitTimeout)
+        };
+
+        let error = run_cli_with_impact_engine(outdated_impact_cli(&index, &root, false), &engine)
+            .unwrap_err();
+
+        assert_eq!(
+            error
+                .downcast_ref::<mmcg::queries::ChangeImpactError>()
+                .map(|error| error.code()),
+            Some("git_timeout")
+        );
+        assert_eq!(seen.get(), Some(true));
+    }
+
+    #[test]
+    fn impact_cli_fails_with_index_stale_when_the_older_index_cannot_be_rebuilt() {
+        let (directory, root, index) = outdated_impact_repository();
+        let custom = directory.path().join("custom.db");
+        std::fs::copy(&index, &custom).unwrap();
+        let engine = |_: &Store, _: &std::path::Path, _: &str, _: u32, _: usize| {
+            panic!("impact engine must not answer from an older extractor index")
+        };
+
+        let error = run_cli_with_impact_engine(outdated_impact_cli(&custom, &root, true), &engine)
+            .unwrap_err();
+
+        assert_eq!(
+            error
+                .downcast_ref::<mmcg::queries::ChangeImpactError>()
+                .map(|error| error.code()),
+            Some("index_stale")
+        );
+        assert!(!Store::open_read_only(&custom)
+            .unwrap()
+            .extractor_contract_current()
+            .unwrap());
     }
 
     #[test]

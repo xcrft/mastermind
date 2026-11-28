@@ -227,7 +227,12 @@ fn refresh(store: &mut Store) -> Result<Refresh, Error> {
         Some(crate::store::InterruptSource::Budget)
     );
     match indexed {
-        Ok(stats) if stats.complete() => Ok(Refresh::Completed),
+        Ok(stats) if stats.complete() => {
+            if stats.extractor_contract_rebuilt {
+                store.note_extractor_rebuild(stats.files_indexed);
+            }
+            Ok(Refresh::Completed)
+        }
         // A finished run reports its failed paths even when it used up the
         // budget.
         Ok(_) => Ok(Refresh::Incomplete),

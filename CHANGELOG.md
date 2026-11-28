@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   project history, so an existing index needs one `mastermind index .`. The
   personal file is read live and never indexed. An entry with a secret-looking
   value is left out whole. See [engram memory](docs/reference/engram.md).
+- Context packets have a `memory` layer with up to 8 active project engrams
+  for the requested paths and the paths and symbols changed since `since`. It
+  is left out when the history index is not fresh, and it is dropped for
+  budget right after documentation.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

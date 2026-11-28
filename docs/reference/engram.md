@@ -106,7 +106,12 @@ mastermind query engram-anchor 'src/limits.rs#L10-L24'
 ```
 
 The MCP tool is `mmcg_engrams`, with the same `paths`, `symbols`, `triggers`,
-`scope` and `top` arguments. The answer says whether the project index is
+`scope` and `top` arguments. The `memory` layer of a [context
+packet](persona.md#context-packets) carries up to 8 active project lessons for
+the requested paths and the paths and symbols changed since `since`. It is
+dropped for budget right after documentation. Personal lessons stay out of
+context packets, because a packet can be handed to a native executor or
+reviewer. The answer says whether the project index is
 fresh. A stale index still answers, with `freshness` set, and `mastermind
 index .` rebuilds it.
 
@@ -134,8 +139,9 @@ person makes it `active`.
 
 ## Delivery plan
 
-Each slice is its own set of commits with its own tests. Slice 1 is what this
-page describes above. The rest is planned.
+Each slice is its own set of commits with its own tests. Slice 1 and the
+context layer of slice 2 are what this page describes above. The rest is
+planned.
 
 | Slice | Scope | Tests protect |
 |---|---|---|

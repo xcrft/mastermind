@@ -484,7 +484,9 @@ fn file_defines_enum(declaration: &Node, source: &[u8], name: &str) -> bool {
     }
 }
 
-/// `name` qualified by the named namespaces and classes around `node`.
+/// `name` qualified by the namespaces and classes around `node`. An
+/// anonymous namespace or class is a scope of its own, so an enum inside one
+/// is not the enum of the same name outside it.
 fn enum_key(node: &Node, source: &[u8], name: &str) -> String {
     let mut scopes = Vec::new();
     let mut current = node.parent();
@@ -493,9 +495,7 @@ fn enum_key(node: &Node, source: &[u8], name: &str) -> String {
             scope.kind(),
             "namespace_definition" | "class_specifier" | "struct_specifier" | "union_specifier"
         ) {
-            if let Some(scope_name) = name_field(&scope, source) {
-                scopes.push(scope_name);
-            }
+            scopes.push(name_field(&scope, source).unwrap_or("(anonymous)"));
         }
         current = scope.parent();
     }
@@ -976,6 +976,26 @@ mod tests {
                 ("Shade", 9)
             ]
         );
+    }
+
+    #[test]
+    fn an_opaque_enum_in_an_anonymous_namespace_is_not_the_outer_enum() {
+        let path = common::write_tmp(
+            "cpp",
+            "hidden.cpp",
+            "namespace { enum class Hidden : int; }\n\
+             enum class Hidden : int { Visible };\n\
+             namespace { enum class Inner : int; enum class Inner : int { A }; }\n",
+        );
+        let root = path.parent().unwrap();
+        let pending = parse_one(&path, root, &CppExtractor).unwrap();
+        let enums: Vec<(&str, u32)> = pending
+            .symbols
+            .iter()
+            .filter(|s| s.kind == "enum")
+            .map(|s| (s.name.as_str(), s.line_start))
+            .collect();
+        assert_eq!(enums, vec![("Hidden", 1), ("Hidden", 2), ("Inner", 3)]);
     }
 
     #[test]

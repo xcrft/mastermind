@@ -201,6 +201,17 @@ fn finding_selectors(findings: &[Finding]) -> Vec<String> {
 }
 
 fn append_candidate(repo_root: &Path, candidate: Candidate) -> std::io::Result<bool> {
+    update_project_lessons(repo_root, |body| Ok(merge_candidate(body, &candidate)))
+}
+
+/// Read, transform and atomically republish the project lessons under the
+/// lessons lock. `update` returns `None` to leave the file untouched. Every
+/// writer goes through here, so controller candidates and review edits never
+/// lose each other's changes.
+pub(crate) fn update_project_lessons(
+    repo_root: &Path,
+    update: impl FnOnce(&str) -> std::io::Result<Option<String>>,
+) -> std::io::Result<bool> {
     let lessons_path = repo_root.join(".mastermind/tasks/_lessons.md");
     let lock_path = lessons_path.with_file_name(SEPARATE_LOCK_SURVIVING_RENAME);
     let root = crate::bounded_fs::RootCapability::open(repo_root)
@@ -262,7 +273,7 @@ fn append_candidate(repo_root: &Path, candidate: Candidate) -> std::io::Result<b
                 )));
             }
         };
-        let Some(merged) = merge_candidate(&body, &candidate) else {
+        let Some(merged) = update(&body)? else {
             return Ok(false);
         };
         if merged.len() as u64 > MAX_LESSONS_BYTES {
@@ -641,7 +652,7 @@ fn today_ymd() -> String {
 ///
 /// Howard Hinnant's civil-calendar algorithm (public domain). Avoids a date
 /// crate (`time` / `chrono`) for a single format call.
-pub(crate) fn ymd_from_unix(secs: u64) -> String {
+pub fn ymd_from_unix(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

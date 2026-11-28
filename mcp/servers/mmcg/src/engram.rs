@@ -6,6 +6,8 @@
 //! repository index. Every anchor hash is checked again on read, so a lesson
 //! about code that changed is flagged before an agent follows it.
 
+pub mod review;
+
 use crate::bounded_fs::{self, BoundedReadError, ReadControl, RootCapability};
 use crate::store::Store;
 use serde::Serialize;

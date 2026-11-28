@@ -58,6 +58,90 @@ pub(crate) fn open_impact_store(index_path: &Path) -> Result<Store, queries::Cha
     }
 }
 
+/// Why an index from an older extractor contract could not be rebuilt.
+#[derive(Debug)]
+pub(crate) enum OutdatedIndex {
+    /// The index is not `ROOT/.mastermind/mmcg.db` of the repository that the
+    /// command works on, so rebuilding it could rewrite another repository's
+    /// index.
+    Custom,
+    Failed(String),
+}
+
+impl std::fmt::Display for OutdatedIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let advice = "run `mastermind index .` in the repository";
+        match self {
+            Self::Custom => write!(
+                f,
+                "index_stale: the index was built by an older extractor and is not the repository's own .mastermind/mmcg.db, so it is not rebuilt automatically; {advice}"
+            ),
+            Self::Failed(reason) => write!(
+                f,
+                "index_stale: the index was built by an older extractor and rebuilding it failed ({reason}); {advice}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OutdatedIndex {}
+
+/// An index from an older extractor contract answers with rows the current
+/// extractors would not write. Rebuild it before the command reads it, and
+/// say so on stderr so the JSON on stdout stays unchanged.
+///
+/// Only the repository's own `ROOT/.mastermind/mmcg.db` is rebuilt. With
+/// `expected_root` the index must also belong to that root. An index with no
+/// indexed files, a missing index, or a schema problem is left to the open
+/// that follows, which reports it.
+pub(crate) fn rebuild_outdated_extractor(
+    index_path: &Path,
+    expected_root: Option<&Path>,
+) -> Result<bool, OutdatedIndex> {
+    let Ok(store) = Store::open_read_only(index_path) else {
+        return Ok(false);
+    };
+    if !matches!(store.schema_current(), Ok(true))
+        || !matches!(store.extractor_contract_current(), Ok(false))
+        || !matches!(store.file_count(), Ok(count) if count > 0)
+    {
+        return Ok(false);
+    }
+    let root = store
+        .meta_value("index_root")
+        .ok()
+        .flatten()
+        .and_then(|root| Path::new(&root).canonicalize().ok());
+    drop(store);
+    let managed = root.filter(|root| {
+        expected_root.is_none_or(|expected| expected == root.as_path())
+            && index_path.canonicalize().ok().as_deref()
+                == root
+                    .join(".mastermind/mmcg.db")
+                    .canonicalize()
+                    .ok()
+                    .as_deref()
+    });
+    let Some(root) = managed else {
+        return Err(OutdatedIndex::Custom);
+    };
+    let mut store = Store::open(index_path).map_err(|e| OutdatedIndex::Failed(e.to_string()))?;
+    let stats = mmcg::indexer::Indexer::new(&root)
+        .index_all(&mut store, false)
+        .map_err(|e| OutdatedIndex::Failed(e.to_string()))?;
+    if stats.files_failed > stats.files_unindexable {
+        return Err(OutdatedIndex::Failed(format!(
+            "{} files failed to index",
+            stats.files_failed - stats.files_unindexable
+        )));
+    }
+    eprintln!(
+        "re-indexed: the index was built by an older extractor, so {} files were indexed again before the answer",
+        stats.files_indexed
+    );
+    Ok(true)
+}
+
 /// CLI queries answer from whatever the index holds. They do not block on a
 /// stale index, but they say so on stderr using the rule MCP enforces. Call it
 /// inside the command's work budget so the scan counts against
@@ -91,6 +175,7 @@ pub fn dispatch(
     index_path: &Path,
     check: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    rebuild_outdated_extractor(index_path, None)?;
     let store = open_query_store(index_path)?;
     store.push_work_budget(WorkBudget::from_millis(query_budget_ms_from_env(
         DEFAULT_CLI_BUDGET_MS,
@@ -131,6 +216,7 @@ pub fn dispatch_map(
     index_path: &Path,
     check: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    rebuild_outdated_extractor(index_path, None)?;
     let store = open_query_store(index_path)?;
     let budget_ms = query_budget_ms_from_env(DEFAULT_CLI_BUDGET_MS);
     store.push_work_budget(WorkBudget::from_millis(budget_ms));
@@ -159,6 +245,7 @@ pub fn dispatch_repo_map(
     index_path: &Path,
     check: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    rebuild_outdated_extractor(index_path, None)?;
     let store = open_query_store(index_path)?;
     let (symbols, graph) = store.with_work_budget(
         WorkBudget::from_millis(query_budget_ms_from_env(DEFAULT_CLI_BUDGET_MS)),
@@ -2560,5 +2647,102 @@ mod map_tests {
             .iter()
             .any(|reason| reason == "entry_point_limit"));
         std::fs::remove_file(path).ok();
+    }
+}
+
+#[cfg(test)]
+mod outdated_extractor_tests {
+    use super::*;
+    use mmcg::indexer::{Indexer, EXTRACTOR_CONTRACT_META_KEY};
+
+    /// A repository whose managed index was built by an older extractor.
+    fn outdated_repository() -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.py"), "def value():\n    return 1\n").unwrap();
+        let index = root.join(".mastermind/mmcg.db");
+        let mut store = Store::open(&index).unwrap();
+        Indexer::new(&root).index_all(&mut store, false).unwrap();
+        store
+            .set_meta(EXTRACTOR_CONTRACT_META_KEY, "mmcg-extractors-v1")
+            .unwrap();
+        assert!(!store.extractor_contract_current().unwrap());
+        (directory, index)
+    }
+
+    fn contract_current(index: &Path) -> bool {
+        Store::open_read_only(index)
+            .unwrap()
+            .extractor_contract_current()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_older_extractor_index_is_rebuilt_before_the_command_reads_it() {
+        let (_directory, index) = outdated_repository();
+
+        assert!(rebuild_outdated_extractor(&index, None).unwrap());
+
+        assert!(contract_current(&index));
+        let store = open_query_store(&index).unwrap();
+        assert!(store.file_count().unwrap() > 0);
+        assert!(!rebuild_outdated_extractor(&index, None).unwrap());
+    }
+
+    #[test]
+    fn a_rebuild_is_limited_to_the_expected_root() {
+        let (_directory, index) = outdated_repository();
+        let other = tempfile::tempdir().unwrap();
+
+        let error = rebuild_outdated_extractor(&index, Some(&other.path().canonicalize().unwrap()))
+            .unwrap_err();
+
+        assert!(matches!(error, OutdatedIndex::Custom), "{error}");
+        assert!(error.to_string().starts_with("index_stale:"));
+        assert!(!contract_current(&index));
+    }
+
+    #[test]
+    fn a_custom_index_is_never_rebuilt() {
+        let (directory, index) = outdated_repository();
+        let custom = directory.path().join("custom.db");
+        std::fs::copy(&index, &custom).unwrap();
+
+        let error = rebuild_outdated_extractor(&custom, None).unwrap_err();
+
+        assert!(matches!(error, OutdatedIndex::Custom), "{error}");
+        assert!(!contract_current(&custom));
+    }
+
+    #[test]
+    fn a_failed_rebuild_reports_index_stale_and_keeps_the_old_index() {
+        let (_directory, index) = outdated_repository();
+        let writer = rusqlite::Connection::open(&index).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let error = rebuild_outdated_extractor(&index, None).unwrap_err();
+
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(matches!(error, OutdatedIndex::Failed(_)), "{error}");
+        assert!(error.to_string().starts_with("index_stale:"));
+        assert!(!contract_current(&index));
+    }
+
+    #[test]
+    fn a_current_or_empty_index_is_left_alone() {
+        let (_directory, index) = outdated_repository();
+        rebuild_outdated_extractor(&index, None).unwrap();
+        assert!(!rebuild_outdated_extractor(&index, None).unwrap());
+
+        let empty = tempfile::tempdir().unwrap();
+        let path = empty.path().join("empty.db");
+        let store = Store::open(&path).unwrap();
+        store
+            .set_meta(EXTRACTOR_CONTRACT_META_KEY, "mmcg-extractors-v1")
+            .unwrap();
+        drop(store);
+        assert!(!rebuild_outdated_extractor(&path, None).unwrap());
+        assert!(!rebuild_outdated_extractor(&empty.path().join("missing.db"), None).unwrap());
     }
 }

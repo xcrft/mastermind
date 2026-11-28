@@ -67,6 +67,18 @@ fn indexed(change: impl FnOnce(&Path)) -> Indexed {
     }
 }
 
+fn contract_current(index: &Path) -> bool {
+    let connection = rusqlite::Connection::open(index).unwrap();
+    let value: String = connection
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'extractor_contract_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    value != "mmcg-extractors-v0"
+}
+
 fn later_mtime(file: &Path) {
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
     std::fs::File::options()
@@ -146,23 +158,65 @@ fn a_deleted_file_still_answers_from_the_index_with_no_warning() {
 }
 
 #[test]
-fn an_index_of_an_older_extractor_still_warns_with_the_flag() {
+fn a_custom_index_of_an_older_extractor_fails_with_index_stale_even_with_the_flag() {
     let repo = indexed(|_| {});
     set_meta(
         &repo.index,
         "extractor_contract_version",
         "mmcg-extractors-v0",
     );
-    let skipped = succeeds(
-        &repo.index,
-        &["query", "--skip-freshness-check", "search", "pending_file"],
-    );
-    let said = stderr(&skipped);
-    assert!(said.lines().any(|line| line == SKIPPED));
-    assert!(
-        said.contains(STALE) && said.contains("built by an older extractor"),
-        "{said}"
-    );
+    let root = repo.source.path().to_str().unwrap();
+    for args in [
+        &["query", "--skip-freshness-check", "search", "pending_file"][..],
+        &["query", "search", "pending_file"][..],
+        &["impact", "--since", "HEAD", "--root", root][..],
+    ] {
+        let output = run(&repo.index, args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(stderr(&output).contains("index_stale"), "{args:?}");
+    }
+    assert!(!contract_current(&repo.index));
+}
+
+#[test]
+fn the_repositorys_own_index_of_an_older_extractor_is_rebuilt_before_the_answer() {
+    let repo = indexed(|_| {});
+    let managed = repo.source.path().join(".mastermind/mmcg.db");
+    let root = repo.source.path().to_str().unwrap();
+    for (args, flag) in [
+        (
+            &["query", "--skip-freshness-check", "search", "pending_file"][..],
+            true,
+        ),
+        (&["query", "search", "pending_file"][..], false),
+        (&["impact", "--since", "HEAD", "--root", root][..], false),
+    ] {
+        let status = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+            .current_dir(repo.source.path())
+            .args(["index", "."])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        set_meta(&managed, "extractor_contract_version", "mmcg-extractors-v0");
+
+        let output = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+            .current_dir(repo.source.path())
+            .args(args)
+            .env("MMCG_QUERY_BUDGET_MS", "60000")
+            .output()
+            .unwrap();
+
+        let said = stderr(&output);
+        assert!(output.status.success(), "{args:?}\n{said}");
+        assert!(
+            said.contains("re-indexed: the index was built by an older extractor"),
+            "{said}"
+        );
+        assert_eq!(said.lines().any(|line| line == SKIPPED), flag, "{said}");
+        assert!(!said.contains(STALE), "{said}");
+        assert!(contract_current(&managed));
+    }
 }
 
 #[test]

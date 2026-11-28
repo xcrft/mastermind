@@ -45,6 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A document graph path with a C1 control character (U+0080 to U+009F) is
+  `unsafe_path`, like a C0 control character or DEL. It used to pass the check.
+
+- `mastermind doctor` reports a program in a Windows temporary directory as
+  `Runs a program from a temporary directory`. It matched only paths that start
+  with `/`. It now matches `C:/tmp/x`, `C:\Temp\x`, `C:\Users\me\AppData\Local\Temp\x`,
+  `C:\Windows\Temp\x`, `%TEMP%\x`, `%TMP%\x`, `$env:TEMP\x` and `$env:TMP\x`,
+  as the program or as the script of a shell or interpreter.
+
 - A Pre-edit Snapshot item that starts with a file span, such as
   `` - `foo.vue` and `Widget` — 2 callers ``, claims `Widget`. It used to claim
   the file name. An item whose only span is a file, such as
@@ -63,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The extractor contract is `mmcg-extractors-v11`. The next `index` after an
   upgrade rebuilds the codegraph.
+- `query`, `map`, `repo-map` and `impact` rebuild an index from an older
+  extractor before they answer, and print `re-indexed:` on stderr. They used
+  to warn and answer from the old rows, and `impact` did not check the
+  contract at all. Only the repository's own `.mastermind/mmcg.db` is rebuilt,
+  also with `--skip-freshness-check`. A custom `--index`, or a rebuild that
+  fails, exits 1 with `index_stale`. `mmcg_*` MCP tools already refreshed such
+  an index, and their answer now has an `index_refreshed` object when they did.
 
 ## [5.0.0] - 2026-11-27
 

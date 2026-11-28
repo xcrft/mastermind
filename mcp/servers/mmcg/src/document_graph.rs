@@ -318,9 +318,7 @@ fn path_parts(value: &str) -> Result<Vec<&str>, DocumentGraphError> {
         || value.starts_with('/')
         || value.contains('\\')
         || value.len() > 4096
-        || value
-            .chars()
-            .any(|character| character <= '\u{1f}' || character == '\u{7f}')
+        || value.chars().any(char::is_control)
     {
         return Err(DocumentGraphError::at("unsafe_path", value));
     }
@@ -1541,6 +1539,17 @@ mod tests {
             error_code(root.path(), outside.path(), ReadControl::default()),
             "unsafe_path"
         );
+    }
+
+    #[test]
+    fn paths_with_any_control_character_are_unsafe() {
+        assert!(path_parts("docs/guide.md").is_ok());
+        for control in ['\u{0}', '\u{1f}', '\u{7f}', '\u{80}', '\u{85}', '\u{9f}'] {
+            let path = format!("docs/gu{control}ide.md");
+            let error = path_parts(&path).unwrap_err();
+            assert_eq!(error.code(), "unsafe_path", "{control:?}");
+        }
+        assert!(path_parts("docs/gu\u{a0}ide.md").is_ok());
     }
 
     #[cfg(unix)]

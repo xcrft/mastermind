@@ -3149,6 +3149,9 @@ pub struct Store {
     managed_root: Option<PathBuf>,
     serve_root: Option<PathBuf>,
     source_read_receipts: crate::source_read::Receipts,
+    /// Files re-indexed by the current request because the index came from an
+    /// older extractor contract. The MCP layer reports it with the answer.
+    extractor_rebuild: Cell<Option<u32>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4243,10 +4246,19 @@ impl Store {
             managed_root: None,
             serve_root: None,
             source_read_receipts: crate::source_read::Receipts::default(),
+            extractor_rebuild: Cell::new(None),
         };
         let handler = store.work_budget_handler();
         store.conn.progress_handler(1_000, Some(handler))?;
         Ok(store)
+    }
+
+    pub(crate) fn note_extractor_rebuild(&self, files_indexed: u32) {
+        self.extractor_rebuild.set(Some(files_indexed));
+    }
+
+    pub(crate) fn take_extractor_rebuild(&self) -> Option<u32> {
+        self.extractor_rebuild.take()
     }
 
     /// The work budget applied at MCP tool dispatch / CLI query boundaries

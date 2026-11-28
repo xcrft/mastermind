@@ -439,6 +439,33 @@ pub(crate) fn deobfuscate(text: &str) -> String {
     deobfuscate_word(&strip_comments(text))
 }
 
+/// Whether the word that `out` ends in is a Windows path or a Windows temp
+/// variable, where `\` separates folders. Elsewhere a backslash only hides
+/// characters, so it is removed.
+fn in_windows_path_word(out: &str) -> bool {
+    let word = out
+        .rsplit(|c: char| c.is_whitespace() || ";&|()".contains(c))
+        .next()
+        .unwrap_or("");
+    let bytes = word.as_bytes();
+    let drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/');
+    let lower = word.to_ascii_lowercase();
+    drive
+        || [
+            "%temp%",
+            "%tmp%",
+            "$env:temp",
+            "$env:tmp",
+            "${env:temp}",
+            "${env:tmp}",
+        ]
+        .iter()
+        .any(|variable| lower.starts_with(variable))
+}
+
 /// Normalise one word or argument vector before matching. Quotes,
 /// backslashes and `$IFS` hide program names from a plain word match. An
 /// argument vector has no comments, since no shell reads it.
@@ -450,6 +477,8 @@ fn deobfuscate_word(text: &str) -> String {
             '\\' => {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
+                } else if in_windows_path_word(&out) {
+                    out.push('/');
                 }
             }
             '\'' | '"' => {}
@@ -1864,11 +1893,16 @@ fn classify_call(call: &Call, depth: usize) -> Option<Finding> {
         return Some(finding(Kind::ContainerHostAccess));
     }
     let name = call.name.as_str();
+    if windows_temporary(&call.word) {
+        return Some(finding(Kind::TemporaryProgram));
+    }
     if call.word.starts_with('$') || call.word.contains(HOLE) {
         return Some(finding(Kind::UnknownProgram));
     }
-    let temporary =
-        |word: &str| word.starts_with('/') && in_temporary_directory(std::path::Path::new(word));
+    let temporary = |word: &str| {
+        windows_temporary(word)
+            || word.starts_with('/') && in_temporary_directory(std::path::Path::new(word))
+    };
     let script_in_temp = (is_shell(name) || is_interpreter(name))
         && call.code_index().is_none()
         && call
@@ -2276,6 +2310,43 @@ impl Installs {
             nodes,
         }
     }
+}
+
+/// The Windows and PowerShell spellings of a temporary directory: a drive
+/// path under `\Temp`, `\tmp`, `\Windows\Temp` or `AppData\Local\Temp`, and
+/// the `%TEMP%`, `%TMP%`, `$env:TEMP` and `$env:TMP` variables. The Unix check
+/// needs a leading `/`, which none of these have.
+fn windows_temporary(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    let variable = |name: &str| {
+        lower
+            .strip_prefix(name)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+    };
+    if lower.starts_with("%temp%")
+        || lower.starts_with("%tmp%")
+        || variable("$env:temp")
+        || variable("$env:tmp")
+        || variable("${env:temp}")
+        || variable("${env:tmp}")
+    {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    if !(bytes.len() > 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\'))
+    {
+        return false;
+    }
+    let normal = lower[2..].replace('\\', "/");
+    let parts: Vec<&str> = normal.split('/').filter(|part| !part.is_empty()).collect();
+    matches!(parts.first(), Some(&"tmp" | &"temp"))
+        || parts.starts_with(&["windows", "temp"])
+        || parts
+            .windows(3)
+            .any(|window| window == ["appdata", "local", "temp"])
 }
 
 /// Directories anyone can write to. A launcher there is never trusted.
@@ -3058,6 +3129,36 @@ mod tests {
             "/var/tmp/node_modules/.bin/eslint .",
         ] {
             assert_eq!(host_shell(text), Some(Kind::TemporaryProgram), "{text}");
+        }
+    }
+
+    #[test]
+    fn windows_temporary_programs_are_reported() {
+        for text in [
+            "C:/tmp/tool --check",
+            "c:/Temp/tool.exe",
+            "\"C:\\Temp\\tool.exe\" --check",
+            "'C:\\Users\\me\\AppData\\Local\\Temp\\tool.exe'",
+            "C:/Windows/Temp/tool.exe",
+            "%TEMP%/tool.exe",
+            "\"%TEMP%\\tool.exe\"",
+            "%tmp%/tool.exe",
+            "$env:TEMP/tool.exe",
+            "'$env:TMP\\tool.exe'",
+            "powershell -File \"C:\\Temp\\x.ps1\"",
+            "powershell -File %TEMP%/x.ps1",
+            "pwsh $env:TEMP/x.ps1",
+            "sh C:/tmp/x.sh",
+        ] {
+            assert_eq!(shell(text), Some(Kind::TemporaryProgram), "{text}");
+        }
+        for text in [
+            "C:/Program Files/tool/tool.exe",
+            "\"C:\\Users\\me\\bin\\tool.exe\"",
+            "C:/Users/me/templates/tool.exe",
+            "$env:TEMPLATE/tool.exe",
+        ] {
+            assert_ne!(shell(text), Some(Kind::TemporaryProgram), "{text}");
         }
     }
 

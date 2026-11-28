@@ -45,6 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A document graph path with a C1 control character (U+0080 to U+009F) is
+  `unsafe_path`, like a C0 control character or DEL. It used to pass the check.
+
 - `mastermind doctor` reports a program in a Windows temporary directory as
   `Runs a program from a temporary directory`. It matched only paths that start
   with `/`. It now matches `C:/tmp/x`, `C:\Temp\x`, `C:\Users\me\AppData\Local\Temp\x`,

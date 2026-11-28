@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after a failed attempt and the worktree changed in between. Audit candidates
   now carry a `check:audit` trigger and path selectors for the files the audit
   named.
+- `mastermind engram accept`, `reject` and `confirm` review a project engram
+  by id. Accept needs a written lesson and current anchors, and confirm raises
+  `Strength` by one and refreshes `Last verified`.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

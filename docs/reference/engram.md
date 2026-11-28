@@ -145,22 +145,40 @@ the repository. Repeats fold into the same entry and refresh `Observed`,
 made in review survive. A failure to record the candidate is reported as a
 warning and never changes the verification result.
 
-A person or the planner review step turns a candidate into an `active` entry,
-writes the lesson and adds hashed anchors with `mastermind query
-engram-anchor`. The personal file is edited by its owner. Agent proposals in
-the plan below follow the same rule. Whatever an agent produces lands as
-`candidate`, and only a person makes it `active`.
+## Review
+
+A person reviews project entries from the CLI. No MCP tool can make an entry
+`active`. Agent proposals in the plan below follow the same rule. Whatever an
+agent produces lands as `candidate`, and only a person makes it `active`.
+
+```bash
+mastermind query engram-anchor 'src/limits.rs#limit'
+mastermind engram accept lesson-9c5e96a079fd6592
+mastermind engram confirm lesson-9c5e96a079fd6592
+```
+
+| Command | Needs | Changes |
+|---|---|---|
+| `engram accept <id>` | A `candidate` whose `Reusable lesson` has been written | `Status: active`, `Last verified` today |
+| `engram reject <id>` | A `candidate` | `Status: resolved`. A pending lesson becomes `rejected in review on <date>` |
+| `engram confirm <id>` | An `active` entry | `Strength` up by one, at most 100, and `Last verified` today |
+
+`accept` and `confirm` refuse an entry with a changed or missing hashed
+anchor, so the anchor has to be written again first. An entry the reader
+would skip, including one with a secret-looking value, is never edited. Every
+other byte of the file stays as it was, and the edit is parsed back before it
+is written. The personal file is edited by its owner.
 
 ## Delivery plan
 
 Each slice is its own set of commits with its own tests. Slice 1, the
-context layer of slice 2 and the candidate writes of slice 3 are what this page
-describes above. The rest is planned.
+context layer of slice 2, the candidate writes of slice 3 and the review
+commands of slice 4 are what this page describes above. The rest is planned.
 
 | Slice | Scope | Tests protect |
 |---|---|---|
 | 1. Format, anchors and read path | Entry parser, anchor hashing and verification, index tables rebuilt with project history, personal file reader, `query engrams`, `query engram-anchor`, `mmcg_engrams` | Changed and missing anchors are flagged and ranked down, candidates and secrets are never served, personal hashed anchors are refused, index rebuild matches the Markdown |
 | 2. Delivery | A `memory` layer in `mmcg_context` selected by the changed paths and symbols, then a bounded memory section in `mmcg_brief` | The layer is left out on a stale history index and does not take the person budget |
 | 3. Mechanical writes | A candidate when a declared check fails and then passes after a change, with a `check:<id>` trigger, plus a trigger and path selectors on audit candidates. Still planned: selectors for the files changed between the two check runs | One candidate per check and task, a rerun on the same tree records nothing, unsafe file names never become anchors |
-| 4. Proposals and review | `mmcg_engram_propose` for agents (a verified anchor, a 20 to 600 character lesson, a daily budget), and CLI-only `engram accept`, `reject` and `confirm` for people. `confirm` raises `Strength` by one and sets `Last verified` | Proposals need a verified anchor, the budget holds, an agent cannot accept, secrets are refused |
+| 4. Proposals and review | CLI-only `engram accept`, `reject` and `confirm` for people. Still planned: `mmcg_engram_propose` for agents (a verified anchor, a 20 to 600 character lesson, a daily budget), which also needs a decision on which agents may call a writing tool | Review refuses pending lessons, stale anchors and secret-bearing entries and keeps every other byte. Proposals will need a verified anchor and a budget |
 | 5. Evaluation | Replay fixtures for precision at k, stale-anchor mutation and a poisoned entry, then a model A/B on repeat failures and tokens per accepted task | The poisoned entry is never served as verified |

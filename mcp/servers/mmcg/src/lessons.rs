@@ -1,4 +1,5 @@
-//! Durable lesson candidates backed by mechanical audit evidence.
+//! Durable lesson candidates backed by mechanical evidence: audit drift, an
+//! exhausted iteration budget, and a declared check that passed after a fix.
 //!
 //! The controller cannot infer a reusable root cause from a verdict, so it
 //! records an explicit `candidate` instead of presenting finding counts as a
@@ -78,6 +79,8 @@ pub fn append_audit_candidate(
             kind: "audit_contract_failure",
             observed: format!("{verdict}; {observation}"),
             evidence,
+            anchors: finding_selectors(&report.findings),
+            triggers: vec!["check:audit".to_owned()],
         },
     )
 }
@@ -103,6 +106,61 @@ pub fn append_iteration_budget_candidate(
             kind: "iteration_budget_exhausted",
             observed: format!("pre-flight iteration {iteration} exceeded the configured budget"),
             evidence,
+            anchors: Vec::new(),
+            triggers: Vec::new(),
+        },
+    )
+}
+
+/// A declared check that failed and then passed after the worktree changed.
+/// Only the controller-observed receipts feed this, so the transition itself is
+/// mechanical evidence even though the reason for the fix still needs review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedCheck {
+    pub check_id: String,
+    pub failed_attempt: u64,
+    pub failed_exit_code: Option<i32>,
+    pub passed_attempt: u64,
+}
+
+/// Record a deduplicated candidate for a check that passed after a fix. The
+/// candidate carries a `check:<id>` trigger so that, once reviewed, the lesson
+/// is served the next time the same check is mentioned.
+pub fn append_check_fixed_candidate(
+    repo_root: &Path,
+    spec_path: &Path,
+    receipt_path: &Path,
+    fixed: &FixedCheck,
+) -> std::io::Result<bool> {
+    let spec_identity = repository_relative_identity(repo_root, spec_path)?;
+    let receipt_identity = repository_relative_identity(repo_root, receipt_path)?;
+    let task_id = derive_task_id(spec_path);
+    let id = stable_id(&spec_identity, "check_failed_then_passed", &fixed.check_id);
+    let legacy_id = stable_id(&task_id, "check_failed_then_passed", &fixed.check_id);
+    let exit = fixed
+        .failed_exit_code
+        .map_or_else(|| "no exit code".to_owned(), |code| format!("exit {code}"));
+    append_candidate(
+        repo_root,
+        Candidate {
+            id,
+            legacy_id,
+            spec_identity: spec_identity.clone(),
+            task_id,
+            kind: "check_failed_then_passed",
+            observed: format!(
+                "check {} failed at attempt {} ({exit}) and passed at attempt {} after the worktree changed",
+                code_span(&fixed.check_id),
+                fixed.failed_attempt,
+                fixed.passed_attempt,
+            ),
+            evidence: format!(
+                "{}; {}",
+                markdown_path(&spec_identity),
+                markdown_path(&receipt_identity)
+            ),
+            anchors: Vec::new(),
+            triggers: vec![format!("check:{}", fixed.check_id)],
         },
     )
 }
@@ -115,6 +173,31 @@ struct Candidate {
     kind: &'static str,
     observed: String,
     evidence: String,
+    /// Engram path selectors and triggers, written once with a new entry.
+    /// Repeats never rewrite them, so a reviewer's edits to the fields survive.
+    anchors: Vec<String>,
+    triggers: Vec<String>,
+}
+
+const MAX_FINDING_SELECTORS: usize = 8;
+
+/// Path selectors for the files an audit named. Only paths that read back as
+/// plain selectors are kept, so a file name can never smuggle in a hashed
+/// anchor or break the field.
+fn finding_selectors(findings: &[Finding]) -> Vec<String> {
+    let mut selectors = std::collections::BTreeSet::new();
+    for finding in findings {
+        let file = match finding {
+            Finding::UnexpectedFile { file } | Finding::MissingExpectedFile { file } => file,
+            _ => continue,
+        };
+        if let Ok(anchor @ crate::engram::Anchor::Selector { .. }) =
+            crate::engram::parse_anchor(file)
+        {
+            selectors.insert(anchor.render());
+        }
+    }
+    selectors.into_iter().take(MAX_FINDING_SELECTORS).collect()
 }
 
 fn append_candidate(repo_root: &Path, candidate: Candidate) -> std::io::Result<bool> {
@@ -349,8 +432,20 @@ fn merge_candidate(body: &str, candidate: &Candidate) -> Option<String> {
 }
 
 fn render_entry(candidate: &Candidate, created: &str, occurrences: u32) -> String {
+    let list = |name: &str, values: &[String]| {
+        if values.is_empty() {
+            return String::new();
+        }
+        let spans: Vec<String> = values.iter().map(|value| code_span(value)).collect();
+        format!("- **{name}:** {}\n", spans.join(", "))
+    };
+    let triggers = format!(
+        "{}{}",
+        list("Anchors", &candidate.anchors),
+        list("Triggers", &candidate.triggers)
+    );
     format!(
-        "\n## {}\n\n- **Created:** {created}\n- **Last seen:** {}\n- **Occurrences:** {occurrences}\n- **Status:** candidate\n- **Task:** `{}`\n- **Kind:** `{}`\n- **Observed:** {}\n- **Latest event evidence:** {}\n- **Provenance:** mastermind controller\n- **Evidence:** {}\n- **Supersedes:** none\n- **Reusable lesson:** pending semantic review\n",
+        "\n## {}\n\n- **Created:** {created}\n- **Last seen:** {}\n- **Occurrences:** {occurrences}\n- **Status:** candidate\n- **Task:** `{}`\n- **Kind:** `{}`\n- **Observed:** {}\n- **Latest event evidence:** {}\n- **Provenance:** mastermind controller\n- **Evidence:** {}\n- **Supersedes:** none\n{triggers}- **Reusable lesson:** pending semantic review\n",
         candidate.id,
         today_ymd(),
         candidate.task_id,
@@ -618,6 +713,49 @@ mod tests {
         assert!(!wrote);
         assert!(!dir.join(".mastermind/tasks/_lessons.md").exists());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn audit_candidates_carry_safe_selectors_for_the_named_files_and_keep_them_on_repeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = PathBuf::from(".mastermind/tasks/042-name/spec.md");
+        let first = report(
+            Verdict::Drift,
+            vec![
+                Finding::UnexpectedFile {
+                    file: "src/extra.rs".into(),
+                },
+                Finding::MissingExpectedFile {
+                    file: "docs/guide.md".into(),
+                },
+                // Neither may become an anchor: one escapes the root and the
+                // other would read as a hashed line anchor.
+                Finding::UnexpectedFile {
+                    file: "../outside.rs".into(),
+                },
+                Finding::UnexpectedFile {
+                    file: format!("src/a.rs#L1@{}", "0".repeat(16)),
+                },
+            ],
+        );
+        assert!(append_audit_candidate(dir.path(), &spec, &first).unwrap());
+        let later = report(
+            Verdict::Broken,
+            vec![Finding::UnexpectedFile {
+                file: "src/other.rs".into(),
+            }],
+        );
+        assert!(append_audit_candidate(dir.path(), &spec, &later).unwrap());
+
+        let body = fs::read_to_string(dir.path().join(".mastermind/tasks/_lessons.md")).unwrap();
+        let parsed = crate::engram::parse(&body, crate::engram::Scope::Project);
+        assert_eq!(parsed.invalid_entries, 0, "{body}");
+        assert_eq!(parsed.invalid_anchors, 0, "{body}");
+        assert_eq!(parsed.entries.len(), 1, "{body}");
+        let entry = &parsed.entries[0];
+        let anchors: Vec<String> = entry.anchors.iter().map(|a| a.render()).collect();
+        assert_eq!(anchors, ["docs/guide.md", "src/extra.rs"]);
+        assert_eq!(entry.triggers, ["check:audit"]);
     }
 
     #[test]

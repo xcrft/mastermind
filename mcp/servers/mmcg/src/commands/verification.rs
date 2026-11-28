@@ -9,7 +9,16 @@ pub fn dispatch(
     json: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let (root, spec) = super::task_paths(spec, root)?;
-    let receipt = mmcg::verification_receipts::run(&spec, &root, id)?;
+    let (receipt, fixed) = mmcg::verification_receipts::run_observing_fix(&spec, &root, id)?;
+    if let Some((fixed, receipt_path)) = fixed {
+        // The receipt is already published, so a lessons failure must not
+        // change the verification outcome. It is reported and left alone.
+        if let Err(error) =
+            mmcg::lessons::append_check_fixed_candidate(&root, &spec, &receipt_path, &fixed)
+        {
+            eprintln!("warning: lesson candidate not recorded: {error}");
+        }
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&receipt)?);
     } else {

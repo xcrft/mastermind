@@ -220,6 +220,44 @@ fn the_repositorys_own_index_of_an_older_extractor_is_rebuilt_before_the_answer(
 }
 
 #[test]
+fn another_repositorys_own_index_is_never_rebuilt_from_here() {
+    let other = indexed(|_| {});
+    let status = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+        .current_dir(other.source.path())
+        .args(["index", "."])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let managed = other.source.path().join(".mastermind/mmcg.db");
+    set_meta(&managed, "extractor_contract_version", "mmcg-extractors-v0");
+    let here = tempfile::tempdir().unwrap();
+    let managed_arg = managed.to_str().unwrap();
+    for args in [
+        &["--index", managed_arg, "query", "search", "pending_file"][..],
+        &["--index", managed_arg, "map"][..],
+        &[
+            "--index",
+            managed_arg,
+            "repo-map",
+            "pending",
+            "--source-sha256",
+            DIGEST,
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+            .current_dir(here.path())
+            .args(args)
+            .env("MMCG_QUERY_BUDGET_MS", "60000")
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(stderr(&output).contains("index_stale"), "{args:?}");
+        assert!(!contract_current(&managed), "{args:?}");
+    }
+}
+
+#[test]
 fn map_repo_map_and_impact_take_the_flag_too() {
     let repo = indexed(touch_lib);
     let root = repo.source.path().to_str().unwrap();

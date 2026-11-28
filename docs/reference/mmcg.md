@@ -111,7 +111,7 @@ busy.
 | Case | Result |
 |---|---|
 | The repository's own index | Rebuilt, then the command answers |
-| A custom `--index` that is not `ROOT/.mastermind/mmcg.db`, or an index of another repository root | Not touched. `impact` exits 1 with `index_stale`. The other commands exit 1 with an error that starts with `index_stale:` |
+| A custom `--index` that is not `ROOT/.mastermind/mmcg.db`, or the index of another repository, such as `--index ../other/.mastermind/mmcg.db` | Not touched. The repository is the working directory for `query`, `map` and `repo-map` and `--root` for `impact`. `impact` exits 1 with `index_stale`. The other commands exit 1 with an error that starts with `index_stale:` |
 | The rebuild fails, such as another writer or rebuild holding the index, or a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays unchanged |
 | The rebuild does not fit `MMCG_QUERY_BUDGET_MS` (default 60 seconds, `0` is no limit) | The old index stays. `impact` exits 1 with `index_rebuild_required`. The other commands exit 1 with an error that starts with `index_rebuild_required:`. Run `mastermind index .`, which has no budget, or raise the budget |
 | An index with no indexed files | Not rebuilt. The command reports the empty index as before |

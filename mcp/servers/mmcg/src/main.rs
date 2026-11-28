@@ -2348,7 +2348,7 @@ fn run_cli_inner(
                 .canonicalize()
                 .map_err(|_| mmcg::queries::ChangeImpactError::RootMismatch)?;
             let index_path = index_path_for_root(index_override.as_deref(), &root);
-            match commands::query::rebuild_outdated_extractor(&index_path, Some(&root)) {
+            match commands::query::rebuild_outdated_extractor(&index_path, &root) {
                 Ok(_) => {}
                 Err(commands::query::OutdatedIndex::RebuildRequired) => {
                     eprintln!(

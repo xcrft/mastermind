@@ -942,12 +942,13 @@ fn names_several_symbols(text: &str, prose: &str) -> bool {
     while let Some((span, end)) = next_code_span(&text[offset..]) {
         let start = offset + text[offset..].find('`').unwrap_or(0);
         offset += end;
-        let location = is_location(span);
         let signature = prose[..start]
             .trim_end_matches([' ', ':', '=', '*'])
             .to_ascii_lowercase()
             .ends_with("signature");
-        if span.is_empty() || location || signature {
+        // The same symbol `first_symbol_span` would claim, so
+        // `src/lib.rs::parse` counts as the symbol `parse`.
+        if span_symbol(span).is_none() || signature {
             continue;
         }
         symbols += 1;
@@ -1176,8 +1177,16 @@ fn extract_mentioned_files_from_line(
         if token.is_empty() || token.len() > 200 || token.contains('\n') {
             continue;
         }
-        if looks_like_path(token) && seen.insert(token.to_string()) {
-            out.push(token.to_string());
+        // `src/lib.rs::parse` names the file before `::`. A span such as
+        // `std::fs::read` names no file.
+        let path = match token.split_once("::") {
+            Some((file, _)) => Some(file).filter(|file| looks_like_path(file)),
+            None => Some(token).filter(|token| looks_like_path(token)),
+        };
+        if let Some(path) = path {
+            if seen.insert(path.to_string()) {
+                out.push(path.to_string());
+            }
         }
         // `find` returns a byte offset while `char_indices` advances by Unicode
         // scalar values. Compare absolute byte positions so a non-ASCII span
@@ -1573,6 +1582,30 @@ pub fn refresh(&self) -> Result<Session> {
         // Backticked identifiers without path shape are NOT files.
         assert!(!s.mentioned_files.contains(&"SessionStore".to_string()));
         assert!(!s.mentioned_files.contains(&"refresh".to_string()));
+    }
+
+    #[test]
+    fn a_file_qualified_symbol_mentions_only_its_file() {
+        let s = parse_str(
+            "test.md",
+            "## Goals\nChange `src/lib.rs::parse` and `std::fs::read`.\n",
+        );
+        assert_eq!(s.mentioned_files, vec![String::from("src/lib.rs")]);
+    }
+
+    #[test]
+    fn two_file_qualified_symbols_with_one_count_are_unparsed() {
+        let body = "---\nid: \"1\"\n---\n## Pre-edit snapshot\n\
+                    - `src/lib.rs::parse`, `src/b.rs::other` — 2 callers\n";
+        let s = parse_str("t.md", body);
+        assert!(s.pre_edit_snapshot.is_empty(), "{:?}", s.pre_edit_snapshot);
+        assert_eq!(
+            s.unparsed_lines
+                .iter()
+                .map(|line| line.line.as_str())
+                .collect::<Vec<_>>(),
+            vec!["- `src/lib.rs::parse`, `src/b.rs::other` — 2 callers"]
+        );
     }
 
     #[test]

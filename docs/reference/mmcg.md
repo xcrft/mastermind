@@ -78,7 +78,7 @@ after the command name.
 |---|---|
 | Current with the files | The same answer as without it |
 | Behind the files: a file was changed, added or deleted after `index` | `query`, `map` and `repo-map` give the old answer, with no warning. `impact` exits 1 with `index_stale` |
-| Built by an older extractor | The answer, and the stale-index warning, because that check is one metadata read |
+| Built by an older extractor | The repository's own index is rebuilt first, as without the flag, because that check is one metadata read |
 | Missing or with an old schema | The same error and exit 1 as without it |
 
 The flag saves only the time of the scan. The gain is largest for `query` and
@@ -89,6 +89,26 @@ flag does not skip it. See [change impact freshness](#change-impact-freshness).
 
 Use the flag only when the index is built after every change, such as a mirror
 that runs `index` after each fetch. Never use it on a working tree.
+
+### Index from an older extractor
+
+When a release changes the extractors, an existing index holds rows the new
+extractors would not write. `query`, `map`, `repo-map` and `impact` rebuild
+such an index before they answer, so the answer is never from the old rows.
+They print `re-indexed: the index was built by an older extractor, ...` on
+stderr, and stdout stays the same. The rebuild is `mastermind index .` with
+the same rules, on the repository's own `ROOT/.mastermind/mmcg.db` only. It
+runs even with `--skip-freshness-check`.
+
+| Case | Result |
+|---|---|
+| The repository's own index | Rebuilt, then the command answers |
+| A custom `--index` that is not `ROOT/.mastermind/mmcg.db`, or an index of another repository root | Not touched. `impact` exits 1 with `index_stale`. The other commands exit 1 with an error that starts with `index_stale:` |
+| The rebuild fails, such as another writer holding the index, or a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays |
+| An index with no indexed files | Not rebuilt. The command reports the empty index as before |
+
+The MCP server does the same for its managed index. See
+[managed index refresh](mcp.md#managed-index-refresh).
 
 ### Which files get indexed
 
@@ -207,7 +227,7 @@ for a source that differs from the recorded commit and
 | `index_missing` | No index file, an empty one, or one that never indexed a repository | `mastermind index .` |
 | `schema_incompatible` | The index has an older or newer schema than this binary | `mastermind index .` for an older one, a newer mastermind for a newer one |
 | `index_unavailable` | The file exists but does not open as an index | Move it away and run `mastermind index .` |
-| `index_stale` | A source file differs from the index | `mastermind index .` |
+| `index_stale` | A source file differs from the index, or the index was built by an older extractor and could not be rebuilt | `mastermind index .` |
 | `root_mismatch` | The index belongs to another repository root | Pass the right `--index` or `--root` |
 
 ### Question-specific shortlist (`repo-map`)

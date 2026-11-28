@@ -1291,7 +1291,10 @@ fn handle_tools_call_inner(
         Some(Err(HandlerError::RebuildRequired | HandlerError::IndexBusy))
     );
     let mut result = match handled {
-        Some(Ok(payload)) => tool_result(version, payload, false),
+        Some(Ok(payload)) => {
+            let payload = report_extractor_rebuild(store, payload);
+            tool_result(version, payload, false)
+        }
         Some(Err(handler_error)) => match handler_error {
             HandlerError::InvalidArguments(message) => {
                 tool_result(version, json!({ "error": message }), true)
@@ -1356,11 +1359,31 @@ fn handle_tools_call_inner(
         }
         _ => {}
     }
+    let _ = store.take_extractor_rebuild();
     store.pop_work_budget();
     if owns_request_guard {
         let _ = store.take_interrupt_source();
     }
     result
+}
+
+/// An index from an older extractor contract is rebuilt before the tool
+/// answers. Say so in the payload, so the client knows the rows are new.
+fn report_extractor_rebuild(store: &Store, mut payload: Value) -> Value {
+    let Some(files_indexed) = store.take_extractor_rebuild() else {
+        return payload;
+    };
+    if let Value::Object(object) = &mut payload {
+        object.insert(
+            "index_refreshed".into(),
+            json!({
+                "reason": "extractor_contract",
+                "files_reindexed": files_indexed,
+                "guidance": "the index was built by an older extractor, so this request re-indexed the repository before it answered"
+            }),
+        );
+    }
+    payload
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5438,6 +5461,39 @@ mod tests {
             drop(store);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn an_older_extractor_contract_is_rebuilt_and_reported_once() {
+        let (root, mut store) = impact_fixture("older-extractor-rebuild");
+        store
+            .set_meta(
+                crate::indexer::EXTRACTOR_CONTRACT_META_KEY,
+                "mmcg-extractors-v1",
+            )
+            .unwrap();
+        assert!(!store.extractor_contract_current().unwrap());
+        let call = |store: &mut crate::store::Store| {
+            handle_tools_call(
+                ProtocolVersion::Current,
+                store,
+                &json!({ "name": "mmcg_search", "arguments": { "name": "value" } }),
+            )
+            .unwrap()
+        };
+
+        let first = call(&mut store);
+
+        assert_eq!(first["isError"], false, "{first}");
+        let refreshed = &first["structuredContent"]["index_refreshed"];
+        assert_eq!(refreshed["reason"], "extractor_contract", "{first}");
+        assert!(refreshed["files_reindexed"].as_u64().unwrap() >= 1);
+        assert!(store.extractor_contract_current().unwrap());
+        let second = call(&mut store);
+        assert_eq!(second["isError"], false, "{second}");
+        assert!(second["structuredContent"].get("index_refreshed").is_none());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

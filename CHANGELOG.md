@@ -63,6 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The extractor contract is `mmcg-extractors-v11`. The next `index` after an
   upgrade rebuilds the codegraph.
+- `query`, `map`, `repo-map` and `impact` rebuild an index from an older
+  extractor before they answer, and print `re-indexed:` on stderr. They used
+  to warn and answer from the old rows, and `impact` did not check the
+  contract at all. Only the repository's own `.mastermind/mmcg.db` is rebuilt,
+  also with `--skip-freshness-check`. A custom `--index`, or a rebuild that
+  fails, exits 1 with `index_stale`. `mmcg_*` MCP tools already refreshed such
+  an index, and their answer now has an `index_refreshed` object when they did.
 
 ## [5.0.0] - 2026-11-27
 

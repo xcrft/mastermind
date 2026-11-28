@@ -3038,6 +3038,14 @@ pub struct PendingFile {
     pub edges: Vec<PendingEdge>,
 }
 
+/// A C/C++ enum row, keyed by its name and the names of its parents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CppEnumRow {
+    pub file_path: String,
+    pub key: String,
+    pub signature: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct PendingSymbol {
     pub name: String,
@@ -6336,6 +6344,33 @@ impl Store {
 
     /// All paths currently in the index. The indexer uses this to detect
     /// deletions — paths no longer on disk get purged at the end of an index run.
+    /// Every C/C++ enum row with its name qualified by its parent rows.
+    pub(crate) fn cpp_enum_rows(&self) -> SqlResult<Vec<CppEnumRow>> {
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE chain(enum_id, parent, key) AS (
+                 SELECT id, parent_id, name FROM symbols
+                  WHERE kind = 'enum' AND language = 'cpp'
+                 UNION ALL
+                 SELECT chain.enum_id, symbols.parent_id,
+                        CASE WHEN symbols.name = '<module>' THEN chain.key
+                             ELSE symbols.name || '::' || chain.key END
+                   FROM chain JOIN symbols ON symbols.id = chain.parent
+             )
+             SELECT symbols.file_path, chain.key, symbols.signature
+               FROM chain JOIN symbols ON symbols.id = chain.enum_id
+              WHERE chain.parent IS NULL
+              ORDER BY symbols.file_path, symbols.id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(CppEnumRow {
+                file_path: row.get(0)?,
+                key: row.get(1)?,
+                signature: row.get(2)?,
+            })
+        })?;
+        rows.collect()
+    }
+
     pub fn indexed_paths(&self) -> SqlResult<Vec<String>> {
         let mut stmt = self.conn.prepare("SELECT path FROM files ORDER BY path")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;

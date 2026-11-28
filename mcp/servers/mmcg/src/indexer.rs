@@ -904,16 +904,25 @@ impl Indexer {
                 ensure_indexing_active(store)?;
                 let rel = repository_relative_path(&self.root, &path)?;
                 match outcome {
-                    Ok(indexed) => {
+                    Ok(mut indexed) => {
+                        let left_out = crate::opaque_enums::leave_out_defined_elsewhere(
+                            store,
+                            &mut indexed.pending,
+                            &mut indexed.documentation,
+                        )
+                        .map_err(store_error)?;
                         stats.symbols_total += indexed.pending.symbols.len() as u32;
                         stats.edges_total += indexed.pending.edges.len() as u32;
                         if let Some(lang) = guess_language_for(&indexed.pending.path) {
                             *stats.by_language.entry(lang.to_string()).or_insert(0) += 1;
                         }
+                        let committed_path = indexed.pending.path.clone();
                         match store
                             .commit_file_with_concepts(indexed.pending, indexed.documentation)
                         {
                             Ok(()) => {
+                                crate::opaque_enums::record(store, &committed_path, left_out)
+                                    .map_err(store_error)?;
                                 stats.files_indexed += 1;
                                 #[cfg(test)]
                                 if let Some(callback) = &self.after_file_commit {
@@ -962,6 +971,8 @@ impl Indexer {
                 stats.files_purged += 1;
             }
         }
+        ensure_indexing_active(store)?;
+        self.reconcile_opaque_enums_locked(store)?;
 
         // Phase 6: refresh the one durable Markdown search corpus. Task specs
         // are indexed as `task_spec` rows and queried through the same bounded
@@ -1333,18 +1344,69 @@ impl Indexer {
         let _writer = store.lock_writer().map_err(store_error)?;
         let parsed = parse_one_with_concepts(path, &self.root, extractor.as_ref());
         ensure_indexing_active(store)?;
-        match parsed {
-            Ok(indexed) => store
-                .commit_file_with_concepts(indexed.pending, indexed.documentation)
-                .map_err(store_error),
+        let outcome = match parsed {
+            Ok(indexed) => self.commit_leaving_out_opaque_enums(store, indexed),
             Err(skipped @ IndexError::Skipped(_)) => {
                 store
                     .purge_file(&repository_relative_path(&self.root, path)?)
                     .map_err(store_error)?;
                 Err(skipped)
             }
-            Err(error) => Err(error),
+            Err(error) => return Err(error),
+        };
+        self.reconcile_opaque_enums_locked(store)?;
+        outcome
+    }
+
+    /// Bring every C/C++ opaque enum row in line with the definitions in
+    /// other files. The watcher calls this after it purges a file.
+    pub fn reconcile_opaque_enums(&self, store: &mut Store) -> Result<(), IndexError> {
+        ensure_indexing_active(store)?;
+        let _writer = store.lock_writer().map_err(store_error)?;
+        self.reconcile_opaque_enums_locked(store)
+    }
+
+    /// Parse again each file whose opaque enum rows no longer match the
+    /// definitions in other files. Parsing applies the rule, so one pass is
+    /// enough: it changes only opaque rows, never a definition. A file that
+    /// fails to parse keeps its rows until the next index.
+    fn reconcile_opaque_enums_locked(&self, store: &mut Store) -> Result<(), IndexError> {
+        for rel in crate::opaque_enums::files_to_reindex(store).map_err(store_error)? {
+            ensure_indexing_active(store)?;
+            let path = self.root.join(&rel);
+            let Some(extractor) = extractor_for_path(&path) else {
+                continue;
+            };
+            match parse_one_with_concepts(&path, &self.root, extractor.as_ref()) {
+                Ok(indexed) => match self.commit_leaving_out_opaque_enums(store, indexed) {
+                    Ok(()) => {}
+                    Err(IndexError::Busy) => return Err(IndexError::Busy),
+                    Err(_) => {}
+                },
+                Err(error @ (IndexError::Cancelled | IndexError::DeadlineExceeded))
+                | Err(error @ IndexError::LimitExceeded { .. }) => return Err(error),
+                Err(_) => {}
+            }
         }
+        Ok(())
+    }
+
+    fn commit_leaving_out_opaque_enums(
+        &self,
+        store: &mut Store,
+        mut indexed: IndexedPendingFile,
+    ) -> Result<(), IndexError> {
+        let left_out = crate::opaque_enums::leave_out_defined_elsewhere(
+            store,
+            &mut indexed.pending,
+            &mut indexed.documentation,
+        )
+        .map_err(store_error)?;
+        let path = indexed.pending.path.clone();
+        store
+            .commit_file_with_concepts(indexed.pending, indexed.documentation)
+            .map_err(store_error)?;
+        crate::opaque_enums::record(store, &path, left_out).map_err(store_error)
     }
 }
 
@@ -2907,6 +2969,111 @@ mod incremental_tests {
         assert!(stats.extractor_contract_rebuilt);
         assert_eq!(stats.files_indexed, 1);
         assert!(store.extractor_contract_current().unwrap());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    fn enum_rows(store: &Store) -> Vec<(String, String, bool)> {
+        store
+            .cpp_enum_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                let opaque = crate::opaque_enums::is_opaque("enum", row.signature.as_deref());
+                (row.file_path, row.key, opaque)
+            })
+            .collect()
+    }
+
+    fn row(file: &str, key: &str, opaque: bool) -> (String, String, bool) {
+        (file.to_string(), key.to_string(), opaque)
+    }
+
+    #[test]
+    fn an_opaque_enum_defined_in_another_file_is_one_row() {
+        let (dir, db) = setup("opaque_enum_across_files");
+        fs::write(
+            dir.join("tone.hpp"),
+            "enum class Tone : int;\nnamespace paint { enum class Hue : int; }\nenum class Hue : int;\n",
+        )
+        .unwrap();
+        let definition = "#include \"tone.hpp\"\nenum class Tone : int { Warm, Cool };\n\
+                          namespace paint { enum class Hue : int { Red }; }\n";
+        fs::write(dir.join("tone.cpp"), definition).unwrap();
+        let mut store = Store::open(&db).unwrap();
+        let indexer = Indexer::new(&dir);
+        indexer.index_all(&mut store, false).unwrap();
+        let merged = vec![
+            row("tone.cpp", "Tone", false),
+            row("tone.cpp", "paint::Hue", false),
+            row("tone.hpp", "Hue", true),
+        ];
+        assert_eq!(enum_rows(&store), merged, "a full index");
+        let explained = crate::queries::explain(&store, "Tone", None).unwrap();
+        assert!(
+            matches!(
+                explained.match_status,
+                crate::queries::ExplainMatchStatus::Matched
+            ),
+            "explain Tone finds one definition"
+        );
+
+        // Only the definition file changes, and the definition goes.
+        fs::write(
+            dir.join("tone.cpp"),
+            "#include \"tone.hpp\"\nint unrelated;\n",
+        )
+        .unwrap();
+        let stats = indexer.index_all(&mut store, false).unwrap();
+        assert!(stats.complete());
+        assert_eq!(
+            enum_rows(&store),
+            vec![
+                row("tone.hpp", "Tone", true),
+                row("tone.hpp", "paint::Hue", true),
+                row("tone.hpp", "Hue", true),
+            ],
+            "the opaque rows come back"
+        );
+
+        // The definition comes back in one watcher write.
+        fs::write(dir.join("tone.cpp"), definition).unwrap();
+        indexer
+            .index_one(&mut store, &dir.join("tone.cpp"))
+            .unwrap();
+        assert_eq!(enum_rows(&store), merged, "a single-file write");
+
+        // Only the header changes.
+        fs::write(
+            dir.join("tone.hpp"),
+            "// palette\nenum class Tone : int;\nnamespace paint { enum class Hue : int; }\nenum class Hue : int;\n",
+        )
+        .unwrap();
+        indexer
+            .index_one(&mut store, &dir.join("tone.hpp"))
+            .unwrap();
+        assert_eq!(enum_rows(&store), merged, "a header write");
+        indexer.index_all(&mut store, true).unwrap();
+        assert_eq!(enum_rows(&store), merged, "a forced full index");
+
+        // The definition file goes.
+        fs::remove_file(dir.join("tone.cpp")).unwrap();
+        indexer.index_all(&mut store, false).unwrap();
+        assert_eq!(
+            enum_rows(&store),
+            vec![
+                row("tone.hpp", "Tone", true),
+                row("tone.hpp", "paint::Hue", true),
+                row("tone.hpp", "Hue", true),
+            ],
+            "a purged definition"
+        );
+        assert_eq!(
+            store
+                .meta_value(crate::opaque_enums::SHADOWED_META_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("{}")
+        );
         fs::remove_dir_all(&dir).ok();
     }
 

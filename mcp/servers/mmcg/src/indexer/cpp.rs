@@ -174,10 +174,12 @@ fn walk(
                 if opaque && file_defines_enum(&child, source, name.as_deref().unwrap()) {
                     continue;
                 }
+                // An opaque enum keeps its `;`, which is how a row tells it
+                // from a definition when another file defines the enum.
                 let signature = if has_body {
                     signature_until_body(&child, source)
                 } else {
-                    node_text(&child, source).map(|text| text.trim().to_string())
+                    node_text(&child, source).map(|text| format!("{};", text.trim()))
                 };
                 push_def_with_decorators(
                     pending,
@@ -932,9 +934,9 @@ mod tests {
         assert_eq!(
             enums,
             vec![
-                ("Tone", 1, Some("enum class Tone : int")),
-                ("Level", 2, Some("enum Level : unsigned char")),
-                ("Mode", 3, Some("enum struct Mode")),
+                ("Tone", 1, Some("enum class Tone : int;")),
+                ("Level", 2, Some("enum Level : unsigned char;")),
+                ("Mode", 3, Some("enum struct Mode;")),
                 ("Color", 7, Some("enum Color")),
             ]
         );

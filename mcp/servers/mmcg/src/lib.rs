@@ -42,6 +42,7 @@ pub mod lessons;
 pub mod mcp;
 pub mod miner;
 pub mod onboarding;
+mod opaque_enums;
 pub mod permission_lint;
 pub mod policy;
 mod project_claims;

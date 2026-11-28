@@ -238,7 +238,9 @@ fn handle_event(
                     }
                 }
             }
-            if let Err(error) = purge(store, purge_paths, "rename purged") {
+            if let Err(error) = purge(store, purge_paths, "rename purged")
+                .and_then(|()| indexer.reconcile_opaque_enums(store))
+            {
                 return record_index_error(pending, Instant::now(), error);
             }
 
@@ -432,7 +434,9 @@ fn flush_settled(
         match path.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 pending.paths.remove(&path);
-                if let Err(error) = purge_removed(store, &path, indexer.root()) {
+                if let Err(error) = purge_removed(store, &path, indexer.root())
+                    .and_then(|()| indexer.reconcile_opaque_enums(store))
+                {
                     return record_index_error(pending, now, error);
                 }
                 continue;

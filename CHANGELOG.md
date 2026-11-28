@@ -51,8 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mastermind doctor` reports a program in a Windows temporary directory as
   `Runs a program from a temporary directory`. It matched only paths that start
   with `/`. It now matches `C:/tmp/x`, `C:\Temp\x`, `C:\Users\me\AppData\Local\Temp\x`,
-  `C:\Windows\Temp\x`, `%TEMP%\x`, `%TMP%\x`, `$env:TEMP\x` and `$env:TMP\x`,
-  as the program or as the script of a shell or interpreter.
+  `C:\Windows\Temp\x`, `\\?\C:\Temp\x`, `\\server\share\Temp\x`,
+  `%TEMP%\x`, `%TMP%\x`, `%LOCALAPPDATA%\Temp\x`,
+  `%USERPROFILE%\AppData\Local\Temp\x` and the same variables in `$env:` form,
+  as the program or as the script of a shell or interpreter. `.` and `..` are
+  resolved first.
 
 - A Pre-edit Snapshot item that starts with a file span, such as
   `` - `foo.vue` and `Widget` — 2 callers ``, claims `Widget`. It used to claim

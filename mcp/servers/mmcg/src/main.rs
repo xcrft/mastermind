@@ -1924,6 +1924,26 @@ enum QueryCmd {
         #[arg(long, value_name = "PATH")]
         document_graph: Option<PathBuf>,
     },
+    /// Reviewed lessons tied to the given paths, symbols or triggers, with
+    /// every hashed anchor checked against the current files.
+    Engrams {
+        /// Repository-relative path or directory the work touches. Repeatable.
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
+        /// Indexed symbol name the work touches. Repeatable.
+        #[arg(long = "symbol", value_name = "NAME")]
+        symbols: Vec<String>,
+        /// `check:<id>`, `error:<code>`, `command:<text>` or `tool:<name>`. Repeatable.
+        #[arg(long = "trigger", value_name = "KIND:VALUE")]
+        triggers: Vec<String>,
+        #[arg(long, default_value = "all", value_parser = ["all", "project", "personal"])]
+        scope: String,
+        #[arg(long, default_value_t = mmcg::engram::DEFAULT_TOP, value_parser = clap::value_parser!(u32).range(1..=mmcg::engram::MAX_TOP as i64))]
+        top: u32,
+    },
+    /// Print an engram anchor with the current hash of its lines or symbol:
+    /// `src/a.rs#L10-L24`, `src/a.rs#L10` or `src/a.rs#symbol_name`.
+    EngramAnchor { target: String },
     /// List files whose top-level imports reference the given name or path.
     ImportedBy {
         /// Name or fully-qualified path to look up

@@ -1,7 +1,7 @@
 # MCP server
 
-`mastermind serve` runs the Mastermind MCP server over stdio. It exposes 37 tools
-over the local index: 22 queries that may refresh the managed index first, 14
+`mastermind serve` runs the Mastermind MCP server over stdio. It exposes 38 tools
+over the local index: 22 queries that may refresh the managed index first, 15
 read-only operations and `mmcg_mining_submit`, which stages source-cited
 proposals. There is no arbitrary SQL or executable plugin. Tool annotations are
 advisory and tool content is untrusted repository data, so neither grants a
@@ -217,6 +217,7 @@ and the Markdown file stays the source of truth.
 | `mmcg_history` | `query`, optional `kind`, `top` (default 10, max 50), `document_graph` | Ranked project history. See [history search](#history-search) |
 | `mmcg_docs` | `query`, optional `top` (default 10, max 50) | Markdown sections from the history corpus, root `README.md` and `docs/**/*.md`, with heading chains and line ranges. An older section parser reports `section_extractor_current: false` and withholds excerpts. Docs with detected secrets are skipped |
 | `mmcg_project_profile` | Optional `query` (max 256 characters), `top` (default 12, max 32) | Sections and claim candidates from the root `CONTEXT.md`. See [project profile](#project-profile) |
+| `mmcg_engrams` | Optional `paths`, `symbols`, `triggers` (32 selectors in total), `scope` (`all`, `project` or `personal`), `top` (default 8, max 32) | Active lessons with every hashed anchor checked against the current files. See [engram memory](engram.md) |
 | `mmcg_context` | `since`, `role`, optional `paths`, `workflow`, `query`, `budget_tokens` (1,024-16,000, default 8,000) | A read-only context packet. See [context packets](persona.md#context-packets) |
 | `mmcg_profile` | Optional `paths` (max 64), `role`, `workflow`, `budget_tokens` (256-8,000, default from `init --profile-budget`, else 4,000) | The reviewed personal profile. See [profile access](persona.md#profile-access) |
 | `mmcg_mining_submit` | `ticket_id` from the prompt hook, `candidates` (0-2 objects with `when`, `behavior`, `exception`, `evidence_kind`, `quote`) | Stages candidates that cite exact user prose. See [mining in the current task](persona.md#mining-in-the-current-task) |

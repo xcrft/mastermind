@@ -1786,6 +1786,31 @@ fn execute(store: &Store, q: QueryCmd) -> Result<Value, Box<dyn std::error::Erro
             let diff = queries::symbols_changed_since(store, &root, &git_ref)?;
             serde_json::to_value(diff)?
         }
+        QueryCmd::Engrams {
+            paths,
+            symbols,
+            triggers,
+            scope,
+            top,
+        } => {
+            let scope = mmcg::engram::ScopeFilter::parse(&scope).ok_or("invalid engram scope")?;
+            let selection = mmcg::engram::Selection::new(paths, symbols, triggers, scope, top)?;
+            let home = mmcg::engram::default_home();
+            serde_json::to_value(mmcg::engram::select(
+                store,
+                home.as_deref(),
+                &selection,
+                mmcg::engram::today_days(),
+            ))?
+        }
+        QueryCmd::EngramAnchor { target } => {
+            let target = mmcg::engram::parse_target(&target).map_err(|error| error.code())?;
+            let root = store
+                .meta_value("index_root")?
+                .ok_or("index has no repository identity; run `mastermind index .`")?;
+            let anchor = mmcg::engram::anchor_for(Path::new(&root), Some(store), &target)?;
+            serde_json::json!({ "anchor": anchor.render() })
+        }
         QueryCmd::ImportedBy {
             query,
             match_kind,

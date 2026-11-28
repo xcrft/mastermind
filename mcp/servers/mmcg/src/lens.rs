@@ -484,6 +484,9 @@ impl LensError {
                 ChangeImpactError::IndexStale => {
                     "the index is stale; run `mastermind index .` and refresh".into()
                 }
+                ChangeImpactError::RebuildRequired => {
+                    "the index needs a rebuild; run `mastermind index .` and refresh".into()
+                }
                 ChangeImpactError::SnapshotChanged => {
                     "repository or index changed during analysis; refresh Lens".into()
                 }

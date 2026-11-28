@@ -127,9 +127,11 @@ pub fn rebuild_managed_index(
     let out_of_budget =
         expired || matches!(fresh.take_interrupt_source(), Some(InterruptSource::Budget));
     fresh.pop_work_budget();
+    // The deadline can stop a write that the indexer then reports as a plain
+    // error or as a finished run, so the budget marker decides first.
     let stats = match indexed {
-        Some(Ok(stats)) if stats.complete() => stats,
         _ if out_of_budget => return Err(RebuildError::BudgetExceeded),
+        Some(Ok(stats)) if stats.complete() => stats,
         Some(Ok(stats)) => {
             return Err(failed(format!(
                 "{} files failed to index",
@@ -137,6 +139,9 @@ pub fn rebuild_managed_index(
             )))
         }
         Some(Err(IndexError::Busy)) => return Err(RebuildError::Busy),
+        Some(Err(IndexError::DeadlineExceeded | IndexError::Cancelled)) => {
+            return Err(RebuildError::BudgetExceeded)
+        }
         Some(Err(error)) => return Err(failed(error)),
         None => return Err(RebuildError::BudgetExceeded),
     };

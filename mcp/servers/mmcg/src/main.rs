@@ -2348,11 +2348,20 @@ fn run_cli_inner(
                 .canonicalize()
                 .map_err(|_| mmcg::queries::ChangeImpactError::RootMismatch)?;
             let index_path = index_path_for_root(index_override.as_deref(), &root);
-            if commands::query::rebuild_outdated_extractor(&index_path, Some(&root)).is_err() {
-                eprintln!(
-                    "the index was built by an older extractor and could not be rebuilt, run `mastermind index .`"
-                );
-                return Err(mmcg::queries::ChangeImpactError::IndexStale.into());
+            match commands::query::rebuild_outdated_extractor(&index_path, Some(&root)) {
+                Ok(_) => {}
+                Err(commands::query::OutdatedIndex::RebuildRequired) => {
+                    eprintln!(
+                        "the index was built by an older extractor and its rebuild did not fit MMCG_QUERY_BUDGET_MS, run `mastermind index .`"
+                    );
+                    return Err(mmcg::queries::ChangeImpactError::RebuildRequired.into());
+                }
+                Err(_) => {
+                    eprintln!(
+                        "the index was built by an older extractor and could not be rebuilt, run `mastermind index .`"
+                    );
+                    return Err(mmcg::queries::ChangeImpactError::IndexStale.into());
+                }
             }
             let store = commands::query::open_impact_store(&index_path)?;
             let top =
@@ -4109,6 +4118,10 @@ mod tests {
                 "schema_incompatible",
             ),
             (mmcg::queries::ChangeImpactError::IndexStale, "index_stale"),
+            (
+                mmcg::queries::ChangeImpactError::RebuildRequired,
+                "index_rebuild_required",
+            ),
             (
                 mmcg::queries::ChangeImpactError::SnapshotChanged,
                 "snapshot_changed",

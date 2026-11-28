@@ -65,6 +65,8 @@ pub(crate) enum OutdatedIndex {
     /// command works on, so rebuilding it could rewrite another repository's
     /// index.
     Custom,
+    /// The rebuild did not fit `MMCG_QUERY_BUDGET_MS`. The old index stays.
+    RebuildRequired,
     Failed(String),
 }
 
@@ -75,6 +77,10 @@ impl std::fmt::Display for OutdatedIndex {
             Self::Custom => write!(
                 f,
                 "index_stale: the index was built by an older extractor and is not the repository's own .mastermind/mmcg.db, so it is not rebuilt automatically; {advice}"
+            ),
+            Self::RebuildRequired => write!(
+                f,
+                "index_rebuild_required: the index was built by an older extractor and rebuilding it did not fit MMCG_QUERY_BUDGET_MS; run `mastermind index .` in the repository or raise MMCG_QUERY_BUDGET_MS"
             ),
             Self::Failed(reason) => write!(
                 f,
@@ -98,6 +104,20 @@ impl std::error::Error for OutdatedIndex {}
 pub(crate) fn rebuild_outdated_extractor(
     index_path: &Path,
     expected_root: Option<&Path>,
+) -> Result<bool, OutdatedIndex> {
+    rebuild_outdated_extractor_within(
+        index_path,
+        expected_root,
+        WorkBudget::from_millis(query_budget_ms_from_env(DEFAULT_CLI_BUDGET_MS)),
+    )
+}
+
+/// The rebuild runs under the command's own `MMCG_QUERY_BUDGET_MS`, as an
+/// MCP refresh does, and stops with `index_rebuild_required` when it runs out.
+fn rebuild_outdated_extractor_within(
+    index_path: &Path,
+    expected_root: Option<&Path>,
+    budget: WorkBudget,
 ) -> Result<bool, OutdatedIndex> {
     let Ok(store) = Store::open_read_only(index_path) else {
         return Ok(false);
@@ -126,9 +146,10 @@ pub(crate) fn rebuild_outdated_extractor(
     let Some(root) = managed else {
         return Err(OutdatedIndex::Custom);
     };
-    let rebuilt =
-        mmcg::rebuild::rebuild_managed_index(&root, mmcg::store::WorkBudget::UNLIMITED)
-            .map_err(|error| OutdatedIndex::Failed(error.to_string()))?;
+    let rebuilt = mmcg::rebuild::rebuild_managed_index(&root, budget).map_err(|error| match error {
+        mmcg::rebuild::RebuildError::BudgetExceeded => OutdatedIndex::RebuildRequired,
+        error => OutdatedIndex::Failed(error.to_string()),
+    })?;
     eprintln!(
         "re-indexed: the index was built by an older extractor, so {} files were indexed again before the answer",
         rebuilt.map_or(0, |rebuilt| rebuilt.files_indexed)
@@ -2720,6 +2741,21 @@ mod outdated_extractor_tests {
         writer.execute_batch("ROLLBACK").unwrap();
         assert!(matches!(error, OutdatedIndex::Failed(_)), "{error}");
         assert!(error.to_string().starts_with("index_stale:"));
+        assert!(!contract_current(&index));
+    }
+
+    #[test]
+    fn a_rebuild_over_the_budget_is_rebuild_required_and_keeps_the_old_index() {
+        let (_directory, index) = outdated_repository();
+        let budget = WorkBudget {
+            deadline: Some(std::time::Duration::from_nanos(1)),
+            op_ticks: None,
+        };
+
+        let error = rebuild_outdated_extractor_within(&index, None, budget).unwrap_err();
+
+        assert!(matches!(error, OutdatedIndex::RebuildRequired), "{error}");
+        assert!(error.to_string().starts_with("index_rebuild_required:"));
         assert!(!contract_current(&index));
     }
 

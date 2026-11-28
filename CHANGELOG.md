@@ -81,7 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an index, and their answer now has an `index_refreshed` object when they did.
   The rebuild indexes a copy, `.mastermind/mmcg.db.rebuild`, and copies it
   back in one SQLite transaction only when it is complete. A failed or killed
-  rebuild leaves the old index as it was.
+  rebuild leaves the old index as it was. The rebuild runs under
+  `MMCG_QUERY_BUDGET_MS`, as an MCP refresh does, and a rebuild that does not
+  fit exits 1 with `index_rebuild_required`.
 
 ## [5.0.0] - 2026-11-27
 

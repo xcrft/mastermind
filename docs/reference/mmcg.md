@@ -113,6 +113,7 @@ busy.
 | The repository's own index | Rebuilt, then the command answers |
 | A custom `--index` that is not `ROOT/.mastermind/mmcg.db`, or an index of another repository root | Not touched. `impact` exits 1 with `index_stale`. The other commands exit 1 with an error that starts with `index_stale:` |
 | The rebuild fails, such as another writer or rebuild holding the index, or a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays unchanged |
+| The rebuild does not fit `MMCG_QUERY_BUDGET_MS` (default 60 seconds, `0` is no limit) | The old index stays. `impact` exits 1 with `index_rebuild_required`. The other commands exit 1 with an error that starts with `index_rebuild_required:`. Run `mastermind index .`, which has no budget, or raise the budget |
 | An index with no indexed files | Not rebuilt. The command reports the empty index as before |
 
 The MCP server does the same for its managed index. See
@@ -236,6 +237,7 @@ for a source that differs from the recorded commit and
 | `schema_incompatible` | The index has an older or newer schema than this binary | `mastermind index .` for an older one, a newer mastermind for a newer one |
 | `index_unavailable` | The file exists but does not open as an index | Move it away and run `mastermind index .` |
 | `index_stale` | A source file differs from the index, or the index was built by an older extractor and could not be rebuilt | `mastermind index .` |
+| `index_rebuild_required` | The index was built by an older extractor and its rebuild did not fit `MMCG_QUERY_BUDGET_MS` | `mastermind index .` or a larger `MMCG_QUERY_BUDGET_MS` |
 | `root_mismatch` | The index belongs to another repository root | Pass the right `--index` or `--root` |
 
 ### Question-specific shortlist (`repo-map`)

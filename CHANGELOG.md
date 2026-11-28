@@ -66,6 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mastermind status` says when the extractor contract is outdated. It used
+  to print `Index stale_or_incomplete` with 0 stale files and no reason.
+
 - A document graph path with a C1 control character (U+0080 to U+009F) is
   `unsafe_path`, like a C0 control character or DEL. It used to pass the check.
 

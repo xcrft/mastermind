@@ -46,14 +46,50 @@ fn git(root: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
-#[test]
-fn the_impact_skills_name_the_status_fields_of_a_current_index() {
+fn indexed_repository() -> tempfile::TempDir {
     let source = tempfile::tempdir().unwrap();
     std::fs::write(source.path().join("lib.rs"), "pub fn current() {}\n").unwrap();
     git(source.path(), &["init", "-q"]);
     git(source.path(), &["add", "."]);
     git(source.path(), &["commit", "-q", "-m", "start"]);
     assert!(mastermind(&["index"], source.path()).status.success());
+    source
+}
+
+#[test]
+fn status_names_an_outdated_extractor_contract() {
+    let source = indexed_repository();
+    let index = rusqlite::Connection::open(source.path().join(".mastermind/mmcg.db")).unwrap();
+    index
+        .execute(
+            "UPDATE meta SET value = 'mmcg-extractors-v11' WHERE key = 'extractor_contract_version'",
+            [],
+        )
+        .unwrap();
+    drop(index);
+
+    let text = mastermind(&["status"], source.path());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Index stale_or_incomplete: 1 files"),
+        "{text}"
+    );
+    assert!(
+        text.contains("The extractor contract is outdated"),
+        "{text}"
+    );
+
+    let json = mastermind(&["status", "--json"], source.path());
+    let status: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        status["project"]["index"]["extractor_contract_current"],
+        false
+    );
+}
+
+#[test]
+fn the_impact_skills_name_the_status_fields_of_a_current_index() {
+    let source = indexed_repository();
 
     let text = mastermind(&["status"], source.path());
     assert!(

@@ -8,8 +8,11 @@
 //! left-out enum by file, so the row comes back once no other file defines
 //! it. A file that still breaks this rule after a write is parsed again.
 
-use crate::store::{PendingConceptCorpus, PendingEdge, PendingFile, PendingSymbol, Store};
-use rusqlite::Result as SqlResult;
+use crate::store::{
+    meta_value_on, set_meta_on, PendingConceptCorpus, PendingEdge, PendingFile, PendingSymbol,
+    Store,
+};
+use rusqlite::{Connection, Result as SqlResult};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) const SHADOWED_META_KEY: &str = "cpp_shadowed_opaque_enums";
@@ -164,17 +167,35 @@ pub(crate) fn remove_symbols(
 }
 
 /// Records which opaque enums of `path` were left out after its commit.
-pub(crate) fn record(store: &Store, path: &str, keys: BTreeSet<String>) -> SqlResult<()> {
-    let mut all = shadowed(store)?;
+fn record_on(connection: &Connection, path: &str, keys: &BTreeSet<String>) -> SqlResult<()> {
+    let mut all: Shadowed = meta_value_on(connection, SHADOWED_META_KEY)?
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default();
     let changed = if keys.is_empty() {
         all.remove(path).is_some()
     } else {
-        all.insert(path.to_string(), keys.clone()) != Some(keys)
+        all.insert(path.to_string(), keys.clone()).as_ref() != Some(keys)
     };
     if changed {
-        write_shadowed(store, &all)?;
+        let value = serde_json::to_string(&all).unwrap_or_else(|_| "{}".to_string());
+        set_meta_on(connection, SHADOWED_META_KEY, &value)?;
     }
     Ok(())
+}
+
+/// Commits `pending` and records `keys`, the enums [`leave_out_defined_elsewhere`]
+/// left out of it, in one transaction. A file is never written with keys that
+/// do not match its rows.
+pub(crate) fn commit_recording(
+    store: &mut Store,
+    pending: PendingFile,
+    documentation: PendingConceptCorpus,
+    keys: BTreeSet<String>,
+) -> SqlResult<()> {
+    let path = pending.path.clone();
+    store.commit_file_with_concepts_and(pending, documentation, |connection| {
+        record_on(connection, &path, &keys)
+    })
 }
 
 /// Indexed files whose rows break the rule now: an opaque row that another

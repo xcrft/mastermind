@@ -2791,7 +2791,7 @@ pub struct IndexedCommit {
     pub changed_paths: BTreeSet<String>,
 }
 
-fn meta_value_on(connection: &Connection, key: &str) -> SqlResult<Option<String>> {
+pub(crate) fn meta_value_on(connection: &Connection, key: &str) -> SqlResult<Option<String>> {
     connection
         .query_row(
             "SELECT value FROM meta WHERE key = ?1",
@@ -2953,7 +2953,7 @@ fn note_file_row_write_on(connection: &Connection, path: &str) -> SqlResult<()> 
     write_recorded_commit_on(connection, &recorded)
 }
 
-fn set_meta_on(connection: &Connection, key: &str, value: &str) -> SqlResult<()> {
+pub(crate) fn set_meta_on(connection: &Connection, key: &str, value: &str) -> SqlResult<()> {
     connection.execute(
         "INSERT INTO meta(key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -5751,17 +5751,20 @@ impl Store {
         } else {
             Some(PendingConceptCorpus::default())
         };
-        let result = self.commit_file_inner(pending, corpus);
+        let result = self.commit_file_inner(pending, corpus, |_| Ok(()));
         if result.is_err() {
             let _ = self.mark_concept_contract_dirty();
         }
         result
     }
 
-    pub(crate) fn commit_file_with_concepts(
+    /// Commit a parsed file with its concept documents. `also` runs in the
+    /// same transaction, and when it fails the file is not written.
+    pub(crate) fn commit_file_with_concepts_and(
         &mut self,
         pending: PendingFile,
         corpus: PendingConceptCorpus,
+        also: impl FnOnce(&Connection) -> SqlResult<()>,
     ) -> SqlResult<()> {
         if corpus.language_supported != concept_documentation_language_supported(&pending.language)
         {
@@ -5769,7 +5772,7 @@ impl Store {
                 "concept documentation language support mismatch".to_string(),
             ));
         }
-        let result = self.commit_file_inner(pending, Some(corpus));
+        let result = self.commit_file_inner(pending, Some(corpus), also);
         if result.is_err() {
             let _ = self.mark_concept_contract_dirty();
         }
@@ -5780,6 +5783,7 @@ impl Store {
         &mut self,
         pending: PendingFile,
         corpus: Option<PendingConceptCorpus>,
+        also: impl FnOnce(&Connection) -> SqlResult<()>,
     ) -> SqlResult<()> {
         let mut documentation_by_symbol = vec![None; pending.symbols.len()];
         if let Some(corpus) = corpus.as_ref() {
@@ -5909,6 +5913,7 @@ impl Store {
         if restore_production {
             Self::set_production_classification_current(&tx)?;
         }
+        also(&tx)?;
         tx.commit()?;
         Ok(())
     }

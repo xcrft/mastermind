@@ -916,13 +916,13 @@ impl Indexer {
                         if let Some(lang) = guess_language_for(&indexed.pending.path) {
                             *stats.by_language.entry(lang.to_string()).or_insert(0) += 1;
                         }
-                        let committed_path = indexed.pending.path.clone();
-                        match store
-                            .commit_file_with_concepts(indexed.pending, indexed.documentation)
-                        {
+                        match crate::opaque_enums::commit_recording(
+                            store,
+                            indexed.pending,
+                            indexed.documentation,
+                            left_out,
+                        ) {
                             Ok(()) => {
-                                crate::opaque_enums::record(store, &committed_path, left_out)
-                                    .map_err(store_error)?;
                                 stats.files_indexed += 1;
                                 #[cfg(test)]
                                 if let Some(callback) = &self.after_file_commit {
@@ -1402,11 +1402,13 @@ impl Indexer {
             &mut indexed.documentation,
         )
         .map_err(store_error)?;
-        let path = indexed.pending.path.clone();
-        store
-            .commit_file_with_concepts(indexed.pending, indexed.documentation)
-            .map_err(store_error)?;
-        crate::opaque_enums::record(store, &path, left_out).map_err(store_error)
+        crate::opaque_enums::commit_recording(
+            store,
+            indexed.pending,
+            indexed.documentation,
+            left_out,
+        )
+        .map_err(store_error)
     }
 }
 
@@ -2986,6 +2988,46 @@ mod incremental_tests {
 
     fn row(file: &str, key: &str, opaque: bool) -> (String, String, bool) {
         (file.to_string(), key.to_string(), opaque)
+    }
+
+    #[test]
+    fn a_failed_record_of_left_out_enums_rolls_back_the_file_write() {
+        let (dir, db) = setup("opaque_enum_record_atomic");
+        fs::write(
+            dir.join("tone.cpp"),
+            "enum class Tone : int { Warm, Cool };\n",
+        )
+        .unwrap();
+        let mut store = Store::open(&db).unwrap();
+        let indexer = Indexer::new(&dir);
+        indexer.index_all(&mut store, false).unwrap();
+
+        // The meta write of the left-out keys fails.
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse_shadowed_insert BEFORE INSERT ON meta
+                 WHEN NEW.key = '{key}' BEGIN SELECT RAISE(ABORT, 'refused'); END;
+                 CREATE TRIGGER refuse_shadowed_update BEFORE UPDATE ON meta
+                 WHEN NEW.key = '{key}' BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+                key = crate::opaque_enums::SHADOWED_META_KEY
+            ))
+            .unwrap();
+
+        fs::write(dir.join("tone.hpp"), "enum class Tone : int;\n").unwrap();
+        assert!(indexer
+            .index_one(&mut store, &dir.join("tone.hpp"))
+            .is_err());
+        let rows: i64 = other
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE path = 'tone.hpp'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0, "the header is not committed without its record");
+        assert_eq!(enum_rows(&store), vec![row("tone.cpp", "Tone", false)]);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

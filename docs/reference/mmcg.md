@@ -567,7 +567,7 @@ Then it looks past wrappers such as `sudo`, `env`, `command`, `nohup`,
 | Runs a network tool | warn | `curl`, `wget`, `nc`, `ssh` alone |
 | Sets a variable that loads other code | warn | `NODE_OPTIONS=…`, `LD_PRELOAD=…`, `DYLD_*`, `PYTHONSTARTUP` |
 | Runs a program doctor does not know | warn | `node /opt/server.js`, `./scripts/hook.sh`, `./node_modules/.bin/prettier`, `go run ./cmd/x`, `npx --no x`, `$PAGER` alone, any other program |
-| Runs a program from a temporary directory | warn | `/tmp/x`, `sh /tmp/x.sh`, `python3 /var/tmp/x.py`. Any local user can replace a file there |
+| Runs a program from a temporary directory | warn | `/tmp/x`, `sh /tmp/x.sh`, `python3 /var/tmp/x.py`, and the Windows forms `C:/tmp/x`, `C:\Temp\x`, `C:\Users\me\AppData\Local\Temp\x`, `%TEMP%\x` and `$env:TEMP\x`. Any local user can replace a file there |
 | Launcher missing | warn | a `<program> serve` or `<node> <script> serve` server, or a hook with Mastermind's marker, whose path no longer exists, as after a `brew upgrade`. Run `mastermind setup` again |
 | Runs repo-controlled config | info | `prettier --write`, `eslint --fix`, `ruff`, `gitleaks`, `shellcheck` and other formatters, linters and scanners. Their config, plugins or rules come from the repository, and some configs are code, such as `prettier.config.js` or `eslint.config.js` |
 

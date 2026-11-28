@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the requested paths and the paths and symbols changed since `since`. It
   is left out when the history index is not fresh, and it is dropped for
   budget right after documentation.
+- `mastermind verification run` records a `check_failed_then_passed` lesson
+  candidate with a `check:<id>` trigger when a declared check passes right
+  after a failed attempt and the worktree changed in between. Audit candidates
+  now carry a `check:audit` trigger and path selectors for the files the audit
+  named.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

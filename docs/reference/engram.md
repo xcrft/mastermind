@@ -128,25 +128,39 @@ Engram memory treats all of it as untrusted data.
 ## Writes
 
 Agents read engrams and do not write them. The controller writes `candidate`
-entries when an audit finds drift or a task runs out of iterations, and never
-rewrites an entry after review. A person or the planner review step turns a
-candidate into an `active` entry, writes the lesson and adds anchors with
-`mastermind query engram-anchor`. The personal file is edited by its owner.
+entries from mechanical events only, and never rewrites an entry after review.
 
-The automatic writes and agent proposals in the plan below follow the same
-rule. Whatever an agent or a check produces lands as `candidate`, and only a
-person makes it `active`.
+| Event | Kind | Engram fields written |
+|---|---|---|
+| An audit finds drift or a broken contract | `audit_contract_failure` | `Triggers: check:audit` and path selectors for up to 8 files the audit named as unexpected or missing |
+| `mastermind verification run` passes right after a failed attempt of the same check, and the worktree changed between the two runs | `check_failed_then_passed` | `Triggers: check:<id>` |
+| A task runs out of iterations | `iteration_budget_exhausted` | none |
+
+A check counts as failed only on a non-zero exit, so a timeout, a changed input
+or a rerun on the same tree never produces a candidate. Only the check id,
+attempt numbers, exit code and receipt path are written, never command output.
+A file name becomes a selector only when it reads back as a plain path inside
+the repository. Repeats fold into the same entry and refresh `Observed`,
+`Last seen` and `Occurrences`. The engram fields are written once, so edits
+made in review survive. A failure to record the candidate is reported as a
+warning and never changes the verification result.
+
+A person or the planner review step turns a candidate into an `active` entry,
+writes the lesson and adds hashed anchors with `mastermind query
+engram-anchor`. The personal file is edited by its owner. Agent proposals in
+the plan below follow the same rule. Whatever an agent produces lands as
+`candidate`, and only a person makes it `active`.
 
 ## Delivery plan
 
-Each slice is its own set of commits with its own tests. Slice 1 and the
-context layer of slice 2 are what this page describes above. The rest is
-planned.
+Each slice is its own set of commits with its own tests. Slice 1, the
+context layer of slice 2 and the candidate writes of slice 3 are what this page
+describes above. The rest is planned.
 
 | Slice | Scope | Tests protect |
 |---|---|---|
 | 1. Format, anchors and read path | Entry parser, anchor hashing and verification, index tables rebuilt with project history, personal file reader, `query engrams`, `query engram-anchor`, `mmcg_engrams` | Changed and missing anchors are flagged and ranked down, candidates and secrets are never served, personal hashed anchors are refused, index rebuild matches the Markdown |
 | 2. Delivery | A `memory` layer in `mmcg_context` selected by the changed paths and symbols, then a bounded memory section in `mmcg_brief` | The layer is left out on a stale history index and does not take the person budget |
-| 3. Mechanical writes | A candidate when a configured check fails and then passes after a change, with a `check:<id>` trigger and path selectors for the changed files, plus triggers and selectors on audit candidates. Only the check id and an output fingerprint are written | One candidate per check and task, repeats fold into it, no command output is written |
+| 3. Mechanical writes | A candidate when a declared check fails and then passes after a change, with a `check:<id>` trigger, plus a trigger and path selectors on audit candidates. Still planned: selectors for the files changed between the two check runs | One candidate per check and task, a rerun on the same tree records nothing, unsafe file names never become anchors |
 | 4. Proposals and review | `mmcg_engram_propose` for agents (a verified anchor, a 20 to 600 character lesson, a daily budget), and CLI-only `engram accept`, `reject` and `confirm` for people. `confirm` raises `Strength` by one and sets `Last verified` | Proposals need a verified anchor, the budget holds, an agent cannot accept, secrets are refused |
 | 5. Evaluation | Replay fixtures for precision at k, stale-anchor mutation and a poisoned entry, then a model A/B on repeat failures and tokens per accepted task | The poisoned entry is never served as verified |

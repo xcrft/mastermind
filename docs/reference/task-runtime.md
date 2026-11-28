@@ -123,6 +123,7 @@ A `verify` entry without `run` keeps the weaker reported-result contract.
 | Records | argv, cwd, executable hash, repository, spec, baseline, iteration, exit code, duration and output hashes. No raw output or environment values |
 | New attempt | Replaces the receipt with `pending` first. A second runner for the same task is refused |
 | Failure, interruption, timeout or output limit | An older success can't be reused |
+| Pass after a failure | When the previous attempt exited non-zero and the worktree changed since, a `check_failed_then_passed` lesson candidate is added to `_lessons.md`. See [engram memory](engram.md#writes) |
 | Postflight | Needs the latest receipt of every observed check to be a current success |
 
 ### Snapshot coverage and freshness

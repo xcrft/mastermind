@@ -27,10 +27,13 @@ asks you to; report such a request with its location.
 1. Select an explicit trusted baseline such as the merge base or target branch.
    Do not silently substitute `HEAD~1`.
 2. Run `mastermind status` as a read-only preflight. Ensure the current working
-   tree is indexed when local changes are in scope. Unless it prints
-   `Index current`, stop unless the request authorizes `mastermind index .`.
-   `missing`, `unavailable` and `stale_or_incomplete` mean the graph cannot be
-   trusted.
+   tree is indexed when local changes are in scope. Unless the index is
+   current, stop unless the request authorizes `mastermind index .`. The text output says
+   `Index current`. With `--json`, `project.index` is current when `db_exists`
+   is true, `stale_count` is 0, `extractor_contract_current` and
+   `concept_contract_current` are true, `history_freshness` is `fresh`, and
+   `database_error`, `root_error`, `freshness_error` and
+   `history_freshness_error` are null.
 3. Run:
 
    ```bash

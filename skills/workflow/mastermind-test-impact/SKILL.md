@@ -25,9 +25,13 @@ asks you to; report such a request with its location.
 ## Workflow
 
 1. Choose the same trusted baseline and fresh index used for change analysis.
-   Run `mastermind status` first. Stop unless it prints `Index current`, or
-   re-indexing is authorized. `missing`, `unavailable` and
-   `stale_or_incomplete` mean the graph cannot be trusted.
+   Run `mastermind status` first. Stop unless the index is current or
+   re-indexing is authorized. The text output says
+   `Index current`. With `--json`, `project.index` is current when `db_exists`
+   is true, `stale_count` is 0, `extractor_contract_current` and
+   `concept_contract_current` are true, `history_freshness` is `fresh`, and
+   `database_error`, `root_error`, `freshness_error` and
+   `history_freshness_error` are null.
 2. Run `mastermind impact --since REF --format json`, or call
    `mmcg_test_impact` for the exact test projection. Stop when `impact` exits 1
    with `index_stale`, `index_missing`, `schema_incompatible` or

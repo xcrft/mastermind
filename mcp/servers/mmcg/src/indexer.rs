@@ -48,7 +48,7 @@ pub use vue::VueExtractor;
 /// Semantic contract for the extractor output stored in SQLite. Bump this when
 /// an extractor or grammar change can alter symbols, edges, ownership, or paths
 /// without requiring a database schema migration.
-pub const EXTRACTOR_CONTRACT_VERSION: &str = "mmcg-extractors-v11";
+pub const EXTRACTOR_CONTRACT_VERSION: &str = "mmcg-extractors-v12";
 pub const EXTRACTOR_CONTRACT_META_KEY: &str = "extractor_contract_version";
 
 /// Bind a persisted codegraph to the repository it was built from.
@@ -2885,6 +2885,28 @@ mod incremental_tests {
         let bound = store.indexed_commit().unwrap().expect("a recorded commit");
         assert_eq!(bound.commit, head(&dir));
         assert!(bound.changed_paths.is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_index_from_the_v11_extractor_contract_is_rebuilt() {
+        let (dir, db) = setup("v11_contract");
+        fs::write(
+            dir.join("tone.cpp"),
+            "enum class Tone : int;\nenum class Tone : int { Warm };\n",
+        )
+        .unwrap();
+        let mut store = Store::open(&db).unwrap();
+        let indexer = Indexer::new(&dir);
+        indexer.index_all(&mut store, false).unwrap();
+        store
+            .set_meta(EXTRACTOR_CONTRACT_META_KEY, "mmcg-extractors-v11")
+            .unwrap();
+        assert!(!store.extractor_contract_current().unwrap());
+        let stats = indexer.index_all(&mut store, false).unwrap();
+        assert!(stats.extractor_contract_rebuilt);
+        assert_eq!(stats.files_indexed, 1);
+        assert!(store.extractor_contract_current().unwrap());
         fs::remove_dir_all(&dir).ok();
     }
 

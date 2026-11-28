@@ -82,7 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The extractor contract is `mmcg-extractors-v11`. The next `index` after an
+- The extractor contract is `mmcg-extractors-v12`. The next `index` after an
   upgrade rebuilds the codegraph.
 - `impact` exits 1 with `index_stale` when any source file was changed, added
   or deleted after `index`, committed or not, with or without

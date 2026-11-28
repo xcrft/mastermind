@@ -260,6 +260,8 @@ mod tests {
     #[test]
     fn a_copy_left_by_a_killed_rebuild_is_replaced() {
         let (directory, root) = outdated_repository();
+        #[cfg(not(unix))]
+        let _ = &directory;
         let state = root.join(".mastermind");
         std::fs::write(state.join(TEMP_NAME), b"half written").unwrap();
         std::fs::write(state.join(format!("{TEMP_NAME}-wal")), b"stale wal").unwrap();

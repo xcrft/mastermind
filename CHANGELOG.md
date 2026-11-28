@@ -45,8 +45,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A document graph path with a C1 control character (U+0080 to U+009F) is
-  `unsafe_path`, like a C0 control character or DEL. It used to pass the check.
+- A document graph path with a C1 control character (U+0080 to U+009F) or a
+  Unicode format character, such as a bidi control (U+202A to U+202E, U+2066
+  to U+2069, U+200E, U+200F), a zero-width character or U+FEFF, is
+  `unsafe_path`, like a C0 control character or DEL. They used to pass the
+  check.
 
 - `mastermind doctor` reports a program in a Windows temporary directory as
   `Runs a program from a temporary directory`. It matched only paths that start

@@ -33,7 +33,9 @@ Paths must be canonical repository-relative POSIX paths. The `from` endpoint
 must be Markdown. The `to` endpoint can be documentation, code, a test, or a
 text evidence artifact. The source lines must exist. Unknown fields, duplicate
 relations, malformed types, and unsafe paths are errors. A path with a control
-character is unsafe: C0 (U+0000 to U+001F), DEL, or C1 (U+0080 to U+009F).
+character is unsafe: C0 (U+0000 to U+001F), DEL, or C1 (U+0080 to U+009F). So
+is a Unicode format character (category Cf), such as a bidi control, a
+zero-width character or U+FEFF.
 
 Supported relation names are:
 

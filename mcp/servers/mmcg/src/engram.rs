@@ -813,6 +813,38 @@ impl Selection {
         })
     }
 
+    /// A project-only selection built from the work at hand: requested paths,
+    /// changed paths and changed symbols. Items the request grammar refuses
+    /// are dropped, and each list keeps at most a third of the selector cap.
+    pub fn for_work(
+        paths: impl IntoIterator<Item = String>,
+        symbols: impl IntoIterator<Item = String>,
+        top: u32,
+    ) -> Self {
+        let share = MAX_SELECTORS / 3;
+        let mut paths: Vec<String> = paths
+            .into_iter()
+            .filter_map(|path| repository_path(path.trim_end_matches('/')))
+            .collect();
+        let mut symbols: Vec<String> = symbols
+            .into_iter()
+            .filter_map(|symbol| clean_word(&symbol))
+            .filter(|symbol| !symbol.contains(char::is_whitespace))
+            .collect();
+        for list in [&mut paths, &mut symbols] {
+            list.sort();
+            list.dedup();
+            list.truncate(share);
+        }
+        Self {
+            paths,
+            symbols,
+            triggers: Vec::new(),
+            scope: ScopeFilter::Project,
+            top: top.clamp(1, MAX_TOP),
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.paths.is_empty() && self.symbols.is_empty() && self.triggers.is_empty()
     }

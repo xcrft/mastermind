@@ -79,6 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also with `--skip-freshness-check`. A custom `--index`, or a rebuild that
   fails, exits 1 with `index_stale`. `mmcg_*` MCP tools already refreshed such
   an index, and their answer now has an `index_refreshed` object when they did.
+  The rebuild indexes a copy, `.mastermind/mmcg.db.rebuild`, and copies it
+  back in one SQLite transaction only when it is complete. A failed or killed
+  rebuild leaves the old index as it was.
 
 ## [5.0.0] - 2026-11-27
 

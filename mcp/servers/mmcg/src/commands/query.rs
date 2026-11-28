@@ -90,6 +90,7 @@ impl std::error::Error for OutdatedIndex {}
 /// extractors would not write. Rebuild it before the command reads it, and
 /// say so on stderr so the JSON on stdout stays unchanged.
 ///
+/// The rebuild is atomic: a failed or interrupted one leaves the old index.
 /// Only the repository's own `ROOT/.mastermind/mmcg.db` is rebuilt. With
 /// `expected_root` the index must also belong to that root. An index with no
 /// indexed files, a missing index, or a schema problem is left to the open
@@ -125,19 +126,12 @@ pub(crate) fn rebuild_outdated_extractor(
     let Some(root) = managed else {
         return Err(OutdatedIndex::Custom);
     };
-    let mut store = Store::open(index_path).map_err(|e| OutdatedIndex::Failed(e.to_string()))?;
-    let stats = mmcg::indexer::Indexer::new(&root)
-        .index_all(&mut store, false)
-        .map_err(|e| OutdatedIndex::Failed(e.to_string()))?;
-    if stats.files_failed > stats.files_unindexable {
-        return Err(OutdatedIndex::Failed(format!(
-            "{} files failed to index",
-            stats.files_failed - stats.files_unindexable
-        )));
-    }
+    let rebuilt =
+        mmcg::rebuild::rebuild_managed_index(&root, mmcg::store::WorkBudget::UNLIMITED)
+            .map_err(|error| OutdatedIndex::Failed(error.to_string()))?;
     eprintln!(
         "re-indexed: the index was built by an older extractor, so {} files were indexed again before the answer",
-        stats.files_indexed
+        rebuilt.map_or(0, |rebuilt| rebuilt.files_indexed)
     );
     Ok(true)
 }

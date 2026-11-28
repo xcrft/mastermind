@@ -100,11 +100,19 @@ stderr, and stdout stays the same. The rebuild is `mastermind index .` with
 the same rules, on the repository's own `ROOT/.mastermind/mmcg.db` only. It
 runs even with `--skip-freshness-check`.
 
+The rebuild never writes the live index while it indexes. It copies the index
+to `.mastermind/mmcg.db.rebuild`, re-indexes the copy, and copies it back in one
+SQLite transaction only when every file indexed. A failed, interrupted or
+killed rebuild leaves the old index as it was. The next rebuild removes a copy
+that a killed one left. `.mastermind/mmcg.db.rebuild.lock` stays as the lock
+that keeps two rebuilds apart, and a second rebuild while one runs fails as
+busy.
+
 | Case | Result |
 |---|---|
 | The repository's own index | Rebuilt, then the command answers |
 | A custom `--index` that is not `ROOT/.mastermind/mmcg.db`, or an index of another repository root | Not touched. `impact` exits 1 with `index_stale`. The other commands exit 1 with an error that starts with `index_stale:` |
-| The rebuild fails, such as another writer holding the index, or a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays |
+| The rebuild fails, such as another writer or rebuild holding the index, or a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays unchanged |
 | An index with no indexed files | Not rebuilt. The command reports the empty index as before |
 
 The MCP server does the same for its managed index. See

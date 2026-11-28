@@ -6291,6 +6291,21 @@ impl Store {
         Ok(u32::try_from(changed).unwrap_or(u32::MAX))
     }
 
+    /// Replace every page of this database with the pages of `source`, in
+    /// one SQLite backup step. On this database that is one write
+    /// transaction, so a reader sees the old or the new index, never a mix,
+    /// and an interrupted copy leaves the old one.
+    pub(crate) fn replace_from(&mut self, source: &Store) -> SqlResult<()> {
+        let backup = rusqlite::backup::Backup::new(&source.conn, &mut self.conn)?;
+        match backup.step(-1)? {
+            rusqlite::backup::StepResult::Done => Ok(()),
+            _ => Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("the index copy did not finish in one step".into()),
+            )),
+        }
+    }
+
     pub fn data_version(&self) -> SqlResult<u64> {
         let value: i64 = self
             .conn

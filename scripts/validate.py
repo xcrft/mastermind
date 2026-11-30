@@ -154,6 +154,7 @@ WORKFLOW_DENIED_CAPABILITIES = {
     "mastermind-prompt-refiner": {"shell", "delegate", "web", "mcp"},
     "mastermind-comment-auditor": {"shell", "delegate"},
     "mastermind-frontend-auditor": {"shell", "delegate"},
+    "mastermind-lesson-reviewer": {"shell", "delegate", "web", "mcp"},
 }
 WORKFLOW_RUNTIMES = {"claude", "codex", "portable", "controller"}
 WORKFLOW_MAX_RELATIONS = 512
@@ -2515,6 +2516,7 @@ UNTRUSTED_CONTENT_COVERED: tuple[str, ...] = (
     "agents/subagents/mastermind-feedback-collector.md",
     "agents/subagents/mastermind-frontend-auditor.md",
     "agents/subagents/mastermind-investigator.md",
+    "agents/subagents/mastermind-lesson-reviewer.md",
     "agents/subagents/mastermind-prompt-refiner.md",
     "agents/subagents/mastermind-researcher.md",
     "agents/subagents/mastermind-security-auditor.md",

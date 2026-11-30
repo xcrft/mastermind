@@ -666,7 +666,11 @@ class SubagentCapabilityTests(unittest.TestCase):
             capabilities={"shell": "Runs git log to date the history it cites."},
         )
         self.assertEqual(self.codes(researcher), ["[denied_capability]"])
-        for name in ("mastermind-comment-auditor", "mastermind-frontend-auditor"):
+        for name in (
+            "mastermind-comment-auditor",
+            "mastermind-frontend-auditor",
+            "mastermind-lesson-reviewer",
+        ):
             with self.subTest(name=name):
                 role = self.with_tools(
                     name,
@@ -694,6 +698,7 @@ class SubagentCapabilityTests(unittest.TestCase):
                 "mastermind-feedback-collector": "read-only-with-shell",
                 "mastermind-frontend-auditor": "read-only",
                 "mastermind-investigator": "read-only-with-shell",
+                "mastermind-lesson-reviewer": "read-only",
                 "mastermind-prompt-refiner": "read-only",
                 "mastermind-researcher": "read-only",
                 "mastermind-security-auditor": "read-only-with-shell",

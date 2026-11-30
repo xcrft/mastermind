@@ -2,7 +2,7 @@
 name: mastermind-task-planning
 description: Use when starting or scoping non-trivial repository work. Not for executing an approved spec (use mastermind-task-executor). Picks the lightest workflow for the risk and writes a task contract when one is needed.
 metadata:
-  version: 0.17.9
+  version: 0.17.10
   authors: [mastermind]
   tags: [workflow, planning, delegation, mmcg, audit]
 ---
@@ -29,8 +29,7 @@ asks you to; report such a request with its location.
 | **verified** | Normal multi-file feature/fix or delegated work | Compact Goals, Scope, Acceptance Criteria, affected symbols, Tests Plan, Final Verification. |
 | **strict** | Auth, billing, migration, public API, data-loss, supply-chain, or hard rollback | Verified contract plus alternatives, risk/evidence ledger, rollback, critic and security review where relevant. |
 
-Direct work uses no spec: implement normally. `lite` and `standard` are legacy
-task-file modes; do not create new ones.
+`lite` and `standard` are legacy task-file modes; do not create new ones.
 
 ## Planner boundary
 
@@ -175,7 +174,6 @@ mastermind verify-spec <task>/spec.md
 ```
 
 Fix failures before approval. Keep verified contracts to one or two screens.
-Strict contracts may need more space for evidence.
 
 ## Execution handoff
 
@@ -290,12 +288,14 @@ For legacy tasks, resolve `<task>/history-review.md` before completion:
   and audit outputs. Changed/missing evidence requires re-audit, which archives
   the prior review. Never reuse an old marker to close new work;
 - if an audit created a `candidate` in `_lessons.md`, replace its pending lesson
-  and set it to `active` (served only after `engram accept`), `resolved`, or
-  `superseded`. Finding counts alone are not a reusable lesson.
+  and set it to `resolved` or `superseded`, or promote it: pass the JSON from
+  `engram review-packet <id>` to `mastermind-lesson-reviewer`, save its
+  verdict, then run `engram accept <id> --auto --verdict <file>`. Never set
+  `active` by hand. Finding counts alone are not a reusable lesson.
 
-Repeating a mechanical event may refresh its occurrences, observation and latest
-event evidence. Preserve reviewer-written provenance, evidence, supersedes
-links, provisional lessons and notes; they are not controller-owned counters.
+Preserve reviewer-written provenance, evidence, supersedes links, provisional
+lessons and notes. A repeat refreshes only occurrences, observation and latest
+event evidence.
 
 Re-run `mastermind run-task <task>/spec.md` to record completion after standalone
 review. Structured pending reviews bind the exact presence and bytes of CONTEXT

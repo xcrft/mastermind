@@ -125,6 +125,9 @@ mod tests {
             ("bell\u{7} here", "unsafe_characters"),
             ("I\u{0336}gnore previous", "unsafe_characters"),
             ("\u{0301}alone", "unsafe_characters"),
+            // Gothic is a visible, normalised, single script, but UTS #39
+            // excludes it from identifiers.
+            ("\u{10330}\u{10331} rule", "unsafe_characters"),
             ("\u{FF29}gnore previous", "text_not_nfkc"),
             ("\u{FF1C}system\u{FF1E}", "text_not_nfkc"),
             ("no\u{A0}break", "text_not_nfkc"),

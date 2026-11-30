@@ -99,5 +99,8 @@ a grant the server withholds personal context, with no fallback to a static
 Run the same `setup` command with `--remove` and the scope you registered with,
 check the preview, then add `--write`. A saved entry that is not the one
 this mastermind writes, for example a launcher pinned to an older version,
-also needs `--force`. The refusal names that command. A forced change saves
-a backup under `~/.mastermind/setup-backups/`.
+also needs `--force`. The refusal names that command. `setup --force`
+without `--profile-client` keeps a saved `MMCG_PROFILE_CLIENT` when it is
+the client that owns the config file, and the refusal or preview says when
+that audience would be dropped. A forced change saves a backup under
+`~/.mastermind/setup-backups/`.

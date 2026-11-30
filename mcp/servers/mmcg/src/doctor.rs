@@ -1050,6 +1050,16 @@ fn check_mcp_config(root: &Path) -> Check {
     )
 }
 
+fn mcp_config_owner(label: &str) -> &'static str {
+    match label {
+        "claude-project" | "claude-user" => "claude",
+        "cursor-project" | "cursor-user" => "cursor",
+        "continue-project" | "continue-user" => "continue",
+        "codex-user" => "codex",
+        _ => "generic",
+    }
+}
+
 fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json::Value) -> Check {
     let mut statuses = Vec::new();
     let mut canonical_found = false;
@@ -1069,7 +1079,13 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
             config_found = true;
         }
         let status = match crate::setup::read_json_mmcg(&path) {
-            Ok(Some(entry)) if crate::setup::registration_matches(&entry, canonical) => {
+            Ok(Some(entry))
+                if crate::setup::registration_matches(
+                    &entry,
+                    canonical,
+                    mcp_config_owner(label),
+                ) =>
+            {
                 canonical_found = true;
                 "canonical"
             }
@@ -1108,7 +1124,9 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
                 })
                 .transpose()
         }) {
-            Ok(Some(value)) if crate::setup::continue_matches(&value, canonical) => {
+            Ok(Some(value))
+                if crate::setup::continue_matches(&value, canonical, mcp_config_owner(label)) =>
+            {
                 canonical_found = true;
                 "canonical"
             }
@@ -1134,7 +1152,13 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
             Ok(Some(entry)) if entry.get("enabled") == Some(&serde_json::Value::Bool(false)) => {
                 "disabled"
             }
-            Ok(Some(entry)) if crate::setup::registration_matches(&entry, canonical) => {
+            Ok(Some(entry))
+                if crate::setup::registration_matches(
+                    &entry,
+                    canonical,
+                    mcp_config_owner("codex-user"),
+                ) =>
+            {
                 canonical_found = true;
                 "canonical"
             }
@@ -1226,6 +1250,14 @@ fn parse_codex_mmcg(bytes: &[u8]) -> Result<Option<serde_json::Value>, String> {
             entry["enabled"] = serde_json::Value::Bool(false);
         }
         Some(_) => return Err("invalid_codex_enabled".into()),
+    }
+    // Unknown keys such as `cwd` or `env_vars` stay on the entry so doctor
+    // reports the registration as customized, the same as JSON.
+    for (key, value) in mmcg {
+        if matches!(key.as_str(), "command" | "args" | "env" | "enabled") {
+            continue;
+        }
+        entry[key] = serde_json::to_value(value).map_err(|_| "invalid_toml_shape".to_string())?;
     }
     Ok(Some(entry))
 }
@@ -2064,14 +2096,16 @@ mod tests {
         for accepted in [
             with(serde_json::json!({"type": "stdio", "env": {}})),
             with(serde_json::json!({"env": {"MMCG_PROFILE_CLIENT": "claude"}})),
-            with(serde_json::json!({"type": "stdio", "env": {"MMCG_PROFILE_CLIENT": "my-client"}})),
+            with(serde_json::json!({"type": "stdio", "env": {"MMCG_PROFILE_CLIENT": "claude"}})),
         ] {
             assert!(
-                crate::setup::registration_matches(&accepted, &canonical),
+                crate::setup::registration_matches(&accepted, &canonical, "claude"),
                 "{accepted}"
             );
         }
         for rejected in [
+            with(serde_json::json!({"env": {"MMCG_PROFILE_CLIENT": "cursor"}})),
+            with(serde_json::json!({"env": {"MMCG_PROFILE_CLIENT": "my-client"}})),
             with(serde_json::json!({"env": {"TOKEN": "changed"}})),
             with(serde_json::json!({"env": {"MMCG_PROFILE_CLIENT": "claude", "PATH": "/x"}})),
             with(serde_json::json!({"env": {"MMCG_PROFILE_CLIENT": "a b"}})),
@@ -2081,7 +2115,7 @@ mod tests {
             with(serde_json::json!({"args": ["serve", "--index", "/x"]})),
         ] {
             assert!(
-                !crate::setup::registration_matches(&rejected, &canonical),
+                !crate::setup::registration_matches(&rejected, &canonical, "claude"),
                 "{rejected}"
             );
         }
@@ -2090,43 +2124,189 @@ mod tests {
     #[test]
     fn check_mcp_config_accepts_the_profile_audience_in_every_shape() {
         let canonical = serde_json::json!({"command": "/trusted/mmcg", "args": ["serve"]});
-        let audience = serde_json::json!({
-            "command": "/trusted/mmcg",
-            "args": ["serve"],
-            "env": {"MMCG_PROFILE_CLIENT": "codex"},
-        });
-        for (label, relative, body) in [
+        let entry_for = |client: &str| {
+            serde_json::json!({
+                "command": "/trusted/mmcg",
+                "args": ["serve"],
+                "env": {"MMCG_PROFILE_CLIENT": client},
+            })
+        };
+        let json_body = |client: &str| {
+            serde_json::to_string(&serde_json::json!({"mcpServers": {"mmcg": entry_for(client)}}))
+                .unwrap()
+        };
+        for (label, under_home, relative, client, body) in [
+            (
+                "claude-project",
+                false,
+                ".mcp.json",
+                "claude",
+                json_body("claude"),
+            ),
             (
                 "claude-user",
+                true,
                 ".claude.json",
-                serde_json::to_string(&serde_json::json!({"mcpServers": {"mmcg": audience}}))
+                "claude",
+                json_body("claude"),
+            ),
+            (
+                "cursor-project",
+                false,
+                ".cursor/mcp.json",
+                "cursor",
+                json_body("cursor"),
+            ),
+            (
+                "cursor-user",
+                true,
+                ".cursor/mcp.json",
+                "cursor",
+                json_body("cursor"),
+            ),
+            (
+                "continue-project",
+                false,
+                ".continue/mcpServers/mastermind.yaml",
+                "continue",
+                serde_norway::to_string(&crate::setup::continue_entry(&entry_for("continue")))
                     .unwrap(),
             ),
             (
                 "continue-user",
+                true,
                 ".continue/mcpServers/mastermind.yaml",
-                serde_norway::to_string(&crate::setup::continue_entry(&audience)).unwrap(),
+                "continue",
+                serde_norway::to_string(&crate::setup::continue_entry(&entry_for("continue")))
+                    .unwrap(),
             ),
             (
                 "codex-user",
+                true,
                 ".codex/config.toml",
+                "codex",
                 "[mcp_servers.mmcg]\ncommand = '/trusted/mmcg'\nargs = ['serve']\n[mcp_servers.mmcg.env]\nMMCG_PROFILE_CLIENT = 'codex'\n".into(),
             ),
         ] {
             let root = tmp().canonicalize().unwrap();
             let home = tmp().canonicalize().unwrap();
-            let path = home.join(relative);
+            let path = if under_home {
+                home.join(relative)
+            } else {
+                root.join(relative)
+            };
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, &body).unwrap();
             let check = check_mcp_config_at(&root, Some(&home), &canonical);
             assert_eq!(check.status, Status::Ok, "{label}: {}", check.message);
-            assert!(check.message.contains(&format!("{label}=canonical")));
+            assert!(
+                check.message.contains(&format!("{label}=canonical")),
+                "{label}: {}",
+                check.message
+            );
 
             let other = body.replace("MMCG_PROFILE_CLIENT", "TOKEN");
             fs::write(&path, other).unwrap();
             let check = check_mcp_config_at(&root, Some(&home), &canonical);
             assert_eq!(check.status, Status::Warn, "{label}: {}", check.message);
-            assert!(check.message.contains(&format!("{label}=customized")));
+            assert!(
+                check.message.contains(&format!("{label}=customized")),
+                "{label}: {}",
+                check.message
+            );
+
+            let mismatch = body.replace(
+                &format!("MMCG_PROFILE_CLIENT\": \"{client}"),
+                "MMCG_PROFILE_CLIENT\": \"other",
+            )
+            .replace(
+                &format!("MMCG_PROFILE_CLIENT = '{client}'"),
+                "MMCG_PROFILE_CLIENT = 'other'",
+            );
+            if mismatch != body {
+                fs::write(&path, mismatch).unwrap();
+                let check = check_mcp_config_at(&root, Some(&home), &canonical);
+                assert_eq!(check.status, Status::Warn, "{label} mismatch: {}", check.message);
+                assert!(
+                    check.message.contains(&format!("{label}=customized")),
+                    "{label} mismatch: {}",
+                    check.message
+                );
+            }
+            fs::remove_dir_all(root).ok();
+            fs::remove_dir_all(home).ok();
+        }
+    }
+
+    #[test]
+    fn check_mcp_config_rejects_a_cursor_entry_with_a_claude_audience() {
+        let canonical = serde_json::json!({"command": "/trusted/mmcg", "args": ["serve"]});
+        let root = tmp().canonicalize().unwrap();
+        let home = tmp().canonicalize().unwrap();
+        let path = root.join(".cursor/mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "mcpServers": {
+                    "mmcg": {
+                        "command": "/trusted/mmcg",
+                        "args": ["serve"],
+                        "env": {"MMCG_PROFILE_CLIENT": "claude"},
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let check = check_mcp_config_at(&root, Some(&home), &canonical);
+        assert_eq!(check.status, Status::Warn, "{}", check.message);
+        assert!(
+            check.message.contains("cursor-project=customized"),
+            "{}",
+            check.message
+        );
+        fs::remove_dir_all(root).ok();
+        fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn parse_codex_mmcg_rejects_unknown_keys_as_customized() {
+        let canonical = serde_json::json!({"command": "/trusted/mmcg", "args": ["serve"]});
+        let accepted = parse_codex_mmcg(
+            b"[mcp_servers.mmcg]\ncommand = '/trusted/mmcg'\nargs = ['serve']\n[mcp_servers.mmcg.env]\nMMCG_PROFILE_CLIENT = 'codex'\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(crate::setup::registration_matches(
+            &accepted, &canonical, "codex"
+        ));
+
+        for extra in [
+            "cwd = '/tmp'\n",
+            "env_vars = []\n",
+            "startup_timeout_sec = 10\n",
+        ] {
+            let body =
+                format!("[mcp_servers.mmcg]\ncommand = '/trusted/mmcg'\nargs = ['serve']\n{extra}");
+            let parsed = parse_codex_mmcg(body.as_bytes()).unwrap().unwrap();
+            assert!(
+                !crate::setup::registration_matches(&parsed, &canonical, "codex"),
+                "accepted unknown keys in {extra:?}: {parsed}"
+            );
+
+            let root = tmp().canonicalize().unwrap();
+            let home = tmp().canonicalize().unwrap();
+            let path = home.join(".codex/config.toml");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, body).unwrap();
+            let check = check_mcp_config_at(&root, Some(&home), &canonical);
+            assert_eq!(check.status, Status::Warn, "{extra}: {}", check.message);
+            assert!(
+                check.message.contains("codex-user=customized"),
+                "{extra}: {}",
+                check.message
+            );
             fs::remove_dir_all(root).ok();
             fs::remove_dir_all(home).ok();
         }

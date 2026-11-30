@@ -131,14 +131,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open does not create `-wal` or `-shm` beside the leftover. `serve --root`
   through a symlink to a work tree follows that directory as `cd` would.
 - `mastermind doctor` treats the `mmcg` entry `init` writes, with
-  `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical. It used
-  to compare against a reference without `env` and warn `customized` on every
-  fresh install. `setup` uses the same rule, so an entry that only adds that
-  audience is `no_change` and is not overwritten. A truly different entry still
-  needs `--force`, and the refusal now says so and names the command to run.
-- A read-only bundled agent that declares `capabilities.shell` with a reason
-  no longer raises `readonly_bash_capability`. The warning remains when the
-  role grants `Bash` without that declaration.
+  `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical when that
+  id is the client that owns the config file (`.mcp.json` and the Claude user
+  file are `claude`, `.cursor/mcp.json` is `cursor`, and so on). It used to
+  compare against a reference without `env` and warn `customized` on every
+  fresh install. A valid audience for a different client stays `customized`.
+  Unknown keys in a Codex `mcp_servers.mmcg` table, such as `cwd` or
+  `env_vars`, are also `customized`, as they already are in JSON. `setup` uses
+  the same audience rule, so an init-written entry for that client is
+  `no_change`. `setup --force` without `--profile-client` keeps a matching
+  saved audience and says when it would drop one. A truly different entry
+  still needs `--force`, and the refusal now says so and names the command to
+  run.
+- A read-only bundled or installed agent that declares `capabilities.shell`
+  with a reason no longer raises `readonly_bash_capability`. A consumer-repo
+  agent that grants `Bash` is still warned, even when it declares that field.
 - `mastermind init` no longer writes `CLAUDE.md.mastermind-backup` or
   `AGENTS.md.mastermind-backup` at the repository root when it only
   refreshes the managed workflow block. A backup is kept only when an

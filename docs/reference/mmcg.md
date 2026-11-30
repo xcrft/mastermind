@@ -26,6 +26,7 @@ Run commands from the repository you inspect.
 | `query engrams` | Read reviewed lessons tied to code | [Engram memory](engram.md) |
 | `engram anchor <id> <path#fragment>` | Hash a code span and add it to an engram's `Anchors`. Prints no hash, and refuses secret files | [Engram memory](engram.md#anchors) |
 | `engram accept`, `engram reject`, `engram confirm` | Review a project engram by its `lesson-` id. Accept and confirm record the entry in the local acceptance store, and ask on a terminal or need `--assume-reviewed` | [Engram memory](engram.md#review) |
+| `engram review-packet <id>`, `engram accept <id> --auto --verdict <file>` | Print the packet a reviewer agent judges, then accept the candidate only when every gate check and the reviewer's verdict pass | [Engram memory](engram.md#automatic-acceptance) |
 | `team` | Lock and query a graph across repositories | [Team graph](../team-graph.md) |
 | `policy` | Check architecture rules | [Policy as code](policy.md) |
 | `ui`, `review` | Review a change locally or export evidence | [Lens and review export](lens.md) |

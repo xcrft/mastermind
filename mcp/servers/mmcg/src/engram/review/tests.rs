@@ -396,3 +396,15 @@ fn add_anchor_writes_the_hash_into_the_entry_and_refuses_secret_files() {
     }
     assert_eq!(lessons(&root), before);
 }
+
+#[test]
+fn an_accept_that_cannot_be_recorded_leaves_the_file_as_it_was() {
+    let (root, id) = anchored("candidate");
+    // A file where the store's directory should be makes every record fail.
+    fs::create_dir_all(root.home().join(".mastermind")).unwrap();
+    fs::write(root.home().join(".mastermind/engram-accepted"), "").unwrap();
+    let before = lessons(&root);
+    let error = run(&root, id, Action::Accept).unwrap_err();
+    assert!(error.contains("engram_acceptance_not_recorded"), "{error}");
+    assert_eq!(lessons(&root), before);
+}

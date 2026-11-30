@@ -129,8 +129,9 @@ pub struct AnchorOutcome {
 }
 
 /// Hash `target` in the current files and add it to the `Anchors` of the
-/// project entry `id`. `.git`, `.env*`, key files and other secret paths are
-/// refused, so this can't be used to learn the hash of their lines.
+/// project entry `id`. Only source files the indexer reads, and no secret
+/// path, can be anchored, so this can't be used to learn the hash of lines
+/// in a credentials file.
 pub fn add_anchor(
     repo_root: &Path,
     store: Option<&Store>,

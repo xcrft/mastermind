@@ -1503,6 +1503,19 @@ pub fn default_home() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
+/// The home the lessons writer records candidates under. Unit tests that
+/// set no home record nothing, so they never write to the real one.
+pub(crate) fn controller_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_HOME.with(|home| home.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        std::env::home_dir()
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };

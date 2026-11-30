@@ -1,0 +1,277 @@
+//! State `engram accept --auto` keeps on this machine, under
+//! `~/.mastermind/`, where nothing in a repository can write:
+//!
+//! - `engram-candidates/`: one empty file per candidate the controller
+//!   created here, named after a hash of the repository identity and the
+//!   candidate's id, kind, task and creation date;
+//! - `engram-review.key`: a random 32-byte key, readable only by the user;
+//! - `engram-review-nonces/`: one file per packet `engram review-packet`
+//!   issued and `accept --auto` has not used yet, holding its expiry.
+//!
+//! The key authenticates a verdict as one that carries a token this binary
+//! issued on this machine, for this repository, lesson text and nonce. It
+//! does not keep out a process that runs as the user, which can read the
+//! key or run `review-packet` itself.
+
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const CANDIDATES: &str = ".mastermind/engram-candidates";
+const KEY: &str = ".mastermind/engram-review.key";
+const NONCES: &str = ".mastermind/engram-review-nonces";
+const TOKEN_DOMAIN: &str = "mastermind/engram-review-token/v2";
+
+/// SHA-256 over the canonical repository root. A clone elsewhere, or the same
+/// repository after a move, is another repository here.
+pub(crate) fn repo_identity(repo_root: &Path) -> Option<String> {
+    let root = std::fs::canonicalize(repo_root).ok()?;
+    let root = root.to_str()?;
+    Some(crate::hex::sha256(format!(
+        "mastermind/engram-repo/v1\0{root}"
+    )))
+}
+
+fn joined(parts: &[&str]) -> String {
+    parts.join("\0")
+}
+
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
+    if std::fs::symlink_metadata(dir)?.is_dir() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("not a directory"))
+    }
+}
+
+fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// The record of candidates the controller created on this machine.
+pub(crate) struct Provenance {
+    dir: Option<PathBuf>,
+}
+
+impl Provenance {
+    pub(crate) fn under(home: Option<&Path>) -> Self {
+        Self {
+            dir: home.map(|home| home.join(CANDIDATES)),
+        }
+    }
+
+    fn name(repo: &str, id: &str, kind: &str, task: &str, created: &str) -> String {
+        crate::hex::sha256(joined(&[
+            "mastermind/engram-candidate/v1",
+            repo,
+            id,
+            kind,
+            task,
+            created,
+        ]))
+    }
+
+    /// Record a candidate the controller just created. Only the lessons
+    /// writer calls this, and only for an entry it added.
+    pub(crate) fn record(
+        &self,
+        repo: &str,
+        id: &str,
+        kind: &str,
+        task: &str,
+        created: &str,
+    ) -> std::io::Result<()> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no home"))?;
+        private_dir(dir)?;
+        match private_file(&dir.join(Self::name(repo, id, kind, task, created))) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            other => other.map(drop),
+        }
+    }
+
+    pub(crate) fn contains(
+        &self,
+        repo: &str,
+        id: &str,
+        kind: &str,
+        task: &str,
+        created: &str,
+    ) -> bool {
+        self.dir.as_ref().is_some_and(|dir| {
+            std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
+                && std::fs::symlink_metadata(dir.join(Self::name(repo, id, kind, task, created)))
+                    .is_ok_and(|meta| meta.is_file())
+        })
+    }
+}
+
+/// What a token binds.
+pub(crate) struct Binding<'a> {
+    pub gate: &'a str,
+    pub repo: &'a str,
+    pub id: &'a str,
+    pub review_hash: &'a str,
+    pub nonce: &'a str,
+    pub expires: u64,
+}
+
+impl Binding<'_> {
+    fn message(&self) -> String {
+        joined(&[
+            TOKEN_DOMAIN,
+            self.gate,
+            self.repo,
+            self.id,
+            self.review_hash,
+            self.nonce,
+            &self.expires.to_string(),
+        ])
+    }
+}
+
+/// The review key and nonce store under one home.
+pub(crate) struct Seal {
+    home: Option<PathBuf>,
+}
+
+impl Seal {
+    pub(crate) fn under(home: Option<&Path>) -> Self {
+        Self {
+            home: home.map(Path::to_path_buf),
+        }
+    }
+
+    fn home(&self) -> std::io::Result<&Path> {
+        self.home
+            .as_deref()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no home"))
+    }
+
+    fn read_key(&self) -> Option<Vec<u8>> {
+        let text = std::fs::read_to_string(self.home().ok()?.join(KEY)).ok()?;
+        let text = text.trim();
+        crate::hex::is_lower(text, 64).then(|| decode(text))?
+    }
+
+    fn key(&self) -> std::io::Result<Vec<u8>> {
+        if let Some(key) = self.read_key() {
+            return Ok(key);
+        }
+        let home = self.home()?;
+        private_dir(&home.join(".mastermind"))?;
+        let mut key = [0_u8; 32];
+        getrandom::fill(&mut key).map_err(|error| std::io::Error::other(error.to_string()))?;
+        match private_file(&home.join(KEY)) {
+            Ok(mut file) => {
+                file.write_all(crate::hex::encode(&key).as_bytes())?;
+                file.sync_all()?;
+            }
+            // Another process created it first. Use that one.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        self.read_key()
+            .ok_or_else(|| std::io::Error::other("the review key is unreadable"))
+    }
+
+    fn mac(key: &[u8], binding: &Binding<'_>) -> Hmac<Sha256> {
+        let mut mac =
+            <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC takes a key of any length");
+        mac.update(binding.message().as_bytes());
+        mac
+    }
+
+    /// A fresh nonce, recorded with `expires`, for a packet that will carry
+    /// `token(binding)`. Expired nonces are removed on the way.
+    pub(crate) fn issue_nonce(&self, now: u64, expires: u64) -> std::io::Result<String> {
+        let dir = self.home()?.join(NONCES);
+        private_dir(&dir)?;
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let stale = std::fs::read_to_string(entry.path())
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u64>().ok())
+                    .is_none_or(|expires| expires <= now);
+                if stale {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce).map_err(|error| std::io::Error::other(error.to_string()))?;
+        let nonce = crate::hex::encode(&nonce);
+        let mut file = private_file(&dir.join(&nonce))?;
+        file.write_all(expires.to_string().as_bytes())?;
+        file.sync_all()?;
+        Ok(nonce)
+    }
+
+    pub(crate) fn token(&self, binding: &Binding<'_>) -> std::io::Result<String> {
+        let key = self.key()?;
+        Ok(crate::hex::encode(
+            &Self::mac(&key, binding).finalize().into_bytes(),
+        ))
+    }
+
+    /// Check `token` and use up its nonce. The nonce is removed whenever the
+    /// token is valid, whatever the verdict says, so a packet answers once.
+    pub(crate) fn redeem(
+        &self,
+        binding: &Binding<'_>,
+        token: &str,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if binding.expires <= now {
+            return Err("verdict_expired");
+        }
+        let key = self.read_key().ok_or("verdict_unauthenticated")?;
+        if !crate::hex::is_lower(token, 64)
+            || Self::mac(&key, binding)
+                .verify_slice(&decode(token).unwrap_or_default())
+                .is_err()
+        {
+            return Err("verdict_unauthenticated");
+        }
+        if !crate::hex::is_lower(binding.nonce, 32) {
+            return Err("verdict_unauthenticated");
+        }
+        let path = self
+            .home()
+            .map_err(|_| "verdict_unauthenticated")?
+            .join(NONCES)
+            .join(binding.nonce);
+        let recorded = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok());
+        if recorded != Some(binding.expires) {
+            return Err("verdict_unauthenticated");
+        }
+        std::fs::remove_file(&path).map_err(|_| "verdict_unauthenticated")
+    }
+}
+
+fn decode(text: &str) -> Option<Vec<u8>> {
+    (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(text.get(index..index + 2)?, 16).ok())
+        .collect()
+}

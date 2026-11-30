@@ -1868,7 +1868,7 @@ pub(crate) fn tracked_relative_paths(
 // ponytail: inside a work tree they can drop events for files that only a
 // `.gitignore` above the work tree excludes. MCP admission still refreshes on
 // the next query; ask Git per event if watch mode must catch them.
-fn source_walk_builder(root: &Path) -> WalkBuilder {
+pub(crate) fn source_walk_builder(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(false)

@@ -163,7 +163,7 @@ pub fn scaffold(root: &Path, opts: InitOpts) -> Result<ScaffoldReport, Box<dyn s
             existed = current.is_some();
             let Some(current) = current.filter(|_| !force) else {
                 from_template = true;
-                return Ok(Some(templates::new_instructions_file()));
+                return Ok(Some((templates::new_instructions_file(), existed)));
             };
             let text = std::str::from_utf8(current)
                 .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8"))?;
@@ -171,8 +171,12 @@ pub fn scaffold(root: &Path, opts: InitOpts) -> Result<ScaffoldReport, Box<dyn s
                 templates::workflow_block_state(text),
                 Ok(templates::WorkflowBlock::Missing { legacy: true })
             );
-            templates::with_workflow_block(text)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+            // A marked-block refresh or an append leaves project text as it
+            // is, so no backup is needed. Replacing an unmarked 3.x section
+            // does change project-owned text.
+            Ok(templates::with_workflow_block(text)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+                .map(|contents| (contents, legacy)))
         });
         match outcome {
             Ok(outcome) => {
@@ -1019,7 +1023,7 @@ mod tests {
     }
 
     #[test]
-    fn forced_context_overwrite_can_preserve_multiple_backups() {
+    fn forced_context_overwrite_keeps_one_backup_under_mastermind() {
         let dir = tempfile::tempdir().unwrap();
         let context = dir.path().join("CONTEXT.md");
         fs::write(&context, "first\n").unwrap();
@@ -1031,10 +1035,13 @@ mod tests {
             .unwrap()
             .backup
             .unwrap();
-        assert_ne!(first, second);
-        assert_eq!(fs::read_to_string(first).unwrap(), "first\n");
-        assert_eq!(fs::read_to_string(second).unwrap(), "second\n");
+        let backup = dir.path().join(".mastermind/CONTEXT.md.mastermind-backup");
+        assert_eq!(first, backup);
+        assert_eq!(second, backup);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first\n");
         assert_eq!(fs::read_to_string(context).unwrap(), "third\n");
+        assert!(!dir.path().join("CONTEXT.md.mastermind-backup").exists());
+        assert!(!dir.path().join("CONTEXT.md.mastermind-backup.1").exists());
     }
 
     #[test]

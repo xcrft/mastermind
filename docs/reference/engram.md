@@ -274,9 +274,11 @@ warning and never changes the verification result.
 
 ## Review
 
-A person reviews project entries from the CLI. No MCP tool can make an entry
+Project entries are reviewed from the CLI. No MCP tool can make an entry
 `active`. Agent proposals in the plan below follow the same rule. Whatever an
-agent produces lands as `candidate`, and only a person makes it `active`.
+agent produces lands as `candidate`. A person makes it `active` with
+`engram accept`, or the gate in [automatic acceptance](#automatic-acceptance)
+does when a reviewer agent's verdict and every deterministic check pass.
 
 ```bash
 mastermind engram anchor lesson-9c5e96a079fd6592 'src/limits.rs#limit'
@@ -287,6 +289,8 @@ mastermind engram confirm lesson-9c5e96a079fd6592
 | Command | Needs | Changes |
 |---|---|---|
 | `engram anchor <id> <path#fragment>` | A `candidate` or `active` entry with fewer than the maximum anchors, and a target that is not a secret file | Adds the hashed anchor to `Anchors`. Prints the target and status, not the hash |
+| `engram review-packet <id>` | A project entry | Nothing. Prints the JSON packet a reviewer agent judges, with the review hash and any gate checks that already fail |
+| `engram accept <id> --auto --verdict <file>` | A `candidate` that passes every gate check, and an `accept` verdict for its review hash | `Status: active`, `Last verified` today, `Accepted by: auto-review engram-auto-v1`, and the hash in the local store. Prints the outcome as JSON and exits 1 when refused |
 | `engram accept <id> [--by <name>]` | A `candidate` whose `Reusable lesson` has been written, or an `active` entry that is not accepted on this machine | `Status: active`, `Last verified` today, `Accepted by`, and the hash in the local store |
 | `engram reject <id>` | A `candidate` | `Status: resolved`. A pending lesson becomes `rejected in review on <date>` |
 | `engram confirm <id>` | An `active` entry accepted on this machine | `Strength` up by one, at most 100, `Last verified` today, and the new hash in the local store |
@@ -312,6 +316,62 @@ would skip, including one with a secret-looking value, is never edited. Every
 other byte of the file stays as it was, and the edit is parsed back before it
 is written. The personal file is edited by its owner.
 
+### Automatic acceptance
+
+`engram accept --auto` accepts a candidate with no person waiting, when two
+gates both pass. The planner skill promotes lessons this way.
+
+```bash
+mastermind engram review-packet lesson-9c5e96a079fd6592 > packet.json
+# pass packet.json to the mastermind-lesson-reviewer agent, save its reply
+mastermind engram accept lesson-9c5e96a079fd6592 --auto --verdict verdict.json
+```
+
+The first gate is deterministic. Each failed check is named in
+`gate_failures`, and any failure refuses the lesson whatever the verdict says.
+
+| Check | Fails as |
+|---|---|
+| The entry is a `candidate` with a written `Reusable lesson` | `not_a_candidate`, `lesson_pending` |
+| It has at least one hashed anchor, and every hashed anchor is `verified` | `no_hashed_anchor`, `anchor_changed`, `anchor_missing`, `anchor_unchecked` |
+| No anchor or selector points at a secret file such as `.env`, `.git` or a key | `anchor_secret_path` |
+| No served field looks like a secret | `secret_like` |
+| The entry holds no control character other than tab, carriage return and newline, and no zero-width, bidirectional or angle-bracket look-alike character | `hidden_characters` |
+| The entry holds no prompt injection marker, such as a fence tag, a chat template token or "ignore previous instructions" | `injection_marker` |
+| `Strength` is at most 3 | `strength_too_high` |
+| None of the entry's cap groups (its task, matched trigger, symbol, anchored file or selector) already has 2 served lessons | `cap_group_full` |
+| Changing any served field changes the acceptance hash, and changing any judged field changes the review hash | `hash_not_bound` |
+
+The second gate is a verdict from `mastermind-lesson-reviewer`, a bundled
+agent with Read, Grep and Glob and no shell or edit tool. It reads the
+anchored code and judges whether the lesson is accurate, specific and safe.
+The verdict is one JSON object of at most 8 KiB with no other fields:
+
+```json
+{"schema":"engram-review-v1","gate":"engram-auto-v1","id":"lesson-9c5e96a079fd6592","review_hash":"<from the packet>","verdict":"accept","reason":"The rule matches the limit check in src/limits.rs."}
+```
+
+The review hash is SHA-256 over the id, `Kind`, `Reusable lesson`, `Task`,
+`Anchors` and `Triggers` (each list sorted), `Strength`, `Created` and
+`Last seen`. It leaves out only the three fields accept writes. A verdict for
+another id fails as `verdict_for_another_lesson`, and a verdict for an
+earlier text of the same lesson fails as `verdict_stale`. A wrong schema or
+gate version, an unknown field, an empty reason, a reason over 600 characters
+or one that looks like a secret fails as `verdict_malformed`. A `reject`
+verdict fails as `reviewer_rejected`, and the outcome carries its reason.
+
+A refused lesson stays a `candidate` and nothing is written. After an accept,
+the gate checks that the review hash did not change and that the recorded
+acceptance hash is the entry's. A person can still accept or reject the
+candidate by hand.
+
+This is a policy gate, not authentication. The verdict is a file, and any
+process with a shell can write one, or run `engram accept --assume-reviewed`
+instead. The gate decides which lessons may be accepted without a person
+reading them. It does not prove that the reviewer agent ran, and `Accepted
+by: auto-review engram-auto-v1` is a note like any other name. A lesson with
+no hashed anchor needs `engram anchor` first, or a person.
+
 ## Delivery plan
 
 Each slice is its own set of commits with its own tests. Slice 1, the
@@ -323,5 +383,5 @@ commands of slice 4 are what this page describes above. The rest is planned.
 | 1. Format, anchors and read path | Entry parser, anchor hashing and verification, live reads of both files, `query engrams`, `engram anchor`, `mmcg_engrams` | Changed and missing anchors are flagged and ranked down, candidates, unaccepted entries and secrets are never served, personal hashed anchors are refused, a deleted lesson is gone on the next read |
 | 2. Delivery | A fenced `memory` layer in `mmcg_context` selected by the changed paths and symbols, then a bounded memory section in `mmcg_brief` | Lesson text cannot close its fence, and the layer does not take the person budget |
 | 3. Mechanical writes | A candidate when a declared check fails and then passes after a change, with a `check:<id>` trigger, plus a trigger and path selectors on audit candidates. Still planned: selectors for the files changed between the two check runs | One candidate per check and task, a rerun on the same tree records nothing, unsafe file names never become anchors |
-| 4. Proposals and review | CLI-only `engram accept`, `reject` and `confirm` for people, with a terminal question and a local acceptance store. Still planned: `mmcg_engram_propose` for agents (a verified anchor, a 20 to 600 character lesson, a daily budget), which also needs a decision on which agents may call a writing tool | Review refuses pending lessons, stale anchors and secret-bearing entries and keeps every other byte. Proposals will need a verified anchor and a budget |
+| 4. Proposals and review | CLI-only `engram accept`, `reject` and `confirm` for people, with a terminal question and a local acceptance store, plus `engram accept --auto` behind a deterministic gate and a reviewer verdict. Still planned: `mmcg_engram_propose` for agents (a verified anchor, a 20 to 600 character lesson, a daily budget), which also needs a decision on which agents may call a writing tool | Review refuses pending lessons, stale anchors and secret-bearing entries and keeps every other byte. Each automatic gate check and every verdict binding refuses on its own. Proposals will need a verified anchor and a budget |
 | 5. Evaluation | Replay fixtures for precision at k, stale-anchor mutation and a poisoned entry, then a model A/B on repeat failures and tokens per accepted task | The poisoned entry is never served as verified |

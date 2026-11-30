@@ -402,5 +402,7 @@ fn require_current_anchors(
     Ok(())
 }
 
+pub mod auto;
+
 #[cfg(test)]
 mod tests;

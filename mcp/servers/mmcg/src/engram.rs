@@ -1573,7 +1573,20 @@ pub(crate) fn inert_text(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            '\u{200B}'..='\u{200F}'
+            ch if hidden_char(ch) => {}
+            ch if ch.is_control() => out.push(' '),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A character [`inert_text`] drops because it could hide text or fake
+/// markup.
+pub(crate) fn hidden_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2069}'
             | '\u{061C}'
@@ -1592,12 +1605,8 @@ pub(crate) fn inert_text(text: &str) -> String {
             | '\u{27E9}'
             | '\u{3008}'
             | '\u{3009}'
-            | '\u{276C}'..='\u{2771}' => {}
-            ch if ch.is_control() => out.push(' '),
-            ch => out.push(ch),
-        }
-    }
-    out
+            | '\u{276C}'..='\u{2771}'
+    )
 }
 
 /// An entry as inert data for a prompt: kind, task, triggers, anchors and

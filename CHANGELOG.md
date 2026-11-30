@@ -71,6 +71,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   new hash. Accept and confirm ask on a terminal and refuse without one unless
   `--assume-reviewed` is passed. The question stops accidental runs, not an
   agent with a shell.
+- `mastermind engram accept <id> --auto --verdict <file>` accepts a candidate
+  with no person waiting, only when a deterministic gate and a reviewer
+  verdict both pass. The gate needs every hashed anchor verified (at least
+  one), no anchor or selector on a secret file, no secret-looking field, no
+  hidden or control characters, no prompt injection marker, `Strength` at
+  most 3, no cap group already full, and hashes that cover every field. The
+  verdict comes from the new read-only `mastermind-lesson-reviewer` agent and
+  names the lesson's id and review hash, so it does not hold for another or
+  an edited lesson. `mastermind engram review-packet <id>` prints what the
+  reviewer judges. An accepted lesson gets `Accepted by: auto-review
+  engram-auto-v1`. A refused one stays a candidate and the JSON outcome names
+  each failed check. This is a policy gate, not authentication. The planner
+  skill now promotes lessons this way instead of setting them `active` by
+  hand.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

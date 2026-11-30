@@ -118,6 +118,8 @@ fn legacy_section_span(text: &str) -> Option<(usize, usize)> {
 /// Only the block changes: text outside it keeps its bytes, and the block uses
 /// CRLF when the file does. An unmarked workflow section from an older `init`
 /// is replaced whole, so the caller must keep a backup of the previous file.
+/// Refreshing a marked block, or appending a block, leaves that text as it is
+/// and does not need a backup.
 pub fn with_workflow_block(text: &str) -> Result<Option<String>, String> {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let block = workflow_block().replace('\n', eol);

@@ -183,6 +183,31 @@ fn local_init_indexes_source_and_context_and_preserves_existing_documents() {
     assert_eq!(fs::read_dir(&f.home).unwrap().count(), 0);
 }
 
+fn instruction_backups(root: &std::path::Path, file_name: &str) -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    let prefixes = [
+        format!("{file_name}.mastermind-backup"),
+        format!("{file_name}.mastermind-backup."),
+    ];
+    for dir in [root, &root.join(".mastermind")] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            if name == prefixes[0] || name.starts_with(&prefixes[1]) {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    paths
+}
+
 #[test]
 fn workflow_init_adds_and_refreshes_a_managed_block_in_client_instructions() {
     const BEGIN: &str = "<!-- mastermind:workflow:begin";
@@ -204,6 +229,14 @@ fn workflow_init_adds_and_refreshes_a_managed_block_in_client_instructions() {
     let agents = fs::read_to_string(f.root.join("AGENTS.md")).unwrap();
     assert!(agents.starts_with("# <PROJECT_NAME>"), "{agents}");
     assert_eq!(agents.matches(BEGIN).count(), 1);
+    assert!(
+        instruction_backups(&f.root, "CLAUDE.md").is_empty(),
+        "appending a managed block must not write a backup"
+    );
+    assert!(
+        instruction_backups(&f.root, "AGENTS.md").is_empty(),
+        "writing a new AGENTS.md must not write a backup"
+    );
 
     let stale = format!(
         "{}tail kept\n",
@@ -219,6 +252,11 @@ fn workflow_init_adds_and_refreshes_a_managed_block_in_client_instructions() {
         fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
         agents
     );
+    assert!(
+        instruction_backups(&f.root, "CLAUDE.md").is_empty(),
+        "refreshing only the managed block must not write a backup"
+    );
+    assert!(instruction_backups(&f.root, "AGENTS.md").is_empty());
 
     let forced = f.run(&[
         "init",
@@ -236,6 +274,15 @@ fn workflow_init_adds_and_refreshes_a_managed_block_in_client_instructions() {
     assert_eq!(
         fs::read_to_string(f.root.join("CLAUDE.md")).unwrap(),
         agents
+    );
+    let forced_backup = f.root.join(".mastermind/CLAUDE.md.mastermind-backup");
+    assert_eq!(
+        instruction_backups(&f.root, "CLAUDE.md"),
+        vec![forced_backup.clone()]
+    );
+    assert_eq!(
+        fs::read_to_string(&forced_backup).unwrap(),
+        format!("{claude}tail kept\n")
     );
 }
 
@@ -260,10 +307,44 @@ fn workflow_init_replaces_an_unmarked_section_from_an_older_release_and_says_so(
     );
     assert!(claude.ends_with("<!-- mastermind:workflow:end -->\n\n## Team rules\nkept\n"));
     assert!(!claude.contains("Old rules from 3.x."));
+    let backup = f.root.join(".mastermind/CLAUDE.md.mastermind-backup");
     assert_eq!(
-        fs::read_to_string(f.root.join("CLAUDE.md.mastermind-backup")).unwrap(),
-        older
+        instruction_backups(&f.root, "CLAUDE.md"),
+        vec![backup.clone()]
     );
+    assert_eq!(fs::read_to_string(&backup).unwrap(), older);
+    assert!(!f.root.join("CLAUDE.md.mastermind-backup").exists());
+
+    let stale = claude.replace("Use the lightest mode", "Use an old mode");
+    fs::write(f.root.join("CLAUDE.md"), &stale).unwrap();
+    // The cargo-built binary has no npm workflow bundle, so this init fails
+    // the global workflow step after the project scaffold, as the first call
+    // does. The managed block is still refreshed.
+    f.run(&["init", "--client", "claude", "--workflow", "on"]);
+    assert_eq!(
+        instruction_backups(&f.root, "CLAUDE.md"),
+        vec![backup.clone()]
+    );
+    assert_eq!(fs::read_to_string(&backup).unwrap(), older);
+    assert_eq!(
+        fs::read_to_string(f.root.join("CLAUDE.md")).unwrap(),
+        claude
+    );
+
+    f.run(&[
+        "init",
+        "--client",
+        "claude",
+        "--workflow",
+        "on",
+        "--force",
+        "--json",
+    ]);
+    assert_eq!(
+        instruction_backups(&f.root, "CLAUDE.md"),
+        vec![backup.clone()]
+    );
+    assert_eq!(fs::read_to_string(&backup).unwrap(), older);
 }
 
 #[test]

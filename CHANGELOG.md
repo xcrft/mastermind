@@ -89,6 +89,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mastermind init` no longer writes `CLAUDE.md.mastermind-backup` or
+  `AGENTS.md.mastermind-backup` at the repository root when it only
+  refreshes the managed workflow block. A backup is kept only when an
+  unmarked 3.x workflow section is replaced, or when `--force` replaces
+  the whole file, including `CONTEXT.md`. That copy is one file under
+  `.mastermind/`, for example `.mastermind/CLAUDE.md.mastermind-backup`,
+  which `init` already ignores. A later `init` leaves that file as it
+  is, so numbered copies do not pile up and a later `--force` cannot
+  overwrite a 3.x backup. Root backups such as
+  `CLAUDE.md.mastermind-backup.3` left by earlier versions are not
+  deleted, because `init` cannot tell whether you still need them.
+  Remove them yourself.
+
 - `mastermind status` says when the extractor contract is outdated. It used
   to print `Index stale_or_incomplete` with 0 stale files and no reason.
 

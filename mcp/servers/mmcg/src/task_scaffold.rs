@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 const TASK_ENTRY_LIMIT: usize = 100_000;
 const SCAFFOLD_FILE_LIMIT: u64 = 4 * 1024 * 1024;
-const BACKUP_ATTEMPTS: u32 = 10_000;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct ScaffoldFileOutcome {
@@ -85,29 +84,16 @@ fn create_backup(root: &RootCapability, path: &Path, bytes: &[u8]) -> std::io::R
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("scaffold");
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "scaffold path has no parent",
-        )
-    })?;
-    for suffix in 0..BACKUP_ATTEMPTS {
-        let name = if suffix == 0 {
-            format!("{file_name}.mastermind-backup")
-        } else {
-            format!("{file_name}.mastermind-backup.{suffix}")
-        };
-        let candidate = parent.join(name);
-        match create_file_no_clobber(root, &candidate, bytes) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
+    let backup_dir = root.requested_root().join(".mastermind");
+    root.ensure_directory(&backup_dir).map_err(into_io_error)?;
+    let backup = backup_dir.join(format!("{file_name}.mastermind-backup"));
+    match create_file_no_clobber(root, &backup, bytes) {
+        Ok(()) => Ok(backup),
+        // Leave the first backup in place. It may still be the unmarked 3.x
+        // file, and a later `--force` must not overwrite it.
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(backup),
+        Err(error) => Err(error),
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!("cannot allocate a backup for {}", path.display()),
-    ))
 }
 
 /// Create a repository directory without following any path component.
@@ -238,9 +224,11 @@ pub fn discover_legacy_flat_specs(repo_root: &Path) -> std::io::Result<Vec<Strin
 }
 
 /// Write a generated project file under the shared scaffold lock. Existing
-/// files are preserved unless `force` is set; forced replacements first copy
-/// the exact observed version into a no-clobber backup and then conditionally
-/// replace only that version.
+/// files are preserved unless `force` is set. A forced replacement first
+/// copies the observed version to a single no-clobber backup under
+/// `.mastermind/`, named `<file>.mastermind-backup`, and then replaces only
+/// that observed version. A later forced write leaves the first backup as it
+/// is.
 pub fn write_project_file(
     repo_root: &Path,
     path: &Path,
@@ -248,17 +236,20 @@ pub fn write_project_file(
     force: bool,
 ) -> std::io::Result<ScaffoldFileOutcome> {
     // Without `force` an existing file is kept unread, whatever its size.
-    rewrite_project_file(repo_root, path, !force, |_| Ok(Some(contents.to_string())))
+    rewrite_project_file(repo_root, path, !force, |_| {
+        Ok(Some((contents.to_string(), true)))
+    })
 }
 
 /// Rewrite one project file from its current text under the scaffold lock.
 /// `compose` receives the current bytes, or `None` for an absent file, and
-/// returns `None` to leave the file unchanged. Replacing a file keeps a backup.
-/// A file over the scaffold limit fails with `InvalidData`.
+/// returns `None` to leave the file unchanged, or the new text and whether
+/// to keep a backup of the previous file. A backup is a single file under
+/// `.mastermind/`. A file over the scaffold limit fails with `InvalidData`.
 pub fn update_project_file(
     repo_root: &Path,
     path: &Path,
-    compose: impl FnOnce(Option<&[u8]>) -> std::io::Result<Option<String>>,
+    compose: impl FnOnce(Option<&[u8]>) -> std::io::Result<Option<(String, bool)>>,
 ) -> std::io::Result<ScaffoldFileOutcome> {
     rewrite_project_file(repo_root, path, false, compose)
 }
@@ -267,7 +258,7 @@ fn rewrite_project_file(
     repo_root: &Path,
     path: &Path,
     keep_existing: bool,
-    compose: impl FnOnce(Option<&[u8]>) -> std::io::Result<Option<String>>,
+    compose: impl FnOnce(Option<&[u8]>) -> std::io::Result<Option<(String, bool)>>,
 ) -> std::io::Result<ScaffoldFileOutcome> {
     let root = RootCapability::open(repo_root).map_err(into_io_error)?;
     let mastermind_dir = root.requested_root().join(".mastermind");
@@ -319,7 +310,9 @@ fn rewrite_project_file(
             }
             Err(error) => return Err(into_io_error(error)),
         };
-        let Some(contents) = compose(existing.as_ref().map(|file| file.bytes.as_slice()))? else {
+        let Some((contents, backup)) =
+            compose(existing.as_ref().map(|file| file.bytes.as_slice()))?
+        else {
             return Ok(ScaffoldFileOutcome {
                 written: false,
                 backup: None,
@@ -341,7 +334,11 @@ fn rewrite_project_file(
                 backup: None,
             });
         };
-        let backup = create_backup(&root, path, &existing.bytes)?;
+        let backup = if backup {
+            Some(create_backup(&root, path, &existing.bytes)?)
+        } else {
+            None
+        };
         write_atomic_regular_file_expected_with_capability(
             &root,
             path,
@@ -352,7 +349,7 @@ fn rewrite_project_file(
         .map_err(into_io_error)?;
         Ok(ScaffoldFileOutcome {
             written: true,
-            backup: Some(backup),
+            backup,
         })
     })();
     let unlock = lock.unlock();
@@ -418,6 +415,7 @@ pub fn create_numbered_spec(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Barrier};
 
     #[test]
@@ -532,8 +530,47 @@ mod tests {
         assert_eq!(numbers.last().map(String::as_str), Some("008"));
     }
 
+    fn backup_paths(root: &Path, file_name: &str) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for candidate in [
+            root.join(format!("{file_name}.mastermind-backup")),
+            root.join(".mastermind")
+                .join(format!("{file_name}.mastermind-backup")),
+        ] {
+            if candidate.is_file() {
+                paths.push(candidate);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if name.starts_with(&format!("{file_name}.mastermind-backup.")) && path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(root.join(".mastermind")) {
+            for entry in entries {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                if name.starts_with(&format!("{file_name}.mastermind-backup.")) && path.is_file() {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        paths
+    }
+
     #[test]
-    fn forced_project_writes_preserve_each_observed_version() {
+    fn forced_project_writes_keep_one_backup_under_mastermind() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("CONTEXT.md");
         std::fs::write(&path, "first\n").unwrap();
@@ -543,16 +580,63 @@ mod tests {
 
         assert!(first.written);
         assert!(second.written);
-        assert_ne!(first.backup, second.backup);
-        assert_eq!(
-            std::fs::read_to_string(first.backup.unwrap()).unwrap(),
-            "first\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(second.backup.unwrap()).unwrap(),
-            "second\n"
-        );
+        let backup = root.path().join(".mastermind/CONTEXT.md.mastermind-backup");
+        assert_eq!(first.backup.as_deref(), Some(backup.as_path()));
+        assert_eq!(second.backup.as_deref(), Some(backup.as_path()));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "first\n");
+        assert_eq!(backup_paths(root.path(), "CONTEXT.md"), vec![backup]);
         assert_eq!(std::fs::read_to_string(path).unwrap(), "third\n");
+    }
+
+    #[test]
+    fn a_managed_block_only_rewrite_writes_no_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("CLAUDE.md");
+        std::fs::write(&path, "header\n<!-- begin -->old<!-- end -->\ntail\n").unwrap();
+
+        let outcome = update_project_file(root.path(), &path, |current| {
+            let text = std::str::from_utf8(current.unwrap()).unwrap();
+            Ok(Some((text.replace("old", "new").to_string(), false)))
+        })
+        .unwrap();
+
+        assert!(outcome.written);
+        assert!(outcome.backup.is_none());
+        assert!(backup_paths(root.path(), "CLAUDE.md").is_empty());
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "header\n<!-- begin -->new<!-- end -->\ntail\n"
+        );
+    }
+
+    #[test]
+    fn a_legacy_rewrite_keeps_one_backup_under_mastermind() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("AGENTS.md");
+        std::fs::write(&path, "old unmarked section\n").unwrap();
+
+        let first = update_project_file(root.path(), &path, |_| {
+            Ok(Some(("new managed block\n".into(), true)))
+        })
+        .unwrap();
+        let second = update_project_file(root.path(), &path, |_| {
+            Ok(Some(("newer managed block\n".into(), true)))
+        })
+        .unwrap();
+
+        let backup = root.path().join(".mastermind/AGENTS.md.mastermind-backup");
+        assert!(first.written && second.written);
+        assert_eq!(first.backup.as_deref(), Some(backup.as_path()));
+        assert_eq!(second.backup.as_deref(), Some(backup.as_path()));
+        assert_eq!(
+            std::fs::read_to_string(&backup).unwrap(),
+            "old unmarked section\n"
+        );
+        assert_eq!(backup_paths(root.path(), "AGENTS.md"), vec![backup]);
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "newer managed block\n"
+        );
     }
 
     #[test]

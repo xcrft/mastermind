@@ -66,7 +66,7 @@ others, run `init` with only that option, then restart the client.
 | `--draft-with claude` | Claude drafts the new scaffold documents and may edit files | Claude |
 | `--seed-style` | Seeds your profile from this repository's authored Git history | None |
 | `--no-index` | Skips this index refresh | None |
-| `--force` | Replaces the scaffold documents, `CONTEXT.md` included, and keeps backups. Client customizations stay protected | None |
+| `--force` | Replaces the scaffold documents, `CONTEXT.md` included, and keeps a single backup of each file under `.mastermind/`. Client customizations stay protected | None |
 
 `mastermind init --help` lists every option, including the task runtime budgets
 in [task runtime](reference/task-runtime.md). `mmcg --help` lists the full
@@ -84,8 +84,8 @@ version.
 | Missing | Writes a project header for you to fill in, then the block |
 | Present, no block | Appends the block. Your text stays |
 | Older block | Replaces only the block. Run `init` after each update |
-| Unmarked `## Mastermind workflow` section from a 3.x `init` | Replaces that section, up to the next `#` or `##` heading, with the block. Keeps the old file as `CLAUDE.md.mastermind-backup` or `AGENTS.md.mastermind-backup` and warns. Copy back anything you changed in that section |
-| Any state, with `--force` | Replaces the whole file and keeps a backup |
+| Unmarked `## Mastermind workflow` section from a 3.x `init` | Replaces that section, up to the next `#` or `##` heading, with the block. Keeps the old file as `.mastermind/CLAUDE.md.mastermind-backup` or `.mastermind/AGENTS.md.mastermind-backup` and warns. Copy back anything you changed in that section. The backup sits under `.mastermind/`, which `init` already ignores |
+| Any state, with `--force` | Replaces the whole file and keeps a single backup under `.mastermind/` |
 
 ## Register MCP without init
 

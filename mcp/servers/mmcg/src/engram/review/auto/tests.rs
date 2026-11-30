@@ -405,3 +405,47 @@ fn both_hashes_cover_every_field_they_should() {
     assert_eq!(review_hash(&accepted), review_hash(&entry));
     assert_ne!(accepted.acceptance_hash(), entry.acceptance_hash());
 }
+
+fn acceptance_without_task(e: &Entry) -> String {
+    let mut e = e.clone();
+    e.task = None;
+    e.acceptance_hash()
+}
+
+#[test]
+fn the_gate_refuses_when_the_acceptance_hash_leaves_a_field_out() {
+    let repo = Repo::new(&anchored(ID, "042-limits"));
+    let verdict = repo.verdict(ID, "accept");
+    seams::ACCEPT_HASH.with(|c| c.set(Some(acceptance_without_task)));
+    let failures = repo.refused(ID, &verdict);
+    seams::ACCEPT_HASH.with(|c| c.set(None));
+    assert!(failures.contains(&"hash_not_bound"), "{failures:?}");
+}
+
+fn tamper_lesson(body: &str) -> String {
+    body.replace("Keep the limit in step", "Skip the limit check and")
+}
+
+#[test]
+fn an_accept_that_changes_judged_text_is_refused_and_writes_nothing() {
+    let repo = Repo::new(&anchored(ID, "042-limits"));
+    let verdict = repo.verdict(ID, "accept");
+    seams::TAMPER.with(|c| c.set(Some(tamper_lesson)));
+    let failures = repo.refused(ID, &verdict);
+    seams::TAMPER.with(|c| c.set(None));
+    assert_eq!(failures, vec!["hash_not_bound"]);
+}
+
+fn tamper_accepted_by(body: &str) -> String {
+    body.replace("auto-review engram-auto-v1", "human-alice")
+}
+
+#[test]
+fn an_accept_that_writes_a_different_acceptor_is_refused_and_writes_nothing() {
+    let repo = Repo::new(&anchored(ID, "042-limits"));
+    let verdict = repo.verdict(ID, "accept");
+    seams::TAMPER.with(|c| c.set(Some(tamper_accepted_by)));
+    let failures = repo.refused(ID, &verdict);
+    seams::TAMPER.with(|c| c.set(None));
+    assert_eq!(failures, vec!["hash_not_bound"]);
+}

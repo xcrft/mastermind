@@ -229,6 +229,14 @@ pub fn auto_accept(
             &reviewer,
         )
         .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
+        #[cfg(test)]
+        let edited = {
+            let mut edited = edited;
+            if let Some(f) = seams::TAMPER.with(|c| c.get()) {
+                edited.body = f(&edited.body);
+            }
+            edited
+        };
         // The accept may only touch Status, Last verified and Accepted by.
         // Anything else would mean the verdict judged other text.
         let after = parse(&edited.body, Scope::Project);
@@ -478,13 +486,30 @@ fn hash_binds_every_field(entry: &Entry) -> bool {
             e.accepted_by = Some(format!("{}x", e.accepted_by.clone().unwrap_or_default()))
         }),
     ];
-    let acceptance = entry.acceptance_hash();
+    let accept_hash = |e: &Entry| {
+        #[cfg(test)]
+        if let Some(f) = seams::ACCEPT_HASH.with(|c| c.get()) {
+            return f(e);
+        }
+        e.acceptance_hash()
+    };
+    let acceptance = accept_hash(entry);
     let review = review_hash(entry);
     edits.iter().all(|(judged, change)| {
         let mut changed = entry.clone();
         change(&mut changed);
-        changed.acceptance_hash() != acceptance && (!judged || review_hash(&changed) != review)
+        accept_hash(&changed) != acceptance && (!judged || review_hash(&changed) != review)
     })
+}
+
+#[cfg(test)]
+pub(crate) mod seams {
+    use super::Entry;
+    use std::cell::Cell;
+    thread_local! {
+        pub static ACCEPT_HASH: Cell<Option<fn(&Entry) -> String>> = const { Cell::new(None) };
+        pub static TAMPER: Cell<Option<fn(&str) -> String>> = const { Cell::new(None) };
+    }
 }
 
 #[cfg(test)]

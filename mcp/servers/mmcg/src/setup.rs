@@ -119,13 +119,24 @@ fn continue_entry_is_current(existing: &Value, entry: &Value, expected_client: &
         || (entry.get("env").is_none() && continue_matches(existing, entry, expected_client))
 }
 
+/// Whether a saved profile audience is canonical for the client that owns
+/// this config file: no audience, or exactly that client. Any other
+/// environment is not canonical. `setup` and `doctor` share this rule.
+pub(crate) fn registration_audience_is_canonical(entry: &Value, expected_client: &str) -> bool {
+    match registration_profile_client(entry) {
+        Ok(None) => true,
+        Ok(Some(client)) => client == expected_client,
+        Err(()) => false,
+    }
+}
+
 /// The saved `MMCG_PROFILE_CLIENT` when it is exactly the client that owns
 /// this config file.
 fn matching_profile_audience<'a>(entry: &'a Value, expected_client: &str) -> Option<&'a str> {
-    match registration_profile_client(entry) {
-        Ok(Some(client)) if client == expected_client => Some(client),
-        _ => None,
-    }
+    registration_profile_client(entry)
+        .ok()
+        .flatten()
+        .filter(|_| registration_audience_is_canonical(entry, expected_client))
 }
 
 /// If the proposed entry has no environment and the saved one names only the
@@ -204,10 +215,8 @@ pub(crate) fn registration_matches(
     canonical: &Value,
     expected_client: &str,
 ) -> bool {
-    match registration_profile_client(observed) {
-        Ok(None) => {}
-        Ok(Some(client)) if client == expected_client => {}
-        _ => return false,
+    if !registration_audience_is_canonical(observed, expected_client) {
+        return false;
     }
     let mut observed = observed.clone();
     let Some(fields) = observed.as_object_mut() else {
@@ -879,14 +888,17 @@ pub(crate) fn continue_matches(observed: &Value, canonical: &Value, expected_cli
     let Some(server) = observed.pointer("/mcpServers/0") else {
         return false;
     };
+    if !registration_audience_is_canonical(server, expected_client) {
+        return false;
+    }
     match registration_profile_client(server) {
         Ok(None) => *observed == continue_entry(canonical),
-        Ok(Some(client)) if client == expected_client => {
+        Ok(Some(client)) => {
             let mut expected = canonical.clone();
             expected["env"] = json!({"MMCG_PROFILE_CLIENT": client});
             *observed == continue_entry(&expected)
         }
-        _ => false,
+        Err(()) => false,
     }
 }
 
@@ -1175,42 +1187,65 @@ fn run_native(request: &Request, entry: &Value) -> Outcome {
         Ok(state) => state,
         Err(class) => return finish_error(request, "native", operation(request), entry, &class),
     };
+    let saved = native_saved_entry(&inspected);
+    let mut entry = entry.clone();
+    if !request.remove {
+        keep_saved_profile_audience(saved.as_ref(), &mut entry, client_label(request.client));
+    }
+    let entry = &entry;
     let present = !matches!(inspected, NativeState::Absent);
     let canonical = matches!(inspected, NativeState::Canonical(_));
     let profile_upgrade = matches!(inspected, NativeState::ProfileUpgrade(_));
 
     if request.remove {
         if !present {
-            return finish_outcome(request, "native", "remove", entry, Outcome::NoChange);
+            return finish_setup_outcome(
+                request,
+                "native",
+                "remove",
+                entry,
+                Outcome::NoChange,
+                saved.as_ref(),
+            );
         }
         if !canonical && !request.force {
-            return finish_outcome(
+            return finish_setup_outcome(
                 request,
                 "native",
                 "remove",
                 entry,
                 Outcome::RefusedOverwrite,
+                saved.as_ref(),
             );
         }
     } else if canonical {
-        return finish_outcome(request, "native", "install", entry, Outcome::NoChange);
+        return finish_setup_outcome(
+            request,
+            "native",
+            "install",
+            entry,
+            Outcome::NoChange,
+            saved.as_ref(),
+        );
     } else if present && !profile_upgrade && !request.force {
-        return finish_outcome(
+        return finish_setup_outcome(
             request,
             "native",
             "install",
             entry,
             Outcome::RefusedOverwrite,
+            saved.as_ref(),
         );
     }
 
     if !request.write {
-        return finish_outcome(
+        return finish_setup_outcome(
             request,
             "native",
             operation(request),
             entry,
             Outcome::DryRun,
+            saved.as_ref(),
         );
     }
     let rechecked = match native_inspect(request.client, &program, &identity, entry) {
@@ -1244,9 +1279,14 @@ fn run_native(request: &Request, entry: &Value) -> Outcome {
     }
     if request.remove {
         return match native_inspect(request.client, &program, &identity, entry) {
-            Ok(NativeState::Absent) => {
-                finish_outcome(request, "native", "remove", entry, Outcome::Wrote)
-            }
+            Ok(NativeState::Absent) => finish_setup_outcome(
+                request,
+                "native",
+                "remove",
+                entry,
+                Outcome::Wrote,
+                saved.as_ref(),
+            ),
             Ok(_) => finish_error(
                 request,
                 "native",
@@ -1261,9 +1301,14 @@ fn run_native(request: &Request, entry: &Value) -> Outcome {
     match run_native_checked(&program, &identity, &add_args) {
         Ok(output) if output.status.success() => {
             match native_inspect(request.client, &program, &identity, entry) {
-                Ok(NativeState::Canonical(_)) => {
-                    finish_outcome(request, "native", "install", entry, Outcome::Wrote)
-                }
+                Ok(NativeState::Canonical(_)) => finish_setup_outcome(
+                    request,
+                    "native",
+                    "install",
+                    entry,
+                    Outcome::Wrote,
+                    saved.as_ref(),
+                ),
                 Ok(_) => finish_error(
                     request,
                     "native",
@@ -1349,7 +1394,13 @@ fn native_matches(
         Client::Codex => parse_codex_native(&output.stdout)?,
         _ => return Err("invalid_native_client".into()),
     };
-    classify_native_state(parsed, command, &args, entry.get("env"))
+    classify_native_state(
+        parsed,
+        command,
+        &args,
+        entry.get("env"),
+        client_label(client),
+    )
 }
 
 fn codex_list_matches(output: &BoundedOutput, entry: &Value) -> Result<NativeState, String> {
@@ -1392,6 +1443,7 @@ fn codex_list_matches(output: &BoundedOutput, entry: &Value) -> Result<NativeSta
         command,
         &args,
         entry.get("env"),
+        client_label(Client::Codex),
     )
 }
 
@@ -1400,6 +1452,7 @@ fn classify_native_state(
     command: &str,
     args: &[String],
     environment: Option<&Value>,
+    expected_client: &str,
 ) -> Result<NativeState, String> {
     let (canonical_command, profile) = match &parsed {
         ParsedNativeState::Claude {
@@ -1420,13 +1473,58 @@ fn classify_native_state(
             profile,
         ),
     };
-    if canonical_command && environment.is_none_or(|expected| profile.matches(expected)) {
+    if !canonical_command {
+        return Ok(NativeState::Customized(parsed));
+    }
+    if let Some(expected) = environment {
+        if profile.matches(expected) {
+            Ok(NativeState::Canonical(parsed))
+        } else if profile.matches(&json!({})) {
+            Ok(NativeState::ProfileUpgrade(parsed))
+        } else {
+            Ok(NativeState::Customized(parsed))
+        }
+    } else if native_saved_is_canonical_without_proposed_env(profile, expected_client) {
         Ok(NativeState::Canonical(parsed))
-    } else if canonical_command && environment.is_some() && profile.matches(&json!({})) {
-        Ok(NativeState::ProfileUpgrade(parsed))
     } else {
         Ok(NativeState::Customized(parsed))
     }
+}
+
+fn native_profile_entry(profile: &NativeProfileSettings) -> Value {
+    let mut entry = json!({});
+    if profile
+        .environment
+        .as_object()
+        .is_some_and(|environment| !environment.is_empty())
+    {
+        entry["env"] = profile.environment.clone();
+    }
+    entry
+}
+
+fn native_saved_is_canonical_without_proposed_env(
+    profile: &NativeProfileSettings,
+    expected_client: &str,
+) -> bool {
+    profile.customized == json!({})
+        && (profile.environment == json!({})
+            || matching_profile_audience(&native_profile_entry(profile), expected_client).is_some())
+}
+
+fn native_saved_entry(state: &NativeState) -> Option<Value> {
+    let profile = match state {
+        NativeState::Absent => return None,
+        NativeState::Canonical(parsed)
+        | NativeState::ProfileUpgrade(parsed)
+        | NativeState::Customized(parsed) => parsed,
+    };
+    let profile = match profile {
+        ParsedNativeState::Claude { profile, .. } | ParsedNativeState::Codex { profile, .. } => {
+            profile
+        }
+    };
+    Some(native_profile_entry(profile))
 }
 
 fn parse_claude_native(bytes: &[u8]) -> Result<ParsedNativeState, String> {
@@ -4270,12 +4368,23 @@ mod tests {
                 ),
                 "{customization}"
             );
-            // The existing API retains its command/argv-only matching contract.
-            assert!(matches!(
-                native_matches(Client::Claude, &output, &base).unwrap(),
-                NativeState::Canonical(_)
-            ));
+            assert!(
+                matches!(
+                    native_matches(Client::Claude, &output, &base).unwrap(),
+                    NativeState::Customized(_)
+                ),
+                "foreign audience or extra settings must be customized without a proposed env: {customization}"
+            );
         }
+        let matching = b"  Scope: User config\n  Command: /bin/mmcg\n  Args: serve\n  Environment:\n    MMCG_PROFILE_CLIENT=claude\n";
+        assert!(matches!(
+            native_matches(Client::Claude, &bounded_stdout(matching, false), &base).unwrap(),
+            NativeState::Canonical(_)
+        ));
+        assert!(matches!(
+            native_matches(Client::Claude, &bounded_stdout(plain, false), &base).unwrap(),
+            NativeState::Canonical(_)
+        ));
         let mut codex = json!({
             "name": "mmcg", "enabled": true,
             "transport": {"type": "stdio", "command": "/bin/mmcg", "args": ["serve"],
@@ -4311,7 +4420,43 @@ mod tests {
                 matches!(classify(&changed), NativeState::Customized(_)),
                 "{pointer}"
             );
+            let classify_base = |server: &Value| {
+                native_matches(
+                    Client::Codex,
+                    &bounded_stdout(&serde_json::to_vec(server).unwrap(), false),
+                    &base,
+                )
+                .unwrap()
+            };
+            assert!(
+                matches!(classify_base(&changed), NativeState::Customized(_)),
+                "codex {pointer} must stay customized without a proposed env"
+            );
         }
+        let mut matching = json!({
+            "name": "mmcg", "enabled": true,
+            "transport": {"type": "stdio", "command": "/bin/mmcg", "args": ["serve"],
+                "env": {"MMCG_PROFILE_CLIENT": "codex"}, "env_vars": [], "cwd": null},
+            "startup_timeout_sec": null, "tool_timeout_sec": null,
+            "disabled_reason": null, "auth_status": "unsupported",
+        });
+        let classify_base = |server: &Value| {
+            native_matches(
+                Client::Codex,
+                &bounded_stdout(&serde_json::to_vec(server).unwrap(), false),
+                &base,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            classify_base(&matching),
+            NativeState::Canonical(_)
+        ));
+        matching["transport"]["env"] = json!({});
+        assert!(matches!(
+            classify_base(&matching),
+            NativeState::Canonical(_)
+        ));
     }
 
     #[cfg(unix)]
@@ -4401,8 +4546,184 @@ esac
             assert_eq!(fs::read_to_string(mutations).unwrap(), "remove\nadd\n");
             assert_eq!(
                 run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
-                Outcome::NoChange
+                Outcome::RefusedOverwrite,
+                "{name} a foreign audience is customized, not current, without --profile-client"
             );
+            assert_eq!(
+                fs::read_to_string(bin.join(format!("{name}.state")))
+                    .unwrap()
+                    .trim(),
+                "other"
+            );
+        }
+        fs::remove_dir_all(root).ok();
+        fs::remove_dir_all(request_root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_force_without_profile_client_keeps_or_drops_the_saved_audience() {
+        let _entry = TestCanonicalEntryGuard::new(json!({
+            "command": "/bin/mmcg", "args": ["serve"],
+        }));
+        let root = tmp("native-force-audience");
+        let request_root = tmp("native-force-audience-project");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let _native = TestNativeBinGuard::new(bin.clone());
+        let script = r#"#!/bin/sh
+name=$(basename "$0")
+state=legacy
+if [ -f "$0.state" ]; then read -r state < "$0.state" || :; fi
+case "$2" in
+  get)
+    [ "$state" != removed ] || exit 1
+    printf '  Scope: User config\n  Command: /bin/mmcg\n  Args: serve\n'
+    case "$state" in
+      matching)
+        printf '  Timeout: 10000ms\n  Environment:\n    MMCG_PROFILE_CLIENT=%s\n' "$name"
+        ;;
+      foreign)
+        printf '  Environment:\n    MMCG_PROFILE_CLIENT=other\n'
+        ;;
+      kept)
+        printf '  Environment:\n    MMCG_PROFILE_CLIENT=%s\n' "$name"
+        ;;
+    esac
+    ;;
+  list)
+    if [ "$state" = removed ]; then printf '[]\n'; exit 0; fi
+    extra=null
+    case "$state" in
+      matching)
+        environment="{\"MMCG_PROFILE_CLIENT\":\"$name\"}"
+        extra=60
+        ;;
+      foreign)
+        environment='{"MMCG_PROFILE_CLIENT":"other"}'
+        ;;
+      kept)
+        environment="{\"MMCG_PROFILE_CLIENT\":\"$name\"}"
+        ;;
+      *)
+        environment=null
+        ;;
+    esac
+    printf '[{"name":"mmcg","enabled":true,"transport":{"type":"stdio","command":"/bin/mmcg","args":["serve"],"env":%s,"env_vars":[],"cwd":null},"tool_timeout_sec":%s}]\n' "$environment" "$extra"
+    ;;
+  remove)
+    printf 'remove\n' >> "$0.mutations"
+    printf 'removed\n' > "$0.state"
+    ;;
+  add)
+    printf 'add\n' >> "$0.mutations"
+    printf '%s\n' "$@" > "$0.argv"
+    audience=
+    for arg in "$@"; do
+      [ "$arg" != -- ] || break
+      case "$arg" in MMCG_PROFILE_CLIENT=*) audience=${arg#MMCG_PROFILE_CLIENT=};; esac
+    done
+    if [ -n "$audience" ]; then printf 'kept\n' > "$0.state"
+    else printf 'bare\n' > "$0.state"
+    fi
+    ;;
+  *) exit 2;;
+esac
+"#;
+        for client in [Client::Claude, Client::Codex] {
+            let name = client_label(client);
+            let executable = bin.join(name);
+            crate::test_executable::write_executable(&executable, script);
+            let mut request = Request {
+                client,
+                scope: Scope::User,
+                root: request_root.clone(),
+                config: None,
+                write: false,
+                remove: false,
+                force: false,
+            };
+            fs::write(bin.join(format!("{name}.state")), b"matching\n").unwrap();
+            assert_eq!(
+                run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+                Outcome::RefusedOverwrite,
+                "{name} matching customized entry should be refused without --force"
+            );
+            request.force = true;
+            assert_eq!(
+                run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+                Outcome::DryRun,
+                "{name}"
+            );
+            let note = super::audience_drop_note(
+                Some(&json!({"env": {"MMCG_PROFILE_CLIENT": name}})),
+                &json!({"command": "/bin/mmcg", "args": ["serve"], "env": {"MMCG_PROFILE_CLIENT": name}}),
+            );
+            assert!(
+                note.is_none(),
+                "{name}: keeping a matching audience should not warn"
+            );
+            request.write = true;
+            assert_eq!(
+                run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+                Outcome::Wrote,
+                "{name}"
+            );
+            let recorded = fs::read_to_string(bin.join(format!("{name}.argv"))).unwrap();
+            assert!(
+                recorded.contains(&format!("MMCG_PROFILE_CLIENT={name}")),
+                "{name} should keep the matching audience: {recorded}"
+            );
+            assert_eq!(
+                fs::read_to_string(bin.join(format!("{name}.state")))
+                    .unwrap()
+                    .trim(),
+                "kept"
+            );
+            fs::write(bin.join(format!("{name}.state")), b"foreign\n").unwrap();
+            request.write = false;
+            request.force = false;
+            assert_eq!(
+                run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+                Outcome::RefusedOverwrite,
+                "{name} foreign audience should be refused without --force"
+            );
+            let hint = super::refused_overwrite_hint(
+                &request,
+                Some(&json!({"env": {"MMCG_PROFILE_CLIENT": "other"}})),
+                &json!({"command": "/bin/mmcg", "args": ["serve"]}),
+            );
+            assert!(hint.contains("MMCG_PROFILE_CLIENT=other"), "{hint}");
+            assert!(
+                hint.contains("Pass --profile-client to keep an audience"),
+                "{hint}"
+            );
+            request.force = true;
+            assert_eq!(
+                run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+                Outcome::DryRun,
+                "{name}"
+            );
+            request.write = true;
+            assert_eq!(
+                run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+                Outcome::Wrote,
+                "{name}"
+            );
+            let recorded = fs::read_to_string(bin.join(format!("{name}.argv"))).unwrap();
+            assert!(
+                !recorded.contains("MMCG_PROFILE_CLIENT="),
+                "{name} should drop a foreign audience: {recorded}"
+            );
+            assert_eq!(
+                fs::read_to_string(bin.join(format!("{name}.state")))
+                    .unwrap()
+                    .trim(),
+                "bare"
+            );
+            fs::remove_file(bin.join(format!("{name}.mutations"))).ok();
+            fs::remove_file(bin.join(format!("{name}.argv"))).ok();
+            fs::remove_file(bin.join(format!("{name}.state"))).ok();
         }
         fs::remove_dir_all(root).ok();
         fs::remove_dir_all(request_root).ok();

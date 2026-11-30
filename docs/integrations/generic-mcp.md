@@ -101,6 +101,7 @@ check the preview, then add `--write`. A saved entry that is not the one
 this mastermind writes, for example a launcher pinned to an older version,
 also needs `--force`. The refusal names that command. `setup --force`
 without `--profile-client` keeps a saved `MMCG_PROFILE_CLIENT` when it is
-the client that owns the config file, and the refusal or preview says when
-that audience would be dropped. A forced change saves a backup under
+the client that owns the config file, including native user-scope Claude
+and Codex setup, and the refusal or preview says when that audience would
+be dropped. A forced change saves a backup under
 `~/.mastermind/setup-backups/`.

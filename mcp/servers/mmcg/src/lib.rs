@@ -56,6 +56,7 @@ pub mod review_package;
 pub mod run_task;
 pub mod sarif_export;
 pub mod scip_overlay;
+mod secrets;
 pub mod setup;
 mod source_read;
 pub mod spec;

@@ -1043,12 +1043,20 @@ enum VerificationCmd {
 
 #[derive(Subcommand)]
 enum EngramCmd {
-    /// Make a candidate `active` once its lesson is written. Hashed anchors
-    /// must still match the code.
+    /// Make a candidate `active` once its lesson is written, and bind it to
+    /// its current text, anchors and triggers. Hashed anchors must still match
+    /// the code. Asks on a terminal.
     Accept {
         id: String,
         #[arg(long, default_value = ".", value_parser = absolute_path)]
         root: PathBuf,
+        /// Name written as `Accepted by`. Defaults to `git config user.name`.
+        #[arg(long)]
+        by: Option<String>,
+        /// Skip the question when there is no terminal, after a person has
+        /// read the entry.
+        #[arg(long)]
+        assume_reviewed: bool,
     },
     /// Retire a candidate as `resolved` when review finds nothing to keep.
     Reject {
@@ -1062,6 +1070,10 @@ enum EngramCmd {
         id: String,
         #[arg(long, default_value = ".", value_parser = absolute_path)]
         root: PathBuf,
+        /// Skip the question when there is no terminal, after a person has
+        /// read the entry.
+        #[arg(long)]
+        assume_reviewed: bool,
     },
 }
 
@@ -2971,22 +2983,40 @@ fn run_cli_inner(
         }
         Cmd::Engram(command) => {
             use mmcg::engram::review::Action;
-            let (id, root, action) = match command {
-                EngramCmd::Accept { id, root } => (id, root, Action::Accept),
-                EngramCmd::Reject { id, root } => (id, root, Action::Reject),
-                EngramCmd::Confirm { id, root } => (id, root, Action::Confirm),
+            let request = match command {
+                EngramCmd::Accept {
+                    id,
+                    root,
+                    by,
+                    assume_reviewed,
+                } => commands::engram::Request {
+                    id,
+                    root,
+                    action: Action::Accept,
+                    by,
+                    assume_reviewed,
+                },
+                EngramCmd::Reject { id, root } => commands::engram::Request {
+                    id,
+                    root,
+                    action: Action::Reject,
+                    by: None,
+                    assume_reviewed: false,
+                },
+                EngramCmd::Confirm {
+                    id,
+                    root,
+                    assume_reviewed,
+                } => commands::engram::Request {
+                    id,
+                    root,
+                    action: Action::Confirm,
+                    by: None,
+                    assume_reviewed,
+                },
             };
-            // Symbol anchors need the index. Without one they read as
-            // unchecked, which a review does not treat as changed.
-            let index_path = index_path_for_root(index_override.as_deref(), &root);
-            let store = Store::open_read_only_for_root(&index_path, &root).ok();
-            let today = mmcg::lessons::ymd_from_unix(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs(),
-            );
-            let outcome = mmcg::engram::review::review(&root, store.as_ref(), &id, action, &today)?;
-            println!("{}", serde_json::to_string_pretty(&outcome)?);
+            let index_path = index_path_for_root(index_override.as_deref(), &request.root);
+            commands::engram::dispatch(request, &index_path)?;
         }
         Cmd::Acceptance(AcceptanceCmd::Status { spec, root, json }) => {
             if !commands::acceptance::status(&spec, root, json)? {

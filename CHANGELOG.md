@@ -31,24 +31,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symbol with a 16-digit SHA-256 prefix, or a path selector), `Triggers`,
   `Strength` and `Last verified`. `mastermind query engrams`, `mastermind query
   engram-anchor` and the read-only MCP tool `mmcg_engrams` return active
-  lessons for the given paths, symbols and triggers. Each hashed anchor is
-  hashed again on read, and a `changed` or `missing` anchor sets
-  `needs_reverify` and lowers the score. The project file is indexed with
-  project history, so an existing index needs one `mastermind index .`. The
-  personal file is read live and never indexed. An entry with a secret-looking
-  value is left out whole. See [engram memory](docs/reference/engram.md).
-- Context packets have a `memory` layer with up to 8 active project engrams
-  for the requested paths and the paths and symbols changed since `since`. It
-  is left out when the history index is not fresh, and it is dropped for
-  budget right after documentation.
+  lessons for the given paths, symbols and triggers. Both files are read live
+  on every request. A project entry is served only while its text matches the
+  `Accepted hash` that `engram accept` wrote. Each chosen entry's hashed
+  anchors are hashed again on read, at most 64 per request, and a `changed` or
+  `missing` anchor sets `needs_reverify` and lowers the score. Only the anchor
+  status is returned, never a file's current hash. At most 2 results share one
+  task or one selector, and a broad selector such as `**` ranks below a
+  specific one. An entry with a secret-looking value, checked when parsed and
+  again when served, is left out whole. `mmcg_engrams` serves project lessons
+  only unless `scope` asks for personal ones. See [engram
+  memory](docs/reference/engram.md).
+- Context packets have a `memory` layer with up to 8 accepted project engrams
+  for the requested paths and the paths and symbols changed since `since`.
+  Each lesson is escaped inside its own `<engram-lesson>` fence. The layer is
+  dropped for budget right after documentation.
 - `mastermind verification run` records a `check_failed_then_passed` lesson
   candidate with a `check:<id>` trigger when a declared check passes right
   after a failed attempt and the worktree changed in between. Audit candidates
   now carry a `check:audit` trigger and path selectors for the files the audit
   named.
 - `mastermind engram accept`, `reject` and `confirm` review a project engram
-  by id. Accept needs a written lesson and current anchors, and confirm raises
-  `Strength` by one and refreshes `Last verified`.
+  by id. Accept needs a written lesson and current anchors, and writes
+  `Accepted hash` and `Accepted by` (`--by`, or `git config user.name`).
+  Confirm raises `Strength` by one and refreshes `Last verified`. Accept and
+  confirm ask on a terminal and refuse without one unless `--assume-reviewed`
+  is passed.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

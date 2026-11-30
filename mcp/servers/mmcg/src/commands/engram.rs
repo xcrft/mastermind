@@ -1,7 +1,9 @@
-//! `mastermind engram accept|reject|confirm`: a person's review of one
-//! project lesson. Accept and confirm make text reach agents, so they ask on
-//! a terminal and refuse to run without one unless `--assume-reviewed` says a
-//! person already read the entry.
+//! `mastermind engram accept|reject|confirm|anchor`: review of one project
+//! lesson. Accept and confirm make text reach agents, so they ask on a
+//! terminal and refuse to run without one unless `--assume-reviewed` is
+//! passed. That stops a script from accepting by accident. It does not prove
+//! a person ran the command: an agent with a shell can open a pseudo-terminal
+//! or pass the flag.
 
 use mmcg::engram::review::{self, Action, Reviewer};
 use mmcg::store::Store;
@@ -62,9 +64,11 @@ pub fn dispatch(request: Request, index_path: &Path) -> Result<(), Box<dyn std::
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs(),
     );
+    let home = mmcg::engram::default_home();
     let outcome = review::review(
         &root,
         store.as_ref(),
+        home.as_deref(),
         &id,
         action,
         &Reviewer {
@@ -72,6 +76,19 @@ pub fn dispatch(request: Request, index_path: &Path) -> Result<(), Box<dyn std::
             today: &today,
         },
     )?;
+    println!("{}", serde_json::to_string_pretty(&outcome)?);
+    Ok(())
+}
+
+/// `mastermind engram anchor <id> <target>`.
+pub fn anchor(
+    root: &Path,
+    id: &str,
+    target: &str,
+    index_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_read_only_for_root(index_path, root).ok();
+    let outcome = review::add_anchor(root, store.as_ref(), id, target)?;
     println!("{}", serde_json::to_string_pretty(&outcome)?);
     Ok(())
 }

@@ -7401,13 +7401,17 @@ mod checks {
                 "\n## {id}\n\n- **Status:** {status}\n- **Kind:** `gotcha`\n- **Triggers:** `check:lint`\n- **Anchors:** `src/**`\n- **Reusable lesson:** Run the formatter before lint.\n"
             )
         };
+        let lessons = format!(
+            "# Project lessons\n{}{}",
+            lesson("lesson-active", "active"),
+            lesson("lesson-candidate", "candidate")
+        );
+        let home = tempfile::tempdir().unwrap();
+        crate::engram::accept_all_for_tests(&lessons, home.path());
+        crate::engram::set_test_home(Some(home.path()));
         std::fs::write(
             root.path().join(crate::engram::PROJECT_LESSONS_PATH),
-            crate::engram::accept_all_for_tests(&format!(
-                "# Project lessons\n{}{}",
-                lesson("lesson-active", "active"),
-                lesson("lesson-candidate", "candidate")
-            )),
+            lessons,
         )
         .unwrap();
         crate::indexer::Indexer::new(root.path())
@@ -7465,6 +7469,7 @@ mod checks {
                 "{arguments}"
             );
         }
+        crate::engram::set_test_home(None);
     }
 
     #[test]

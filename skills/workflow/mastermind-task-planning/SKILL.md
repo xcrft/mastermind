@@ -290,8 +290,8 @@ For legacy tasks, resolve `<task>/history-review.md` before completion:
   and audit outputs. Changed/missing evidence requires re-audit, which archives
   the prior review. Never reuse an old marker to close new work;
 - if an audit created a `candidate` in `_lessons.md`, replace its pending lesson
-  and set it to `active`, `resolved`, or `superseded`. Finding counts alone are
-  not a reusable lesson.
+  and set it to `active` (served only after `engram accept`), `resolved`, or
+  `superseded`. Finding counts alone are not a reusable lesson.
 
 Repeating a mechanical event may refresh its occurrences, observation and latest
 event evidence. Preserve reviewer-written provenance, evidence, supersedes

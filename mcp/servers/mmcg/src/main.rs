@@ -1058,6 +1058,16 @@ enum EngramCmd {
         #[arg(long)]
         assume_reviewed: bool,
     },
+    /// Hash a line range or symbol in the current files and add it to the
+    /// entry's `Anchors`: `src/a.rs#L10-L24`, `src/a.rs#L10` or
+    /// `src/a.rs#symbol_name`. The hash goes into the file and is not
+    /// printed. `.git`, `.env*` and key files are refused.
+    Anchor {
+        id: String,
+        target: String,
+        #[arg(long, default_value = ".", value_parser = absolute_path)]
+        root: PathBuf,
+    },
     /// Retire a candidate as `resolved` when review finds nothing to keep.
     Reject {
         id: String,
@@ -1981,9 +1991,6 @@ enum QueryCmd {
         #[arg(long, default_value_t = mmcg::engram::DEFAULT_TOP, value_parser = clap::value_parser!(u32).range(1..=mmcg::engram::MAX_TOP as i64))]
         top: u32,
     },
-    /// Print an engram anchor with the current hash of its lines or symbol:
-    /// `src/a.rs#L10-L24`, `src/a.rs#L10` or `src/a.rs#symbol_name`.
-    EngramAnchor { target: String },
     /// List files whose top-level imports reference the given name or path.
     ImportedBy {
         /// Name or fully-qualified path to look up
@@ -2981,9 +2988,14 @@ fn run_cli_inner(
                 std::process::exit(1);
             }
         }
+        Cmd::Engram(EngramCmd::Anchor { id, target, root }) => {
+            let index_path = index_path_for_root(index_override.as_deref(), &root);
+            commands::engram::anchor(&root, &id, &target, &index_path)?;
+        }
         Cmd::Engram(command) => {
             use mmcg::engram::review::Action;
             let request = match command {
+                EngramCmd::Anchor { .. } => unreachable!("handled above"),
                 EngramCmd::Accept {
                     id,
                     root,

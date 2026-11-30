@@ -29,34 +29,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Engram memory: reviewed lessons in `.mastermind/tasks/_lessons.md` and the
   personal `~/.mastermind/lessons.md` can name `Anchors` (a line range or a
   symbol with a 16-digit SHA-256 prefix, or a path selector), `Triggers`,
-  `Strength` and `Last verified`. `mastermind query engrams`, `mastermind query
-  engram-anchor` and the read-only MCP tool `mmcg_engrams` return active
-  lessons for the given paths, symbols and triggers. Both files are read live
-  on every request. A project entry is served only while its text matches the
-  `Accepted hash` that `engram accept` wrote. Each chosen entry's hashed
-  anchors are hashed again on read, at most 64 per request, and a `changed` or
-  `missing` anchor sets `needs_reverify` and lowers the score. Only the anchor
-  status is returned, never a file's current hash. At most 2 results share one
-  task or one selector, and a broad selector such as `**` ranks below a
-  specific one. An entry with a secret-looking value, checked when parsed and
-  again when served, is left out whole. `mmcg_engrams` serves project lessons
-  only unless `scope` asks for personal ones. See [engram
+  `Strength` and `Last verified`. `mastermind query engrams` and the
+  read-only MCP tool `mmcg_engrams` return active lessons for the given
+  paths, symbols and triggers. Both files are read live on every request. A
+  project entry is served only while its acceptance hash, over every served
+  field, its task, strength and dates, is in the local store
+  `~/.mastermind/engram-accepted/` that only `engram accept` and `engram
+  confirm` write. Nothing committed to the repository can make a lesson
+  servable. Each chosen entry's hashed anchors are hashed again on read, at
+  most 64 per request, and a `changed`, `missing` or `unchecked` anchor sets
+  `needs_reverify`. Only the anchor status is returned, never a file's
+  current hash, and anchors on `.git`, `.env` and key files are refused. At
+  most 2 results share a task, a matched trigger, symbol or anchored file, a
+  normalised selector, or for entries with no task the same set of anchors
+  and triggers. Any glob selector ranks below a specific one. An entry with
+  a secret-looking value, checked when parsed and again when served, is left
+  out whole. Every free-text field is escaped, with zero-width, bidirectional
+  and look-alike bracket characters removed. `mmcg_engrams` serves project
+  lessons only unless `scope` asks for personal ones. See [engram
   memory](docs/reference/engram.md).
+- `mastermind engram anchor <id> <path#fragment>` hashes a code span and adds
+  it to an engram's `Anchors` without printing the hash.
+- `query history` and `mmcg_history` replace secret-looking title and
+  excerpt lines with `[secret-like text redacted]` and count them in
+  `secret_lines_redacted`.
 - Context packets have a `memory` layer with up to 8 accepted project engrams
   for the requested paths and the paths and symbols changed since `since`.
-  Each lesson is escaped inside its own `<engram-lesson>` fence. The layer is
-  dropped for budget right after documentation.
+  Each lesson's text fields are escaped inside its own `<engram-lesson>`
+  fence, the only copy in the packet. The layer is dropped for budget right
+  after documentation.
 - `mastermind verification run` records a `check_failed_then_passed` lesson
   candidate with a `check:<id>` trigger when a declared check passes right
   after a failed attempt and the worktree changed in between. Audit candidates
   now carry a `check:audit` trigger and path selectors for the files the audit
   named.
 - `mastermind engram accept`, `reject` and `confirm` review a project engram
-  by id. Accept needs a written lesson and current anchors, and writes
-  `Accepted hash` and `Accepted by` (`--by`, or `git config user.name`).
-  Confirm raises `Strength` by one and refreshes `Last verified`. Accept and
-  confirm ask on a terminal and refuse without one unless `--assume-reviewed`
-  is passed.
+  by id. Accept needs a written lesson and current anchors, records the entry
+  in the local acceptance store and writes `Accepted by` (`--by`, or `git
+  config user.name`), which is a name and not an authenticated identity.
+  Confirm raises `Strength` by one, refreshes `Last verified` and records the
+  new hash. Accept and confirm ask on a terminal and refuse without one unless
+  `--assume-reviewed` is passed. The question stops accidental runs, not an
+  agent with a shell.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

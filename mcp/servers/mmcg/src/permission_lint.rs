@@ -932,7 +932,7 @@ const SECRET_SEGMENTS: &[&str] = &[
 const SECRET_DIRECTORIES: &[(&str, &str)] =
     &[(".config", "gh"), (".config", "gcloud"), (".config", "op")];
 
-fn is_secret_segment(segment: &str) -> bool {
+pub(crate) fn is_secret_segment(segment: &str) -> bool {
     let segment = segment.to_ascii_lowercase();
     SECRET_SEGMENTS.contains(&segment.as_str())
         || segment == ".env"

@@ -8176,7 +8176,9 @@ impl Store {
             }
         }
         // Engram rows were once indexed here. Lessons are now read from the
-        // Markdown on every request, so the old rows and counters are dropped.
+        // Markdown on every request, so the old rows and counters are dropped
+        // here, the next time project history is indexed. Until then they
+        // sit unused, because no reader looks at them.
         tx.execute_batch(
             "DROP TABLE IF EXISTS engram_triggers; \
              DROP TABLE IF EXISTS engram_anchors; \

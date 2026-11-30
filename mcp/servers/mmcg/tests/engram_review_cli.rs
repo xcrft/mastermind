@@ -84,7 +84,55 @@ fn accept_and_confirm_need_a_terminal_or_an_explicit_flag() {
     let after = lessons_file(&root);
     assert!(after.contains("- **Status:** active\n"));
     assert!(after.contains("- **Accepted by:** `Tester`\n"));
-    assert!(after.contains("- **Accepted hash:** "));
+    assert!(!after.contains("Accepted hash"));
+    // The acceptance is a file in the reviewer's home, outside the repository.
+    let accepted: Vec<_> = fs::read_dir(home.join(".mastermind/engram-accepted"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].len(), 64);
+    assert!(!root.join(".mastermind/engram-accepted").exists());
+}
+
+#[test]
+fn engram_anchor_writes_the_anchor_without_printing_its_hash() {
+    let (_temp, root, home) = fixture();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lint.rs"), "fn lint() {}\n").unwrap();
+    fs::write(root.join(".env"), "TOKEN=abc\n").unwrap();
+
+    let added = mmcg(&root, &home, &["engram", "anchor", ID, "src/lint.rs#L1"]);
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&added.stdout);
+    let outcome: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
+    assert_eq!(outcome["target"], "src/lint.rs#L1");
+    assert!(!stdout.contains('@'), "{stdout}");
+    let anchors = lessons_file(&root);
+    let line = anchors
+        .lines()
+        .find(|line| line.starts_with("- **Anchors:**"))
+        .unwrap();
+    let hash = line.rsplit('@').next().unwrap().trim_end_matches('`');
+    assert!(!stdout.contains(hash), "{stdout}");
+
+    let before = lessons_file(&root);
+    for target in [".env#L1", ".git/config#L1"] {
+        let refused = mmcg(&root, &home, &["engram", "anchor", ID, target]);
+        assert!(!refused.status.success(), "{target}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("engram_anchor_path_secret"),
+            "{target}"
+        );
+    }
+    assert_eq!(lessons_file(&root), before);
+
+    let gone = mmcg(&root, &home, &["query", "engram-anchor", "src/lint.rs#L1"]);
+    assert!(!gone.status.success(), "the old hash query is gone");
 }
 
 #[test]

@@ -2216,23 +2216,42 @@ mod tests {
             );
 
             let mismatch = body.replace(
+                &format!("MMCG_PROFILE_CLIENT\":\"{client}"),
+                "MMCG_PROFILE_CLIENT\":\"other",
+            )
+            .replace(
                 &format!("MMCG_PROFILE_CLIENT\": \"{client}"),
                 "MMCG_PROFILE_CLIENT\": \"other",
             )
             .replace(
                 &format!("MMCG_PROFILE_CLIENT = '{client}'"),
                 "MMCG_PROFILE_CLIENT = 'other'",
+            )
+            .replace(
+                &format!("MMCG_PROFILE_CLIENT: '{client}'"),
+                "MMCG_PROFILE_CLIENT: 'other'",
+            )
+            .replace(
+                &format!("MMCG_PROFILE_CLIENT: \"{client}\""),
+                "MMCG_PROFILE_CLIENT: \"other\"",
+            )
+            .replace(
+                &format!("MMCG_PROFILE_CLIENT: {client}"),
+                "MMCG_PROFILE_CLIENT: other",
             );
-            if mismatch != body {
-                fs::write(&path, mismatch).unwrap();
-                let check = check_mcp_config_at(&root, Some(&home), &canonical);
-                assert_eq!(check.status, Status::Warn, "{label} mismatch: {}", check.message);
-                assert!(
-                    check.message.contains(&format!("{label}=customized")),
-                    "{label} mismatch: {}",
-                    check.message
-                );
-            }
+            assert_ne!(
+                mismatch,
+                body,
+                "{label}: the mismatch rewrite must change the saved body so this branch runs"
+            );
+            fs::write(&path, mismatch).unwrap();
+            let check = check_mcp_config_at(&root, Some(&home), &canonical);
+            assert_eq!(check.status, Status::Warn, "{label} mismatch: {}", check.message);
+            assert!(
+                check.message.contains(&format!("{label}=customized")),
+                "{label} mismatch: {}",
+                check.message
+            );
             fs::remove_dir_all(root).ok();
             fs::remove_dir_all(home).ok();
         }

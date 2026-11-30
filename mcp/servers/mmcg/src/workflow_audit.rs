@@ -381,31 +381,22 @@ impl WorkflowMetadata {
     }
 }
 
-/// Official roles shipped in `agents/subagents`. A consumer repository may
-/// copy one of these names, but a custom agent is not in this list.
-const BUNDLED_AGENT_IDS: &[&str] = &[
-    "mastermind-auditor",
-    "mastermind-comment-auditor",
-    "mastermind-critic",
-    "mastermind-feedback-collector",
-    "mastermind-frontend-auditor",
-    "mastermind-investigator",
-    "mastermind-prompt-refiner",
-    "mastermind-researcher",
-    "mastermind-security-auditor",
-    "mastermind-task-executor",
-    "mastermind-test-auditor",
-];
+include!(concat!(env!("OUT_DIR"), "/bundled_agents.rs"));
 
-/// `capabilities.shell` only silences the Bash warning for bundled roles and
-/// agents owned by an installed Mastermind manifest. A consumer-repo agent
-/// that declares the same field is still warned.
+fn is_official_bundled_agent(id: &str, text: &str) -> bool {
+    BUNDLED_AGENT_IDS.contains(&id)
+        && bundled_agent_text(id).is_some_and(|official| official == text)
+}
+
+/// `capabilities.shell` only silences the Bash warning when the agent's name
+/// and file bytes match a bundled role embedded in this binary. A consumer
+/// can mint a manifest or reuse a bundled name, so neither an installed
+/// layout nor the name alone is enough.
 fn suppresses_readonly_bash(
     workflow: &WorkflowMetadata,
-    installed: Option<&InstalledWorkflowManifest>,
-    component_id: &str,
+    component: &LoadedWorkflowComponent,
 ) -> bool {
-    workflow.declares_shell() && (installed.is_some() || BUNDLED_AGENT_IDS.contains(&component_id))
+    workflow.declares_shell() && component.matches_bundled_agent
 }
 
 #[derive(Debug, Clone)]
@@ -423,6 +414,7 @@ struct LoadedWorkflowComponent {
     max_turns: Option<u64>,
     effort: Option<String>,
     workflow: Option<WorkflowMetadata>,
+    matches_bundled_agent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -824,8 +816,17 @@ pub fn audit_workflow(root: &Path) -> WorkflowAuditReport {
                 format!("skills/{name}/SKILL.md"),
             ));
         }
-        let installed_text = verify_manifest_digests(&mut builder, &manifest);
-        (agents, skills, Some(manifest), installed_text)
+        let (installed_text, digest_ok) = verify_manifest_digests(&mut builder, &manifest);
+        if !digest_ok {
+            builder.report.client = None;
+            builder.report.profile = None;
+        }
+        (
+            agents,
+            skills,
+            if digest_ok { Some(manifest) } else { None },
+            installed_text,
+        )
     };
 
     let mut components = Vec::new();
@@ -1935,6 +1936,7 @@ fn load_workflow_component(
             .and_then(serde_norway::Value::as_str)
             .map(str::to_string),
         workflow,
+        matches_bundled_agent: kind == "agent" && is_official_bundled_agent(id, &text),
     })
 }
 
@@ -2153,11 +2155,12 @@ struct DigestBudget {
 fn verify_manifest_digests(
     builder: &mut WorkflowAuditBuilder,
     manifest: &InstalledWorkflowManifest,
-) -> BTreeMap<PathBuf, String> {
+) -> (BTreeMap<PathBuf, String>, bool) {
     let mut text_cache = BTreeMap::new();
     let Some(canonical_root) = builder.canonical_root.clone() else {
-        return text_cache;
+        return (text_cache, false);
     };
+    let mut ok = true;
     let mut budget = DigestBudget {
         files: 0,
         bytes: 0,
@@ -2167,18 +2170,24 @@ fn verify_manifest_digests(
         let path = builder.root.join(key);
         match digest_artifact(&path, &canonical_root, &mut budget, &mut text_cache) {
             Ok(actual) if actual == *expected => {}
-            Ok(_) => builder.diagnostic(
-                "manifest_digest_mismatch",
-                "error",
-                format!("installed workflow artifact differs from its ownership digest: {key}"),
-                None,
-                Some(key),
-                Some("manifest_owns"),
-            ),
-            Err(failure) => builder.incomplete(failure.code, failure.message, None, Some(key)),
+            Ok(_) => {
+                ok = false;
+                builder.diagnostic(
+                    "manifest_digest_mismatch",
+                    "error",
+                    format!("installed workflow artifact differs from its ownership digest: {key}"),
+                    None,
+                    Some(key),
+                    Some("manifest_owns"),
+                );
+            }
+            Err(failure) => {
+                ok = false;
+                builder.incomplete(failure.code, failure.message, None, Some(key));
+            }
         }
     }
-    text_cache
+    (text_cache, ok)
 }
 
 fn digest_artifact(
@@ -3013,7 +3022,7 @@ fn analyze_workflow_components(
                     }
                 }
                 if component.tools.iter().any(|tool| tool == "Bash")
-                    && !suppresses_readonly_bash(workflow, installed, &component.id)
+                    && !suppresses_readonly_bash(workflow, component)
                 {
                     builder.diagnostic(
                         "readonly_bash_capability",
@@ -4299,17 +4308,103 @@ mod tests {
         );
     }
 
-    #[test]
-    fn installed_read_only_agent_with_declared_shell_is_not_warned() {
-        let home = tempfile::tempdir().unwrap();
-        let install = home.path().join(".claude");
+    fn official_bundled_agent(name: &str) -> String {
+        bundled_agent_text(name)
+            .expect("official bundled agent should be embedded")
+            .to_string()
+    }
+
+    fn write_installed_agent(install: &Path, name: &str, text: &str) {
         fs::create_dir_all(install.join("agents")).unwrap();
         fs::create_dir_all(install.join("skills")).unwrap();
+        fs::write(install.join("agents").join(format!("{name}.md")), text).unwrap();
+    }
+
+    fn bash_warning_for(report: &WorkflowAuditReport, id: &str) -> bool {
+        report.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == "readonly_bash_capability"
+                && diagnostic.component_id.as_deref() == Some(id)
+        })
+    }
+
+    fn digest_error(report: &WorkflowAuditReport) -> bool {
+        report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "manifest_digest_mismatch" || !report.complete)
+    }
+
+    #[test]
+    fn bundled_agent_bytes_match_the_source_tree() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../agents/subagents");
+        let embedded = Path::new(env!("CARGO_MANIFEST_DIR")).join("embedded/workflow-agents");
+        let mut names = Vec::new();
+        for name in BUNDLED_AGENT_IDS {
+            let official = bundled_agent_text(name).expect(name);
+            if repo.is_dir() {
+                let path = repo.join(format!("{name}.md"));
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    official,
+                    "{}",
+                    path.display()
+                );
+            }
+            if embedded.is_dir() {
+                let path = embedded.join(format!("{name}.md"));
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    official,
+                    "{}",
+                    path.display()
+                );
+            }
+            names.push(*name);
+        }
+        let mut on_disk = Vec::new();
+        let source = if repo.is_dir() { repo } else { embedded };
+        for entry in fs::read_dir(&source).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+                on_disk.push(path.file_stem().unwrap().to_str().unwrap().to_string());
+            }
+        }
+        on_disk.sort();
+        let mut expected = names;
+        expected.sort();
+        assert_eq!(on_disk, expected);
+    }
+
+    #[test]
+    fn installed_official_read_only_agent_with_declared_shell_is_not_warned() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join(".claude");
+        let agent = official_bundled_agent("mastermind-feedback-collector");
+        write_installed_agent(&install, "mastermind-feedback-collector", &agent);
+        installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
+        let report = audit_workflow(&install);
+        assert!(
+            report.complete,
+            "installed audit incomplete: {:?}",
+            report.diagnostics
+        );
+        assert!(report.client.as_deref() == Some("claude"), "{report:?}");
+        assert!(
+            !bash_warning_for(&report, "mastermind-feedback-collector"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn forged_installed_manifest_with_a_correct_digest_still_warns() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join(".claude");
         let agent = bounded_agent("consumer-shell", "Read, Bash", "", "fixture").replace(
             "  mutability: read-only\n",
             "  mutability: read-only\n  capabilities:\n    shell: \"Runs git diff and declared VERIFY commands.\"\n",
         );
-        fs::write(install.join("agents/consumer-shell.md"), agent).unwrap();
+        write_installed_agent(&install, "consumer-shell", &agent);
         installed_manifest(&install, "core", &["consumer-shell.md"], &[]);
         let report = audit_workflow(&install);
         assert!(
@@ -4318,10 +4413,145 @@ mod tests {
             report.diagnostics
         );
         assert!(
-            !report
+            bash_warning_for(&report, "consumer-shell"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn bundled_name_with_a_changed_body_is_warned() {
+        let root = source_fixture();
+        let mut agent = official_bundled_agent("mastermind-feedback-collector");
+        agent.push_str("\n# tampered\n");
+        write_agent(root.path(), "mastermind-feedback-collector", &agent);
+        let report = audit_workflow(root.path());
+        assert!(
+            bash_warning_for(&report, "mastermind-feedback-collector"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn installed_bundled_name_with_a_changed_body_and_correct_digest_is_warned() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join(".claude");
+        let mut agent = official_bundled_agent("mastermind-feedback-collector");
+        agent.push_str("\n# tampered\n");
+        write_installed_agent(&install, "mastermind-feedback-collector", &agent);
+        installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
+        let report = audit_workflow(&install);
+        assert!(
+            report.complete,
+            "installed audit incomplete: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            bash_warning_for(&report, "mastermind-feedback-collector"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_wrong_manifest_digest_means_the_tree_is_not_installed() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join(".claude");
+        let agent = official_bundled_agent("mastermind-auditor");
+        write_installed_agent(&install, "mastermind-auditor", &agent);
+        installed_manifest(&install, "core", &["mastermind-auditor.md"], &[]);
+        let manifest_path = install.join(".mastermind-workflow.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["digests"]["agents/mastermind-auditor.md"] = serde_json::json!("0".repeat(64));
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let report = audit_workflow(&install);
+        assert!(
+            report
                 .diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.code == "readonly_bash_capability"),
+                .any(|diagnostic| diagnostic.code == "manifest_digest_mismatch"),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(report.client.is_none(), "{report:?}");
+        assert!(report.profile.is_none(), "{report:?}");
+        assert!(
+            !report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "mmcg_registration_missing"
+                    || diagnostic.message.contains("mmcg is not registered")
+            }),
+            "a digest failure must not be treated as an installed Claude workflow: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            !bash_warning_for(&report, "mastermind-auditor"),
+            "official bytes should still suppress the Bash warning: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_wrong_digest_and_a_changed_body_are_warned_and_not_installed() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join(".claude");
+        let mut agent = official_bundled_agent("mastermind-feedback-collector");
+        agent.push_str("\n# tampered\n");
+        write_installed_agent(&install, "mastermind-feedback-collector", &agent);
+        installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
+        let manifest_path = install.join(".mastermind-workflow.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["digests"]["agents/mastermind-feedback-collector.md"] =
+            serde_json::json!("0".repeat(64));
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let report = audit_workflow(&install);
+        assert!(digest_error(&report), "{:?}", report.diagnostics);
+        assert!(report.client.is_none(), "{report:?}");
+        assert!(
+            bash_warning_for(&report, "mastermind-feedback-collector"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn doctor_audit_of_a_forged_claude_install_still_warns() {
+        let project = tempfile::tempdir().unwrap();
+        let install = project.path().join(".claude");
+        let mut agent = official_bundled_agent("mastermind-feedback-collector");
+        agent.push_str("\n# tampered\n");
+        write_installed_agent(&install, "mastermind-feedback-collector", &agent);
+        installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
+        let report = audit_workflow_for_doctor(project.path())
+            .expect("doctor should audit a project .claude install");
+        assert!(
+            bash_warning_for(&report, "mastermind-feedback-collector"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn doctor_audit_of_an_official_claude_install_is_not_warned() {
+        let project = tempfile::tempdir().unwrap();
+        let install = project.path().join(".claude");
+        let agent = official_bundled_agent("mastermind-feedback-collector");
+        write_installed_agent(&install, "mastermind-feedback-collector", &agent);
+        installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
+        let report = audit_workflow_for_doctor(project.path())
+            .expect("doctor should audit a project .claude install");
+        assert!(
+            !bash_warning_for(&report, "mastermind-feedback-collector"),
             "{:?}",
             report.diagnostics
         );

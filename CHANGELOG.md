@@ -176,13 +176,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Unknown keys in a Codex `mcp_servers.mmcg` table, such as `cwd` or
   `env_vars`, are also `customized`, as they already are in JSON. `setup` uses
   the same audience rule, so an init-written entry for that client is
-  `no_change`. `setup --force` without `--profile-client` keeps a matching
+  `no_change`. Native user-scope `setup claude` and `setup codex` use that
+  rule too: a foreign audience or an extra environment variable is
+  `customized`. `setup --force` without `--profile-client` keeps a matching
   saved audience and says when it would drop one. A truly different entry
   still needs `--force`, and the refusal now says so and names the command to
   run.
-- A read-only bundled or installed agent that declares `capabilities.shell`
-  with a reason no longer raises `readonly_bash_capability`. A consumer-repo
-  agent that grants `Bash` is still warned, even when it declares that field.
+- A read-only agent that grants `Bash` no longer raises
+  `readonly_bash_capability` only when its name and file bytes match a
+  bundled role shipped in this binary, and it declares `capabilities.shell`
+  with a reason. A consumer-repo agent, a bundled name with a different
+  body, or a hand-written installed manifest does not suppress the warning.
+  A digest mismatch or a digest read failure means the tree is not treated
+  as installed.
 - `mastermind init` no longer writes `CLAUDE.md.mastermind-backup` or
   `AGENTS.md.mastermind-backup` at the repository root when it only
   refreshes the managed workflow block. A backup is kept only when an

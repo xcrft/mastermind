@@ -220,6 +220,44 @@ fn the_repositorys_own_index_of_an_older_extractor_is_rebuilt_before_the_answer(
 }
 
 #[test]
+fn another_repositorys_own_index_is_never_rebuilt_from_here() {
+    let other = indexed(|_| {});
+    let status = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+        .current_dir(other.source.path())
+        .args(["index", "."])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let managed = other.source.path().join(".mastermind/mmcg.db");
+    set_meta(&managed, "extractor_contract_version", "mmcg-extractors-v0");
+    let here = tempfile::tempdir().unwrap();
+    let managed_arg = managed.to_str().unwrap();
+    for args in [
+        &["--index", managed_arg, "query", "search", "pending_file"][..],
+        &["--index", managed_arg, "map"][..],
+        &[
+            "--index",
+            managed_arg,
+            "repo-map",
+            "pending",
+            "--source-sha256",
+            DIGEST,
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+            .current_dir(here.path())
+            .args(args)
+            .env("MMCG_QUERY_BUDGET_MS", "60000")
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(stderr(&output).contains("index_stale"), "{args:?}");
+        assert!(!contract_current(&managed), "{args:?}");
+    }
+}
+
+#[test]
 fn map_repo_map_and_impact_take_the_flag_too() {
     let repo = indexed(touch_lib);
     let root = repo.source.path().to_str().unwrap();
@@ -429,6 +467,28 @@ fn impact_on_an_index_with_no_recorded_commit_falls_back_to_the_full_scan() {
 }
 
 #[test]
+fn impact_names_a_newer_extractor_contract_as_query_does() {
+    let repo = indexed(|_| {});
+    set_meta(
+        &repo.index,
+        "extractor_contract_version",
+        "mmcg-extractors-v999",
+    );
+    let root = repo.source.path().to_str().unwrap();
+    let query = run(&repo.index, &["query", "search", "pending_file"]);
+    let impact = run(&repo.index, &["impact", "--since", "HEAD", "--root", root]);
+    assert_eq!(query.status.code(), Some(1));
+    assert_eq!(impact.status.code(), Some(1));
+    let said = stderr(&impact);
+    assert!(
+        said.contains("extractor contract mmcg-extractors-v999"),
+        "{said}"
+    );
+    assert!(!said.contains("schema_incompatible"), "{said}");
+    assert_eq!(said, stderr(&query));
+}
+
+#[test]
 fn impact_names_a_newer_or_damaged_index() {
     let repo = indexed(|_| {});
     set_meta(&repo.index, "schema_version", "999");
@@ -500,4 +560,42 @@ fn impact_without_an_index_says_index_missing() {
     let output = run(&missing, &["impact", "--since", "HEAD", "--root", root]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stderr(&output).trim(), "index_missing");
+}
+
+#[test]
+fn a_rebuild_held_by_another_process_is_index_busy() {
+    let repo = indexed(|_| {});
+    let state = repo.source.path().join(".mastermind");
+    let managed = state.join("mmcg.db");
+    let root = repo.source.path().to_str().unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+        .current_dir(repo.source.path())
+        .args(["index", "."])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    set_meta(&managed, "extractor_contract_version", "mmcg-extractors-v0");
+    // Another process running the rebuild holds this lock.
+    let held = std::fs::File::create(state.join("mmcg.db.rebuild.lock")).unwrap();
+    held.try_lock().unwrap();
+
+    for args in [
+        &["query", "search", "pending_file"][..],
+        &[
+            "impact", "--since", "HEAD", "--root", root, "--format", "json",
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+            .current_dir(repo.source.path())
+            .args(args)
+            .env("MMCG_QUERY_BUDGET_MS", "60000")
+            .output()
+            .unwrap();
+
+        let said = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}\n{said}");
+        assert!(said.contains("index_busy"), "{args:?}\n{said}");
+        assert!(!said.contains("index_stale"), "{args:?}\n{said}");
+        assert!(!contract_current(&managed));
+    }
 }

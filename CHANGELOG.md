@@ -69,14 +69,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mastermind status` says when the extractor contract is outdated. It used
   to print `Index stale_or_incomplete` with 0 stale files and no reason.
 
-- A document graph path with a C1 control character (U+0080 to U+009F) is
-  `unsafe_path`, like a C0 control character or DEL. It used to pass the check.
+- A document graph path with a C1 control character (U+0080 to U+009F) or a
+  Unicode format character, such as a bidi control (U+202A to U+202E, U+2066
+  to U+2069, U+200E, U+200F), a zero-width character or U+FEFF, is
+  `unsafe_path`, like a C0 control character or DEL. They used to pass the
+  check. The zero-width joiner U+200D is one of them, so a path with an emoji
+  ZWJ sequence, or with some Indic conjuncts written with a joiner, is now
+  rejected too.
 
 - `mastermind doctor` reports a program in a Windows temporary directory as
   `Runs a program from a temporary directory`. It matched only paths that start
   with `/`. It now matches `C:/tmp/x`, `C:\Temp\x`, `C:\Users\me\AppData\Local\Temp\x`,
-  `C:\Windows\Temp\x`, `%TEMP%\x`, `%TMP%\x`, `$env:TEMP\x` and `$env:TMP\x`,
-  as the program or as the script of a shell or interpreter.
+  `C:\Windows\Temp\x`, `\\?\C:\Temp\x`, `\\server\share\Temp\x`,
+  `%TEMP%\x`, `%TMP%\x`, `%LOCALAPPDATA%\Temp\x`,
+  `%USERPROFILE%\AppData\Local\Temp\x` and the same variables in `$env:` form,
+  as the program or as the script of a shell or interpreter. `.` and `..` are
+  resolved first.
 
 - A Pre-edit Snapshot item that starts with a file span, such as
   `` - `foo.vue` and `Widget` — 2 callers ``, claims `Widget`. It used to claim
@@ -120,9 +128,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extractor before they answer, and print `re-indexed:` on stderr. They used
   to warn and answer from the old rows, and `impact` did not check the
   contract at all. Only the repository's own `.mastermind/mmcg.db` is rebuilt,
-  also with `--skip-freshness-check`. A custom `--index`, or a rebuild that
-  fails, exits 1 with `index_stale`. `mmcg_*` MCP tools already refreshed such
+  also with `--skip-freshness-check`. A custom `--index`, another
+  repository's index, or a rebuild that fails, exits 1 with `index_stale`. `mmcg_*` MCP tools already refreshed such
   an index, and their answer now has an `index_refreshed` object when they did.
+  The rebuild indexes a copy, `.mastermind/mmcg.db.rebuild`, and copies it
+  back in one SQLite transaction only when it is complete. A failed or killed
+  rebuild leaves the old index as it was. The copy back holds the index writer
+  lock, so a `mastermind index`, MCP refresh or watcher update that writes
+  meanwhile is never overwritten. An MCP refresh for an outdated extractor or
+  concept contract also runs on the copy, so a failed one no longer leaves the
+  index with dirty contracts and a lost recorded commit. When another writer
+  makes the index current while the copy is indexed, the CLI command or MCP
+  tool answers from it instead of failing with `index_stale`. When another
+  process holds the index or runs a rebuild, the CLI exits 1 with
+  `index_busy`, as MCP does, instead of `index_stale`. The rebuild runs under
+  `MMCG_QUERY_BUDGET_MS`, as an MCP refresh does, and a rebuild that does not
+  fit exits 1 with `index_rebuild_required`. `impact` on an index with a newer
+  extractor or concept contract prints the sentence `query` prints, which names
+  the contract, instead of `schema_incompatible`.
 
 ## [5.0.0] - 2026-11-27
 

@@ -312,13 +312,45 @@ fn lowercase_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Unicode format characters (general category Cf), such as bidi controls,
+/// zero-width characters and the byte order mark. They change how a path
+/// reads without changing the file it names.
+fn format_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
 fn path_parts(value: &str) -> Result<Vec<&str>, DocumentGraphError> {
     if value.is_empty()
         || value == "."
         || value.starts_with('/')
         || value.contains('\\')
         || value.len() > 4096
-        || value.chars().any(char::is_control)
+        || value
+            .chars()
+            .any(|character| character.is_control() || format_character(character))
     {
         return Err(DocumentGraphError::at("unsafe_path", value));
     }
@@ -1539,6 +1571,30 @@ mod tests {
             error_code(root.path(), outside.path(), ReadControl::default()),
             "unsafe_path"
         );
+    }
+
+    #[test]
+    fn paths_with_a_format_character_are_unsafe() {
+        for format in [
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{200b}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{00ad}',
+            '\u{061c}',
+            '\u{e0001}',
+        ] {
+            let path = format!("docs/gu{format}ide.md");
+            let error = path_parts(&path).unwrap_err();
+            assert_eq!(error.code(), "unsafe_path", "{format:?}");
+        }
+        assert!(path_parts("docs/r\u{e9}sum\u{e9}.md").is_ok());
+        assert!(path_parts("docs/\u{65e5}\u{672c}.md").is_ok());
     }
 
     #[test]

@@ -100,11 +100,32 @@ stderr, and stdout stays the same. The rebuild is `mastermind index .` with
 the same rules, on the repository's own `ROOT/.mastermind/mmcg.db` only. It
 runs even with `--skip-freshness-check`.
 
+The rebuild never writes the live index while it indexes. It copies the index
+to `.mastermind/mmcg.db.rebuild`, re-indexes the copy, and copies it back in one
+SQLite transaction only when every file indexed. A failed, interrupted or
+killed rebuild leaves the old index as it was. The next rebuild removes a copy
+that a killed one left. The copy back holds the index writer lock, so a
+`mastermind index`, an MCP refresh or a watcher update that starts during it
+waits for it, and one that ran while the copy was indexed stops the copy back
+instead of being overwritten. A raw SQL write that skips the writer lock is not
+covered after that check. A cancel does not stop the copy back, because SQLite
+does not check for an interrupt inside a backup step. The copy back finishes
+and the request then reports the cancel.
+
+`.mastermind/mmcg.db.rebuild.lock` and `.mastermind/mmcg.db-writer.lock` stay
+after a run. They are the locks that keep two rebuilds, and two writers, apart.
+Removing a lock file would let a process that opened the old file and one that
+creates a new one both hold the lock. A second rebuild while one runs fails as
+busy.
+
 | Case | Result |
 |---|---|
 | The repository's own index | Rebuilt, then the command answers |
-| A custom `--index` that is not `ROOT/.mastermind/mmcg.db`, or an index of another repository root | Not touched. `impact` exits 1 with `index_stale`. The other commands exit 1 with an error that starts with `index_stale:` |
-| The rebuild fails, such as another writer holding the index, or a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays |
+| A custom `--index` that is not `ROOT/.mastermind/mmcg.db`, or the index of another repository, such as `--index ../other/.mastermind/mmcg.db` | Not touched. The repository is the working directory for `query`, `map` and `repo-map` and `--root` for `impact`. `impact` exits 1 with `index_stale`. The other commands exit 1 with an error that starts with `index_stale:` |
+| Another process holds the index writer lock for more than 30 seconds, or runs a rebuild | The old index stays. `impact` exits 1 with `index_busy`. The other commands exit 1 with an error that starts with `index_busy:`. Retry the command |
+| Another writer, such as `mastermind index .`, writes the index while the copy is indexed | The copy is dropped. When that writer left the index current, the command answers from it. Otherwise it fails with `index_stale` as below |
+| The rebuild fails, such as a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays unchanged |
+| The rebuild does not fit `MMCG_QUERY_BUDGET_MS` (default 60 seconds, `0` is no limit) | The old index stays. `impact` exits 1 with `index_rebuild_required`. The other commands exit 1 with an error that starts with `index_rebuild_required:`. Run `mastermind index .`, which has no budget, or raise the budget |
 | An index with no indexed files | Not rebuilt. The command reports the empty index as before |
 
 The MCP server does the same for its managed index. See
@@ -225,9 +246,11 @@ for a source that differs from the recorded commit and
 | Code | Meaning | Fix |
 |---|---|---|
 | `index_missing` | No index file, an empty one, or one that never indexed a repository | `mastermind index .` |
-| `schema_incompatible` | The index has an older or newer schema than this binary | `mastermind index .` for an older one, a newer mastermind for a newer one |
+| `schema_incompatible` | The index has an older or newer schema than this binary. A newer extractor or concept contract prints the same sentence as `query` instead, which names the contract | `mastermind index .` for an older one, a newer mastermind for a newer one |
 | `index_unavailable` | The file exists but does not open as an index | Move it away and run `mastermind index .` |
 | `index_stale` | A source file differs from the index, the index was built by an older extractor and could not be rebuilt, or another case in the list below | `mastermind index .` |
+| `index_rebuild_required` | The index was built by an older extractor and its rebuild did not fit `MMCG_QUERY_BUDGET_MS` | `mastermind index .` or a larger `MMCG_QUERY_BUDGET_MS` |
+| `index_busy` | The index was built by an older extractor and another process is writing or rebuilding it | Retry the command |
 | `root_mismatch` | The index belongs to another repository root | Pass the right `--index` or `--root` |
 
 #### When `index_stale` is returned
@@ -592,7 +615,7 @@ Then it looks past wrappers such as `sudo`, `env`, `command`, `nohup`,
 | Runs a network tool | warn | `curl`, `wget`, `nc`, `ssh` alone |
 | Sets a variable that loads other code | warn | `NODE_OPTIONS=…`, `LD_PRELOAD=…`, `DYLD_*`, `PYTHONSTARTUP` |
 | Runs a program doctor does not know | warn | `node /opt/server.js`, `./scripts/hook.sh`, `./node_modules/.bin/prettier`, `go run ./cmd/x`, `npx --no x`, `$PAGER` alone, any other program |
-| Runs a program from a temporary directory | warn | `/tmp/x`, `sh /tmp/x.sh`, `python3 /var/tmp/x.py`, and the Windows forms `C:/tmp/x`, `C:\Temp\x`, `C:\Users\me\AppData\Local\Temp\x`, `%TEMP%\x` and `$env:TEMP\x`. Any local user can replace a file there |
+| Runs a program from a temporary directory | warn | `/tmp/x`, `sh /tmp/x.sh`, `python3 /var/tmp/x.py`, and the Windows forms `C:/tmp/x`, `C:\Temp\x`, `C:\Users\me\AppData\Local\Temp\x`, `\\?\C:\Temp\x`, `\\server\share\Temp\x`, `%TEMP%\x`, `$env:TEMP\x`, `%LOCALAPPDATA%\Temp\x` and `%USERPROFILE%\AppData\Local\Temp\x`. `.` and `..` are resolved first, so `C:\Temp\..\Windows\System32\cmd.exe` is not in a temporary directory. Any local user can replace a file there |
 | Launcher missing | warn | a `<program> serve` or `<node> <script> serve` server, or a hook with Mastermind's marker, whose path no longer exists, as after a `brew upgrade`. Run `mastermind setup` again |
 | Runs repo-controlled config | info | `prettier --write`, `eslint --fix`, `ruff`, `gitleaks`, `shellcheck` and other formatters, linters and scanners. Their config, plugins or rules come from the repository, and some configs are code, such as `prettier.config.js` or `eslint.config.js` |
 

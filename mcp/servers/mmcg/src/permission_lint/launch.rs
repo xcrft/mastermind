@@ -452,18 +452,7 @@ fn in_windows_path_word(out: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes.len() == 2 || bytes[2] == b'/');
-    let lower = word.to_ascii_lowercase();
-    drive
-        || [
-            "%temp%",
-            "%tmp%",
-            "$env:temp",
-            "$env:tmp",
-            "${env:temp}",
-            "${env:tmp}",
-        ]
-        .iter()
-        .any(|variable| lower.starts_with(variable))
+    drive || word.starts_with("//") || windows_variable(&word.to_ascii_lowercase()).is_some()
 }
 
 /// Normalise one word or argument vector before matching. Quotes,
@@ -475,8 +464,16 @@ fn deobfuscate_word(text: &str) -> String {
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
+                let word_start = out
+                    .chars()
+                    .last()
+                    .is_none_or(|last| last.is_whitespace() || ";&|()".contains(last));
                 if chars.peek() == Some(&'\n') {
                     chars.next();
+                } else if word_start && chars.peek() == Some(&'\\') {
+                    // `\\server\share` and `\\?\C:\` start a Windows path.
+                    chars.next();
+                    out.push_str("//");
                 } else if in_windows_path_word(&out) {
                     out.push('/');
                 }
@@ -2312,41 +2309,109 @@ impl Installs {
     }
 }
 
-/// The Windows and PowerShell spellings of a temporary directory: a drive
-/// path under `\Temp`, `\tmp`, `\Windows\Temp` or `AppData\Local\Temp`, and
-/// the `%TEMP%`, `%TMP%`, `$env:TEMP` and `$env:TMP` variables. The Unix check
-/// needs a leading `/`, which none of these have.
-fn windows_temporary(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    let variable = |name: &str| {
-        lower
-            .strip_prefix(name)
-            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
-    };
-    if lower.starts_with("%temp%")
-        || lower.starts_with("%tmp%")
-        || variable("$env:temp")
-        || variable("$env:tmp")
-        || variable("${env:temp}")
-        || variable("${env:tmp}")
-    {
-        return true;
+/// Windows folder variables and the path below each that is a temporary
+/// directory, read in lower case.
+const WINDOWS_FOLDER_VARIABLES: &[(&str, &[&str])] = &[
+    ("temp", &[]),
+    ("tmp", &[]),
+    ("localappdata", &["temp"]),
+    ("userprofile", &["appdata", "local", "temp"]),
+];
+
+/// A lower-case word that starts with a Windows folder variable, in cmd
+/// (`%TEMP%`) or PowerShell (`$env:TEMP`) form: the variable
+/// and the rest of the word.
+fn windows_variable(lower: &str) -> Option<(&'static str, &str)> {
+    for (name, _) in WINDOWS_FOLDER_VARIABLES {
+        for (open, close) in [("%", "%"), ("$env:", "")] {
+            let Some(rest) = lower
+                .strip_prefix(open)
+                .and_then(|rest| rest.strip_prefix(name))
+                .and_then(|rest| rest.strip_prefix(close))
+            else {
+                continue;
+            };
+            // `$env:TEMPLATE` is another variable.
+            if close.is_empty() && rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            return Some((name, rest));
+        }
     }
-    let bytes = lower.as_bytes();
-    if !(bytes.len() > 2
+    None
+}
+
+/// The folders of `path` with `.` and `..` resolved. A `..` above the start
+/// stays at a root when `clamp` is set, as Windows does for `C:\..`, and
+/// otherwise leaves the starting folder, so the result is `None`.
+fn resolved_parts(path: &str, clamp: bool) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() && !clamp {
+                    return None;
+                }
+            }
+            part => parts.push(part),
+        }
+    }
+    Some(parts)
+}
+
+/// The Windows and PowerShell spellings of a temporary directory, after `.`
+/// and `..` are resolved: a drive, `\\?\` or UNC share path under `\Temp`,
+/// `\tmp`, `\Windows\Temp` or `AppData\Local\Temp`, `%TEMP%` and `%TMP%`,
+/// `%LOCALAPPDATA%\Temp` and `%USERPROFILE%\AppData\Local\Temp`, in cmd or
+/// PowerShell form. The Unix check needs a leading `/`, which none of these
+/// have.
+fn windows_temporary(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase().replace('\\', "/");
+    if let Some((name, rest)) = windows_variable(&lower) {
+        let below = WINDOWS_FOLDER_VARIABLES
+            .iter()
+            .find(|(variable, _)| *variable == name)
+            .map_or(&[][..], |(_, below)| *below);
+        return resolved_parts(rest, false).is_some_and(|parts| parts.starts_with(below));
+    }
+    let (verbatim, rest) = match lower
+        .strip_prefix("//?/")
+        .or_else(|| lower.strip_prefix("//./"))
+    {
+        Some(rest) => (true, rest),
+        None => (false, lower.as_str()),
+    };
+    let bytes = rest.as_bytes();
+    let below_root = if bytes.len() > 2
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
-        && matches!(bytes[2], b'/' | b'\\'))
+        && bytes[2] == b'/'
     {
-        return false;
-    }
-    let normal = lower[2..].replace('\\', "/");
-    let parts: Vec<&str> = normal.split('/').filter(|part| !part.is_empty()).collect();
-    matches!(parts.first(), Some(&"tmp" | &"temp"))
-        || parts.starts_with(&["windows", "temp"])
-        || parts
-            .windows(3)
-            .any(|window| window == ["appdata", "local", "temp"])
+        &rest[2..]
+    } else {
+        let share = if verbatim {
+            rest.strip_prefix("unc/")
+        } else {
+            rest.strip_prefix("//")
+        };
+        // `\\server\share` is the root of a UNC path.
+        let Some((_, below)) = share
+            .and_then(|share| share.split_once('/'))
+            .and_then(|(_, rest)| rest.split_once('/'))
+        else {
+            return false;
+        };
+        below
+    };
+    resolved_parts(below_root, true).is_some_and(|parts| {
+        matches!(parts.first(), Some(&"tmp" | &"temp"))
+            || parts.starts_with(&["windows", "temp"])
+            || parts
+                .windows(3)
+                .any(|window| window == ["appdata", "local", "temp"])
+    })
 }
 
 /// Directories anyone can write to. A launcher there is never trusted.
@@ -3157,6 +3222,36 @@ mod tests {
             "\"C:\\Users\\me\\bin\\tool.exe\"",
             "C:/Users/me/templates/tool.exe",
             "$env:TEMPLATE/tool.exe",
+        ] {
+            assert_ne!(shell(text), Some(Kind::TemporaryProgram), "{text}");
+        }
+    }
+
+    #[test]
+    fn windows_temporary_folders_behind_variables_and_unc_paths_are_reported() {
+        for text in [
+            r#""%LOCALAPPDATA%\Temp\tool.exe""#,
+            "%localappdata%/Temp/tool.exe",
+            r#""%USERPROFILE%\AppData\Local\Temp\tool.exe""#,
+            r#"'$env:LOCALAPPDATA\Temp\tool.exe'"#,
+            r#"'$env:USERPROFILE\AppData\Local\Temp\tool.exe'"#,
+            r#""\\?\C:\Temp\tool.exe""#,
+            r#""\\.\C:\Windows\Temp\tool.exe""#,
+            r#""\\server\share\Temp\tool.exe""#,
+            r#""\\?\UNC\server\share\Temp\tool.exe""#,
+            r#""C:\..\Temp\tool.exe""#,
+            r#"powershell -File "\\server\share\Temp\x.ps1""#,
+        ] {
+            assert_eq!(shell(text), Some(Kind::TemporaryProgram), "{text}");
+        }
+        for text in [
+            r#""C:\Temp\..\Windows\System32\cmd.exe" /c ver"#,
+            "C:/tmp/../Windows/System32/cmd.exe",
+            r#""%TEMP%\..\Programs\tool.exe""#,
+            r#""%LOCALAPPDATA%\Programs\tool.exe""#,
+            r#""%USERPROFILE%\bin\tool.exe""#,
+            r#""\\server\share\tools\tool.exe""#,
+            r#""\\server\Temp""#,
         ] {
             assert_ne!(shell(text), Some(Kind::TemporaryProgram), "{text}");
         }

@@ -2348,13 +2348,37 @@ fn run_cli_inner(
                 .canonicalize()
                 .map_err(|_| mmcg::queries::ChangeImpactError::RootMismatch)?;
             let index_path = index_path_for_root(index_override.as_deref(), &root);
-            if commands::query::rebuild_outdated_extractor(&index_path, Some(&root)).is_err() {
-                eprintln!(
-                    "the index was built by an older extractor and could not be rebuilt, run `mastermind index .`"
-                );
-                return Err(mmcg::queries::ChangeImpactError::IndexStale.into());
+            match commands::query::rebuild_outdated_extractor(&index_path, &root) {
+                Ok(_) => {}
+                Err(commands::query::OutdatedIndex::RebuildRequired) => {
+                    eprintln!(
+                        "the index was built by an older extractor and its rebuild did not fit MMCG_QUERY_BUDGET_MS, run `mastermind index .`"
+                    );
+                    return Err(mmcg::queries::ChangeImpactError::RebuildRequired.into());
+                }
+                Err(commands::query::OutdatedIndex::Busy) => {
+                    eprintln!(
+                        "the index was built by an older extractor and another process is writing or rebuilding it, retry the command"
+                    );
+                    return Err(mmcg::queries::ChangeImpactError::IndexBusy.into());
+                }
+                Err(_) => {
+                    eprintln!(
+                        "the index was built by an older extractor and could not be rebuilt, run `mastermind index .`"
+                    );
+                    return Err(mmcg::queries::ChangeImpactError::IndexStale.into());
+                }
             }
-            let store = commands::query::open_impact_store(&index_path)?;
+            let store = match commands::query::open_impact_store(&index_path) {
+                Ok(store) => store,
+                Err(mmcg::queries::ChangeImpactError::SchemaIncompatible) => {
+                    if let Some(message) = commands::query::newer_contract_error(&index_path) {
+                        return Err(message.into());
+                    }
+                    return Err(mmcg::queries::ChangeImpactError::SchemaIncompatible.into());
+                }
+                Err(error) => return Err(error.into()),
+            };
             let top =
                 usize::try_from(top).map_err(|_| mmcg::queries::ChangeImpactError::InvalidRef)?;
             store.set_default_work_budget_ms(mmcg::store::query_budget_ms_from_env(
@@ -4109,6 +4133,11 @@ mod tests {
                 "schema_incompatible",
             ),
             (mmcg::queries::ChangeImpactError::IndexStale, "index_stale"),
+            (
+                mmcg::queries::ChangeImpactError::RebuildRequired,
+                "index_rebuild_required",
+            ),
+            (mmcg::queries::ChangeImpactError::IndexBusy, "index_busy"),
             (
                 mmcg::queries::ChangeImpactError::SnapshotChanged,
                 "snapshot_changed",

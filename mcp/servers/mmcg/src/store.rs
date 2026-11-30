@@ -6304,6 +6304,42 @@ impl Store {
         Ok(u32::try_from(changed).unwrap_or(u32::MAX))
     }
 
+    /// Replace every page of this database with the pages of `source`, in
+    /// one SQLite backup step. On this database that is one write
+    /// transaction, so a reader sees the old or the new index, never a mix,
+    /// and an interrupted copy leaves the old one.
+    pub(crate) fn replace_from(&mut self, source: &Store) -> SqlResult<()> {
+        let backup = rusqlite::backup::Backup::new(&source.conn, &mut self.conn)?;
+        match backup.step(-1)? {
+            rusqlite::backup::StepResult::Done => Ok(()),
+            _ => Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("the index copy did not finish in one step".into()),
+            )),
+        }
+    }
+
+    /// Make this store stop on the cancel and budget marker of `owner`, and
+    /// set it there when its own budget runs out. A rebuild of the copy then
+    /// answers the cancel of the request that started it, and the request
+    /// sees why the rebuild stopped.
+    pub(crate) fn share_interrupt_source(&mut self, owner: &Store) -> SqlResult<()> {
+        self.interrupt_source = Arc::clone(&owner.interrupt_source);
+        let handler = self.work_budget_handler();
+        self.conn.progress_handler(1_000, Some(handler))
+    }
+
+    /// Stops this connection from growing the database file, as a full disk
+    /// would.
+    #[cfg(test)]
+    pub(crate) fn cap_file_size_at_current(&self) -> SqlResult<()> {
+        let pages: i64 = self
+            .conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        self.conn
+            .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))
+    }
+
     pub fn data_version(&self) -> SqlResult<u64> {
         let value: i64 = self
             .conn

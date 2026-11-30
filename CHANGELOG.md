@@ -134,6 +134,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An acknowledged function removal no longer turns Broken with
+  `baseline_parse_failed` because of an unrelated file. A `Pre-edit Snapshot`
+  bullet with no matching `touches[].symbols` entry, as with `scope: file` or
+  `symbols: []`, made the removal check parse every tracked source file, and
+  any file with a syntax error failed every acknowledgement. Such a bullet is
+  now looked up in the touched files only. An acknowledgement without `file`
+  still checks every tracked file. The reason is no longer printed as
+  `baseline_baseline_parse_failed`.
 - `serve` no longer creates `.mastermind/mmcg.db` when it is started outside a
   Git work tree. A leftover index in that folder is left as it is, and index
   tools answer `not_a_repository` instead of `schema_incompatible` after an

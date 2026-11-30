@@ -63,6 +63,31 @@ pub(crate) fn touch_scopes(touch: &TouchEntry) -> impl Iterator<Item = Scope<'_>
     })
 }
 
+/// Snapshot bullets record declarations the task changes, and the task may
+/// change only its touched files. Removal checks look up a bullet that matches
+/// no structured touch inside those files, so an unrelated tracked file cannot
+/// make an acknowledged removal unprovable.
+pub(crate) fn touched_file_scopes<'a>(spec: &'a ParsedSpec, name: &'a str) -> Vec<Scope<'a>> {
+    spec.frontmatter
+        .iter()
+        .flat_map(|frontmatter| &frontmatter.touches)
+        .map(|touch| Scope {
+            name,
+            file: Some(&touch.file),
+            language: touch.language.as_deref(),
+        })
+        .collect()
+}
+
+/// Removal findings already carry a `baseline_` reason; prefix only the rest.
+pub(crate) fn baseline_reason(reason: &str) -> String {
+    if reason.starts_with("baseline_") {
+        reason.to_string()
+    } else {
+        format!("baseline_{reason}")
+    }
+}
+
 /// An explicit touch can constrain the matching snapshot bullet. Different
 /// qualified names never lend one another their file or language context.
 pub(crate) fn snapshot_scopes<'a>(spec: &'a ParsedSpec, claim: &'a SymbolClaim) -> Vec<Scope<'a>> {

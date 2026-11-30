@@ -241,7 +241,8 @@ language.
 
 | Baseline read | Rule |
 |---|---|
-| Scope | All tracked files with a supported extractor, or only the declared files |
+| Scope | Only the declared files. All tracked files with a supported extractor when an acknowledgement has no `file`, or a snapshot bullet matches no touch and the spec has no `touches` |
+| Snapshot bullet with no matching `touches[].symbols` entry | Looked up in the touched files. A bullet missing there is not a removal and is checked against the index |
 | Limits | 10,000 source files, 4 MiB of tree metadata, 5 MiB per blob, 64 MiB of blobs, 200,000 declarations |
 | Cannot prove uniqueness | Syntax errors, unsupported path encoding, incomplete diffs, missing baseline objects |
 | Extractor | `mmcg-extractors-v12`. Output from another contract needs a reindex |

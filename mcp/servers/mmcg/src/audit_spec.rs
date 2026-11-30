@@ -608,6 +608,7 @@ fn run_internal(
         check_snapshot_claim(
             claim,
             &spec_symbols::snapshot_scopes(spec, claim),
+            &spec_symbols::touched_file_scopes(spec, &claim.name),
             store,
             removal_plan.as_ref(),
             &mut findings,
@@ -636,6 +637,7 @@ fn run_internal(
                 check_snapshot_claim(
                     &claim,
                     &[scope],
+                    &[],
                     store,
                     removal_plan.as_ref(),
                     &mut findings,
@@ -1722,18 +1724,19 @@ fn build_human_summary(
 fn check_snapshot_claim(
     claim: &SymbolClaim,
     scopes: &[Scope<'_>],
+    touched: &[Scope<'_>],
     store: &Store,
     removals: Option<&spec_removals::Plan>,
     findings: &mut Vec<Finding>,
 ) {
     if let Some(removals) = removals {
-        match removals.accepts_snapshot(&claim.name, scopes, claim.signature.as_deref()) {
+        match removals.accepts_snapshot(&claim.name, scopes, touched, claim.signature.as_deref()) {
             Ok(true) => return,
             Ok(false) => {}
             Err(error) => {
                 findings.push(Finding::SnapshotUnresolved {
                     symbol: claim.name.clone(),
-                    reason: format!("baseline_{}", error.reason),
+                    reason: spec_symbols::baseline_reason(error.reason),
                     matches: error.matches,
                 });
                 return;

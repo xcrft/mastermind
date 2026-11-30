@@ -141,7 +141,17 @@ fn index_without_git_on_path_walks_the_directory_and_stays_current() {
     };
 
     assert_success(&run(&["index", "."]));
-    let search = run(&["query", "search", "app"]);
+    let blocked = run(&["query", "search", "app"]);
+    assert!(
+        !blocked.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&blocked.stdout),
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    let blocked_err = String::from_utf8_lossy(&blocked.stderr);
+    assert!(blocked_err.contains("not_a_repository"), "{blocked_err}");
+
+    let search = run(&["--index", ".mastermind/mmcg.db", "query", "search", "app"]);
     assert_success(&search);
     let results: Value = serde_json::from_slice(&search.stdout).unwrap();
     assert_eq!(results["count"], 1, "{results}");

@@ -648,12 +648,9 @@ impl Indexer {
             return validate_index_root(store, &self.root).map_err(IndexError::Other);
         }
 
-        let has_unbound_data = store.file_count().map_err(store_error)? > 0
-            || store.project_history_count().map_err(store_error)? > 0
-            || store.fact_source_count().map_err(store_error)? > 0;
-        if has_unbound_data {
+        if store.has_unbound_graph_data().map_err(store_error)? {
             return Err(IndexError::Other(
-                "existing index has no repository identity; rebuild it in a new database"
+                "existing index has graph data but no repository identity; rebuild it in a new database"
                     .to_string(),
             ));
         }

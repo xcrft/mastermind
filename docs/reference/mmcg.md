@@ -165,12 +165,16 @@ inventory.
 
 The index records its canonical project root on the first run and rejects any
 other root before a write, so use a separate `--index` for another root. In a
-Git work tree, an index with no recorded root and no indexed files, history or
-facts, as a `serve` session that ended before its first index finished leaves
-it, is bound by the next run on that root, `serve` included. Outside a Git work
-tree, `serve` does not create `.mastermind/mmcg.db`. A leftover file there is
-left as it is, and index tools answer `not_a_repository` instead of opening it.
-`mmcg_effort_route` and `mmcg_profile` still run.
+Git work tree, an index with no recorded root and no graph rows, as a `serve`
+session that ended before its first index finished leaves it, is bound by the
+next run on that root, `serve` included. Graph rows include symbols, concepts,
+edges, documents, semantic tables and every other graph table. An unrooted
+file that still holds such rows is not claimed and not served. Outside a Git
+work tree, `serve` does not create `.mastermind/mmcg.db`. A leftover file there
+is left as it is, even when it records this folder or another root, and index
+tools and the CLI answer `not_a_repository` instead of opening it.
+`mmcg_effort_route` and `mmcg_profile` still run. `serve --root` through a
+symlink to a work tree follows that directory as `cd` would.
 It
 also stores its schema, extractor contract (`mmcg-extractors-v12`) and concept
 contract (`mmcg-concepts-v5`). After an upgrade changes one, the next `index`
@@ -263,7 +267,7 @@ for a source that differs from the recorded commit and
 | `index_rebuild_required` | The index was built by an older extractor and its rebuild did not fit `MMCG_QUERY_BUDGET_MS` | `mastermind index .` or a larger `MMCG_QUERY_BUDGET_MS` |
 | `index_busy` | The index was built by an older extractor and another process is writing or rebuilding it | Retry the command |
 | `root_mismatch` | The index belongs to another repository root | Pass the right `--index` or `--root` |
-| `not_a_repository` | `serve` was started outside a Git work tree, and there is no index that already records this folder as its root | Start `serve` from a repository, or pass `--root PATH` to one. `mastermind index .` still indexes a folder that is not a Git work tree |
+| `not_a_repository` | `serve` was started outside a Git work tree, including when a leftover index records this folder or another root, or an unrooted leftover still holds graph rows | Start `serve` from a repository, or pass `--root PATH` to one. `mastermind index .` still indexes a folder that is not a Git work tree |
 
 #### When `index_stale` is returned
 

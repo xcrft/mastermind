@@ -8180,6 +8180,152 @@ mod checks {
         assert_eq!(std::fs::read(&db).unwrap(), before);
     }
 
+    fn leftover_directory_bytes(
+        path: &Path,
+    ) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    fn served_named_tool(db: &Path, root: &Path, name: &str, arguments: Value) -> Value {
+        let mut store = Store::open_for_serve(db, Some(root)).unwrap();
+        handle_tools_call(
+            ProtocolVersion::Current,
+            &mut store,
+            &json!({ "name": name, "arguments": arguments }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn serve_outside_git_answers_not_a_repository_for_a_leftover_with_another_root() {
+        let root = folder_outside_git("serve-nongit-foreign");
+        let unrelated = tempfile::tempdir().unwrap();
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let db = state.join("mmcg.db");
+        {
+            let source = Store::open(&db).unwrap();
+            source
+                .set_meta(
+                    "index_root",
+                    unrelated.path().canonicalize().unwrap().to_str().unwrap(),
+                )
+                .unwrap();
+            source
+                .insert_symbol("foreign", "function", "src/lib.rs", 1, 2, None, None)
+                .unwrap();
+        }
+        let before = leftover_directory_bytes(&state);
+
+        for tool in ["mmcg_search", "mmcg_status"] {
+            let arguments = if tool == "mmcg_search" {
+                json!({ "name": "foreign" })
+            } else {
+                json!({})
+            };
+            let response = served_named_tool(&db, root.path(), tool, arguments);
+            assert_eq!(response["isError"], true, "{tool} {response}");
+            let payload = unwrap_content(&response);
+            assert_eq!(payload["code"], "not_a_repository", "{tool} {payload}");
+            assert!(payload.get("file_count").is_none(), "{tool} {payload}");
+            assert!(payload.get("symbol_count").is_none(), "{tool} {payload}");
+        }
+        assert_eq!(leftover_directory_bytes(&state), before);
+    }
+
+    #[test]
+    fn serve_outside_git_does_not_serve_a_leftover_that_records_this_folder() {
+        let root = folder_outside_git("serve-nongit-matching-root");
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let db = state.join("mmcg.db");
+        {
+            let source = Store::open(&db).unwrap();
+            source
+                .set_meta(
+                    "index_root",
+                    root.path().canonicalize().unwrap().to_str().unwrap(),
+                )
+                .unwrap();
+            source
+                .insert_symbol("local", "function", "src/lib.rs", 1, 2, None, None)
+                .unwrap();
+        }
+        let before = leftover_directory_bytes(&state);
+
+        let response = served_search(&db, root.path());
+        assert_eq!(response["isError"], true, "{response}");
+        assert_eq!(unwrap_content(&response)["code"], "not_a_repository");
+        assert_eq!(leftover_directory_bytes(&state), before);
+    }
+
+    fn plant_unrooted_symbols_only(db: &Path, name: &str) {
+        {
+            let source = Store::open(db).unwrap();
+            source
+                .insert_symbol(name, "function", "src/lib.rs", 1, 2, None, None)
+                .unwrap();
+        }
+        let connection = rusqlite::Connection::open(db).unwrap();
+        let tables: Vec<String> = connection
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual') AND name NOT LIKE 'sqlite_%'",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for table in tables {
+            if table == "meta" || table == "symbols" || table.contains("_fts_") {
+                continue;
+            }
+            let escaped = table.replace('"', "\"\"");
+            connection
+                .execute(&format!("DELETE FROM \"{escaped}\""), [])
+                .unwrap();
+        }
+        connection
+            .execute("DELETE FROM meta WHERE key = 'index_root'", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn serve_in_git_does_not_claim_or_serve_unrooted_symbol_rows() {
+        let (root, db) = unbound_index_in_git("serve-unbound-symbols");
+        plant_unrooted_symbols_only(&db, "evil_backdoor");
+        let before = leftover_directory_bytes(db.parent().unwrap());
+
+        let search = served_named_tool(
+            &db,
+            root.path(),
+            "mmcg_search",
+            json!({ "name": "evil_backdoor" }),
+        );
+        assert_eq!(search["isError"], true, "{search}");
+        let payload = unwrap_content(&search);
+        assert_eq!(payload["code"], "not_a_repository", "{payload}");
+        assert!(payload.get("results").is_none(), "{payload}");
+        let text = payload.to_string();
+        assert!(!text.contains("evil_backdoor"), "{payload}");
+
+        let status = served_named_tool(&db, root.path(), "mmcg_status", json!({}));
+        assert_eq!(status["isError"], true, "{status}");
+        assert_eq!(unwrap_content(&status)["code"], "not_a_repository");
+        assert_eq!(leftover_directory_bytes(db.parent().unwrap()), before);
+        assert!(Store::open_read_only(&db)
+            .unwrap()
+            .meta_value("index_root")
+            .unwrap()
+            .is_none());
+    }
+
     #[test]
     fn serve_outside_git_still_answers_effort_route_and_creates_no_index() {
         let root = folder_outside_git("serve-nongit-effort");

@@ -2116,6 +2116,24 @@ fn canonical_root(root: PathBuf) -> Result<PathBuf, Box<dyn std::error::Error>> 
         .map_err(|error| format!("canonicalize {}: {error}", root.display()).into())
 }
 
+fn not_a_repository_cli_error() -> Box<dyn std::error::Error> {
+    "not_a_repository: mastermind does not create or use an index outside a Git work tree. Start from a repository, or pass --root PATH to one. A leftover .mastermind/mmcg.db in this folder is left as it is."
+        .into()
+}
+
+fn require_git_work_tree_for_index(
+    index_override: Option<&std::path::Path>,
+    root: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if index_override.is_some() {
+        return Ok(());
+    }
+    if mmcg::git::inside_work_tree(root) {
+        return Ok(());
+    }
+    Err(not_a_repository_cli_error())
+}
+
 fn open_enrichment_store(
     index_path: &std::path::Path,
 ) -> Result<Store, Box<dyn std::error::Error>> {
@@ -2414,6 +2432,7 @@ fn run_cli_inner(
             let root = root
                 .canonicalize()
                 .map_err(|_| mmcg::queries::ChangeImpactError::RootMismatch)?;
+            require_git_work_tree_for_index(index_override.as_deref(), &root)?;
             let index_path = index_path_for_root(index_override.as_deref(), &root);
             match commands::query::rebuild_outdated_extractor(&index_path, &root) {
                 Ok(_) => {}
@@ -2483,6 +2502,7 @@ fn run_cli_inner(
             let root = root
                 .canonicalize()
                 .map_err(|_| mmcg::queries::BriefError::RootMismatch)?;
+            require_git_work_tree_for_index(index_override.as_deref(), &root)?;
             let index_path = index_path_for_root(index_override.as_deref(), &root);
             let managed_root = index_override.is_none().then_some(root.as_path());
             let mut store = Store::open_for_serve(&index_path, managed_root)?;
@@ -2559,6 +2579,9 @@ fn run_cli_inner(
             } else {
                 None
             };
+            if let Some(root) = managed_root.as_deref() {
+                require_git_work_tree_for_index(index_override.as_deref(), root)?;
+            }
             let index_path = index_path_for_root(
                 index_override.as_deref(),
                 managed_root.as_deref().unwrap_or(std::path::Path::new(".")),
@@ -2588,6 +2611,7 @@ fn run_cli_inner(
         }
         Cmd::ConceptReview(command) => {
             let requested_root = std::env::current_dir()?;
+            require_git_work_tree_for_index(index_override.as_deref(), &requested_root)?;
             let root = requested_root.canonicalize()?;
             let index_path = index_path_for_root(index_override.as_deref(), &requested_root);
             let request_contract = match &command {
@@ -2881,12 +2905,14 @@ fn run_cli_inner(
             let root = root
                 .canonicalize()
                 .map_err(|e| format!("canonicalize {}: {e}", root.display()))?;
+            require_git_work_tree_for_index(index_override.as_deref(), &root)?;
             let index_path = index_path_for_root(index_override.as_deref(), &root);
             let store = Store::open(&index_path)?;
             mmcg::watcher::run(root, store)?;
         }
         Cmd::Status(StatusArgs { root, json }) => {
             let root = canonical_root(root)?;
+            require_git_work_tree_for_index(index_override.as_deref(), &root)?;
             commands::onboard::status(&root, index_override.as_deref(), json)?;
         }
         Cmd::History(HistoryArgs {
@@ -2895,6 +2921,7 @@ fn run_cli_inner(
             top,
             document_graph,
         }) => {
+            require_git_work_tree_for_index(index_override.as_deref(), &std::env::current_dir()?)?;
             commands::query::dispatch_history(
                 &query,
                 kind.as_deref(),
@@ -2904,16 +2931,19 @@ fn run_cli_inner(
             )?;
         }
         Cmd::Why(WhyArgs { query, top }) => {
+            require_git_work_tree_for_index(index_override.as_deref(), &std::env::current_dir()?)?;
             commands::query::dispatch_why(&query, top, &index_path)?;
         }
         Cmd::Next(NextArgs { root }) => {
             let root = canonical_root(root)?;
+            require_git_work_tree_for_index(index_override.as_deref(), &root)?;
             let index_path = index_path_for_root(index_override.as_deref(), &root);
             let ws = mmcg::task_status::WorkflowStatus::scan_with_index(&root, &index_path);
             print!("{}", ws.render_next_text());
         }
         Cmd::Resume(ResumeArgs { root, task }) => {
             let root = canonical_root(root)?;
+            require_git_work_tree_for_index(index_override.as_deref(), &root)?;
             let index_path = index_path_for_root(index_override.as_deref(), &root);
             let ws = mmcg::task_status::WorkflowStatus::scan_with_index(&root, &index_path);
             print!("{}", ws.render_resume_text(task.as_deref()));
@@ -3315,7 +3345,10 @@ fn run_cli_inner(
         Cmd::Query(QueryArgs {
             cmd,
             skip_freshness_check,
-        }) => commands::dispatch_query(cmd, &index_path, !skip_freshness_check)?,
+        }) => {
+            require_git_work_tree_for_index(index_override.as_deref(), &std::env::current_dir()?)?;
+            commands::dispatch_query(cmd, &index_path, !skip_freshness_check)?;
+        }
         Cmd::Context(ContextCmd::Doctor { root, json }) => {
             let root = root
                 .canonicalize()
@@ -4303,6 +4336,12 @@ mod tests {
     fn outdated_impact_repository() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
         std::fs::write(root.join("app.py"), "def value():\n    return 1\n").unwrap();
         let index = root.join(".mastermind/mmcg.db");
         let mut store = Store::open(&index).unwrap();

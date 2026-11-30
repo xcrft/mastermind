@@ -120,6 +120,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   facts, is now claimed, migrated and refreshed, so later sessions are not
   stuck on `index_stale` or `schema_incompatible`. An index that records
   another root, or holds rows with no root, is still left as it is.
+- Claiming an empty unrooted serve index now looks at every graph table, not
+  only files, history and facts, so leftover symbol or concept rows cannot be
+  adopted. An unrooted leftover that still holds graph rows is not claimed
+  and not served. Outside a Git work tree, a leftover is never opened, even
+  when it records this folder or another root, so `mmcg_status` and the CLI
+  (`concept`, `query search`, `status` and the other index commands) answer
+  `not_a_repository` with a non-zero exit instead of counts from a foreign
+  index, `index_stale`, or a missing-parent error. A read-only or inspect
+  open does not create `-wal` or `-shm` beside the leftover. `serve --root`
+  through a symlink to a work tree follows that directory as `cd` would.
 - `mastermind doctor` treats the `mmcg` entry `init` writes, with
   `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical. It used
   to compare against a reference without `env` and warn `customized` on every

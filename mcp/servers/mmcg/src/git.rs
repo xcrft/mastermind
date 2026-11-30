@@ -294,7 +294,7 @@ fn run_bounded_git(
 
 /// True when `repo` is inside a Git work tree. A missing Git, a failed
 /// command or a directory that is not a work tree is false.
-pub(crate) fn inside_work_tree(repo: &Path) -> bool {
+pub fn inside_work_tree(repo: &Path) -> bool {
     match run_bounded_git_controlled(
         repo,
         &["rev-parse", "--is-inside-work-tree"],

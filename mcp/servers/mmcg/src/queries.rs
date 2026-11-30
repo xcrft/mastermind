@@ -1272,9 +1272,8 @@ fn history_composition_error(error: ChangeImpactError) -> HistoryDocumentGraphEr
         | ChangeImpactError::IndexUnavailable
         | ChangeImpactError::SchemaIncompatible
         | ChangeImpactError::IndexStale
-        | ChangeImpactError::RebuildRequired => {
-            HistoryDocumentGraphError::HistorySnapshotUnavailable
-        }
+        | ChangeImpactError::RebuildRequired
+        | ChangeImpactError::IndexBusy => HistoryDocumentGraphError::HistorySnapshotUnavailable,
     }
 }
 
@@ -1900,6 +1899,9 @@ pub enum ChangeImpactError {
     /// The index came from an older extractor and its rebuild did not fit the
     /// work budget.
     RebuildRequired,
+    /// Another process is writing or rebuilding the index. Retrying later
+    /// works.
+    IndexBusy,
     SnapshotChanged,
     GitTimeout,
     GitOutputLimit,
@@ -1999,6 +2001,7 @@ impl ChangeImpactError {
             Self::SchemaIncompatible => "schema_incompatible",
             Self::IndexStale => "index_stale",
             Self::RebuildRequired => "index_rebuild_required",
+            Self::IndexBusy => "index_busy",
             Self::SnapshotChanged => "snapshot_changed",
             Self::GitTimeout => "git_timeout",
             Self::GitOutputLimit => "git_output_limit",
@@ -2464,6 +2467,7 @@ impl From<ChangeImpactError> for BriefError {
             | ChangeImpactError::IndexUnavailable
             | ChangeImpactError::IndexStale => Self::IndexStale,
             ChangeImpactError::RebuildRequired => Self::WorkLimitExceeded,
+            ChangeImpactError::IndexBusy => Self::IndexBusy,
             ChangeImpactError::SnapshotChanged => Self::SnapshotChanged,
             ChangeImpactError::GitTimeout | ChangeImpactError::GitOutputLimit => {
                 Self::WorkLimitExceeded

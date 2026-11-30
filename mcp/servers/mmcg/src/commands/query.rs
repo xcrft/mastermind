@@ -67,6 +67,9 @@ pub(crate) enum OutdatedIndex {
     Custom,
     /// The rebuild did not fit `MMCG_QUERY_BUDGET_MS`. The old index stays.
     RebuildRequired,
+    /// Another process held the index writer lock or ran a rebuild. Retrying
+    /// later works.
+    Busy,
     Failed(String),
 }
 
@@ -81,6 +84,9 @@ impl std::fmt::Display for OutdatedIndex {
             Self::RebuildRequired => write!(
                 f,
                 "index_rebuild_required: the index was built by an older extractor and rebuilding it did not fit MMCG_QUERY_BUDGET_MS; run `mastermind index .` in the repository or raise MMCG_QUERY_BUDGET_MS"
+            ),
+            Self::Busy => f.write_str(
+                "index_busy: the index was built by an older extractor and another process is writing or rebuilding it; retry the command",
             ),
             Self::Failed(reason) => write!(
                 f,
@@ -147,15 +153,27 @@ fn rebuild_outdated_extractor_within(
     let Some(root) = managed else {
         return Err(OutdatedIndex::Custom);
     };
-    let rebuilt =
-        mmcg::rebuild::rebuild_managed_index(&root, budget).map_err(|error| match error {
-            mmcg::rebuild::RebuildError::BudgetExceeded => OutdatedIndex::RebuildRequired,
-            error => OutdatedIndex::Failed(error.to_string()),
-        })?;
+    let rebuilt = match mmcg::rebuild::rebuild_managed_index(&root, budget) {
+        Ok(rebuilt) => rebuilt,
+        Err(mmcg::rebuild::RebuildError::BudgetExceeded) => {
+            return Err(OutdatedIndex::RebuildRequired)
+        }
+        Err(mmcg::rebuild::RebuildError::Busy) => return Err(OutdatedIndex::Busy),
+        // Another writer wrote the index during the rebuild. When it is now
+        // current, as after `mastermind index .`, the command can answer.
+        Err(mmcg::rebuild::RebuildError::Changed) if contract_now_current(index_path) => None,
+        Err(error) => return Err(OutdatedIndex::Failed(error.to_string())),
+    };
     if let Some(notice) = rebuild_notice(rebuilt) {
         eprintln!("{notice}");
     }
     Ok(rebuilt.is_some())
+}
+
+fn contract_now_current(index_path: &Path) -> bool {
+    Store::open_read_only(index_path)
+        .and_then(|store| store.extractor_contract_current())
+        .unwrap_or(false)
 }
 
 /// `None` when the copy was already current, as when another process rebuilt
@@ -2773,14 +2791,37 @@ mod outdated_extractor_tests {
     #[test]
     fn a_failed_rebuild_reports_index_stale_and_keeps_the_old_index() {
         let (_directory, index) = outdated_repository();
+        std::fs::write(
+            owner(&index).join("src/app.py"),
+            "def other():\n    return 2\n",
+        )
+        .unwrap();
+        rusqlite::Connection::open(&index)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_file BEFORE INSERT ON files
+                 BEGIN SELECT RAISE(FAIL, 'rebuild failure'); END;",
+            )
+            .unwrap();
+
+        let error = rebuild_outdated_extractor(&index, &owner(&index)).unwrap_err();
+
+        assert!(matches!(error, OutdatedIndex::Failed(_)), "{error}");
+        assert!(error.to_string().starts_with("index_stale:"));
+        assert!(!contract_current(&index));
+    }
+
+    #[test]
+    fn a_rebuild_behind_another_writer_is_index_busy_and_keeps_the_old_index() {
+        let (_directory, index) = outdated_repository();
         let writer = rusqlite::Connection::open(&index).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
 
         let error = rebuild_outdated_extractor(&index, &owner(&index)).unwrap_err();
 
         writer.execute_batch("ROLLBACK").unwrap();
-        assert!(matches!(error, OutdatedIndex::Failed(_)), "{error}");
-        assert!(error.to_string().starts_with("index_stale:"));
+        assert!(matches!(error, OutdatedIndex::Busy), "{error}");
+        assert!(error.to_string().starts_with("index_busy:"));
         assert!(!contract_current(&index));
     }
 

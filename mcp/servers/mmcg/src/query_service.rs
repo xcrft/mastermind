@@ -213,8 +213,11 @@ fn refresh(store: &mut Store) -> Result<Refresh, Error> {
     };
     #[cfg(test)]
     REFRESH_TEST_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let forced = !store.extractor_contract_current().unwrap_or(false)
-        || !store.concept_contract_current().unwrap_or(false);
+    let contracts_current = |store: &Store| {
+        store.extractor_contract_current().unwrap_or(false)
+            && store.concept_contract_current().unwrap_or(false)
+    };
+    let mut forced = !contracts_current(store);
     if forced {
         // A forced run rewrites every row, so it runs on a copy: a failed,
         // interrupted or killed one leaves the live index and its recorded
@@ -238,6 +241,12 @@ fn refresh(store: &mut Store) -> Result<Refresh, Error> {
             Err(crate::rebuild::RebuildError::LimitExceeded { dimension, cap }) => {
                 return Err(Error::RefreshLimit { dimension, cap })
             }
+            // Another writer wrote the index while the copy was indexed. When
+            // it left the contracts current, only changed files are left.
+            Err(crate::rebuild::RebuildError::Changed) if contracts_current(store) => {
+                forced = false;
+            }
+            Err(crate::rebuild::RebuildError::Changed) => return Ok(Refresh::Incomplete),
             Err(
                 crate::rebuild::RebuildError::Incomplete { .. }
                 | crate::rebuild::RebuildError::Failed(_),

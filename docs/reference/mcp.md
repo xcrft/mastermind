@@ -40,8 +40,11 @@ against the stored index identity.
 A refresh for an outdated extractor or concept contract rewrites every row, so
 it runs on a copy the way [the CLI rebuild](mmcg.md#index-from-an-older-extractor)
 does. A failed, cancelled or killed one leaves the index, its recorded commit
-and its contracts as they were. A refresh for changed source files only indexes
-those files in place.
+and its contracts as they were. When another process writes the index while
+the copy is indexed, the copy is dropped. If that write left the contracts
+current, the refresh indexes the changed files in place and the query runs.
+Otherwise the call returns `index_stale`. A refresh for changed source files
+only indexes those files in place.
 
 | Condition | Result |
 |---|---|

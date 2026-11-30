@@ -137,7 +137,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lock, so a `mastermind index`, MCP refresh or watcher update that writes
   meanwhile is never overwritten. An MCP refresh for an outdated extractor or
   concept contract also runs on the copy, so a failed one no longer leaves the
-  index with dirty contracts and a lost recorded commit. The rebuild runs under
+  index with dirty contracts and a lost recorded commit. When another writer
+  makes the index current while the copy is indexed, the CLI command or MCP
+  tool answers from it instead of failing with `index_stale`. When another
+  process holds the index or runs a rebuild, the CLI exits 1 with
+  `index_busy`, as MCP does, instead of `index_stale`. The rebuild runs under
   `MMCG_QUERY_BUDGET_MS`, as an MCP refresh does, and a rebuild that does not
   fit exits 1 with `index_rebuild_required`. `impact` on an index with a newer
   extractor or concept contract prints the sentence `query` prints, which names

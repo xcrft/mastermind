@@ -561,3 +561,41 @@ fn impact_without_an_index_says_index_missing() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stderr(&output).trim(), "index_missing");
 }
+
+#[test]
+fn a_rebuild_held_by_another_process_is_index_busy() {
+    let repo = indexed(|_| {});
+    let state = repo.source.path().join(".mastermind");
+    let managed = state.join("mmcg.db");
+    let root = repo.source.path().to_str().unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+        .current_dir(repo.source.path())
+        .args(["index", "."])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    set_meta(&managed, "extractor_contract_version", "mmcg-extractors-v0");
+    // Another process running the rebuild holds this lock.
+    let held = std::fs::File::create(state.join("mmcg.db.rebuild.lock")).unwrap();
+    held.try_lock().unwrap();
+
+    for args in [
+        &["query", "search", "pending_file"][..],
+        &[
+            "impact", "--since", "HEAD", "--root", root, "--format", "json",
+        ][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_mmcg"))
+            .current_dir(repo.source.path())
+            .args(args)
+            .env("MMCG_QUERY_BUDGET_MS", "60000")
+            .output()
+            .unwrap();
+
+        let said = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}\n{said}");
+        assert!(said.contains("index_busy"), "{args:?}\n{said}");
+        assert!(!said.contains("index_stale"), "{args:?}\n{said}");
+        assert!(!contract_current(&managed));
+    }
+}

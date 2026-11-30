@@ -108,7 +108,9 @@ that a killed one left. The copy back holds the index writer lock, so a
 `mastermind index`, an MCP refresh or a watcher update that starts during it
 waits for it, and one that ran while the copy was indexed stops the copy back
 instead of being overwritten. A raw SQL write that skips the writer lock is not
-covered after that check.
+covered after that check. A cancel does not stop the copy back, because SQLite
+does not check for an interrupt inside a backup step. The copy back finishes
+and the request then reports the cancel.
 
 `.mastermind/mmcg.db.rebuild.lock` and `.mastermind/mmcg.db-writer.lock` stay
 after a run. They are the locks that keep two rebuilds, and two writers, apart.
@@ -120,7 +122,9 @@ busy.
 |---|---|
 | The repository's own index | Rebuilt, then the command answers |
 | A custom `--index` that is not `ROOT/.mastermind/mmcg.db`, or the index of another repository, such as `--index ../other/.mastermind/mmcg.db` | Not touched. The repository is the working directory for `query`, `map` and `repo-map` and `--root` for `impact`. `impact` exits 1 with `index_stale`. The other commands exit 1 with an error that starts with `index_stale:` |
-| The rebuild fails, such as another writer or rebuild holding the index, or a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays unchanged |
+| Another process holds the index writer lock for more than 30 seconds, or runs a rebuild | The old index stays. `impact` exits 1 with `index_busy`. The other commands exit 1 with an error that starts with `index_busy:`. Retry the command |
+| Another writer, such as `mastermind index .`, writes the index while the copy is indexed | The copy is dropped. When that writer left the index current, the command answers from it. Otherwise it fails with `index_stale` as below |
+| The rebuild fails, such as a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays unchanged |
 | The rebuild does not fit `MMCG_QUERY_BUDGET_MS` (default 60 seconds, `0` is no limit) | The old index stays. `impact` exits 1 with `index_rebuild_required`. The other commands exit 1 with an error that starts with `index_rebuild_required:`. Run `mastermind index .`, which has no budget, or raise the budget |
 | An index with no indexed files | Not rebuilt. The command reports the empty index as before |
 
@@ -246,6 +250,7 @@ for a source that differs from the recorded commit and
 | `index_unavailable` | The file exists but does not open as an index | Move it away and run `mastermind index .` |
 | `index_stale` | A source file differs from the index, the index was built by an older extractor and could not be rebuilt, or another case in the list below | `mastermind index .` |
 | `index_rebuild_required` | The index was built by an older extractor and its rebuild did not fit `MMCG_QUERY_BUDGET_MS` | `mastermind index .` or a larger `MMCG_QUERY_BUDGET_MS` |
+| `index_busy` | The index was built by an older extractor and another process is writing or rebuilding it | Retry the command |
 | `root_mismatch` | The index belongs to another repository root | Pass the right `--index` or `--root` |
 
 #### When `index_stale` is returned

@@ -53,6 +53,9 @@ pub enum RebuildError {
         dimension: &'static str,
         cap: u64,
     },
+    /// Another writer wrote the live index while the copy was indexed, so the
+    /// copy was not copied back. That writer may have made the index current.
+    Changed,
     Failed(String),
 }
 
@@ -64,6 +67,7 @@ impl std::fmt::Display for RebuildError {
             Self::Cancelled => f.write_str("the rebuild was cancelled"),
             Self::Incomplete { failed } => write!(f, "{failed} files failed to index"),
             Self::LimitExceeded { dimension, cap } => write!(f, "{dimension} exceeds {cap}"),
+            Self::Changed => f.write_str("the index changed while it was rebuilt"),
             Self::Failed(reason) => f.write_str(reason),
         }
     }
@@ -204,6 +208,8 @@ pub(crate) fn rebuild_into(
     if !stats.extractor_contract_rebuilt && !stats.concept_contract_rebuilt {
         return Ok(None);
     }
+    #[cfg(test)]
+    take_hook(&BEFORE_WRITER_LOCK);
     copy_back(live, &fresh, version)?;
     Ok(Some(Rebuilt {
         files_indexed: stats.files_indexed,
@@ -217,18 +223,39 @@ pub(crate) fn rebuild_into(
 fn copy_back(live: &mut Store, fresh: &Store, version: u64) -> Result<(), RebuildError> {
     let _writer = live.lock_writer().map_err(sqlite_error)?;
     if live.data_version().map_err(sqlite_error)? != version {
-        return Err(failed("the index changed while it was rebuilt"));
+        return Err(RebuildError::Changed);
     }
     #[cfg(test)]
-    BEFORE_COPY_BACK.with(|hook| hook.take().map(|hook| hook()));
-    live.replace_from(fresh).map_err(sqlite_error)
+    take_hook(&BEFORE_COPY_BACK);
+    let copied = live.replace_from(fresh).map_err(sqlite_error);
+    #[cfg(test)]
+    take_hook(&AFTER_COPY_BACK);
+    copied
+}
+
+#[cfg(test)]
+type Hook = std::cell::Cell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(test)]
+fn take_hook(hook: &'static std::thread::LocalKey<Hook>) {
+    if let Some(hook) = hook.with(Hook::take) {
+        hook();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_hook(hook: &'static std::thread::LocalKey<Hook>, run: impl FnOnce() + 'static) {
+    hook.with(|slot| slot.set(Some(Box::new(run))));
 }
 
 #[cfg(test)]
 thread_local! {
+    /// Runs once the copy is indexed, before the live writer lock.
+    pub(crate) static BEFORE_WRITER_LOCK: Hook = const { std::cell::Cell::new(None) };
     /// Runs after the version check, inside the window a lost update needs.
-    static BEFORE_COPY_BACK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::Cell::new(None) };
+    pub(crate) static BEFORE_COPY_BACK: Hook = const { std::cell::Cell::new(None) };
+    /// Runs as soon as the backup step returns.
+    pub(crate) static AFTER_COPY_BACK: Hook = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -458,6 +485,89 @@ mod tests {
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
             .unwrap();
         assert_eq!(integrity, "ok");
+        no_temp_files(&root);
+    }
+
+    #[test]
+    fn a_rebuild_overtaken_by_an_in_place_index_is_not_copied_back() {
+        let (_directory, root) = outdated_repository();
+        let index = root.join(".mastermind/mmcg.db");
+        let other_root = root.clone();
+        set_hook(&BEFORE_WRITER_LOCK, move || {
+            let mut other = Store::open_existing(&index).unwrap();
+            Indexer::new(&other_root)
+                .index_all(&mut other, false)
+                .unwrap();
+        });
+
+        let error = rebuild_managed_index(&root, WorkBudget::UNLIMITED).unwrap_err();
+
+        assert!(matches!(error, RebuildError::Changed), "{error}");
+        let store = Store::open_read_only(root.join(".mastermind/mmcg.db")).unwrap();
+        assert!(store.extractor_contract_current().unwrap());
+        no_temp_files(&root);
+    }
+
+    #[test]
+    fn a_cancel_during_the_copy_back_leaves_the_old_or_the_new_index_whole() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (_directory, root) = outdated_repository();
+        for n in 0..200 {
+            std::fs::write(
+                root.join(format!("grow_{n}.py")),
+                format!("def grow_{n}(value):\n    return value + {n}\n"),
+            )
+            .unwrap();
+        }
+        let before = snapshot(&root);
+        let mut live =
+            Store::open_existing_without_migration(root.join(".mastermind/mmcg.db")).unwrap();
+        let cancel = live.cancel_handle();
+        let stop = Arc::new(AtomicBool::new(false));
+        let canceller = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (thread_stop, slot) = (Arc::clone(&stop), std::rc::Rc::clone(&canceller));
+        set_hook(&BEFORE_COPY_BACK, move || {
+            let (started, has_started) = std::sync::mpsc::channel();
+            slot.set(Some(std::thread::spawn(move || {
+                // The cancel of an MCP client, sent over and over until the
+                // backup step returns, so one lands while it copies pages.
+                cancel.cancel();
+                started.send(()).unwrap();
+                while !thread_stop.load(Ordering::SeqCst) {
+                    cancel.cancel();
+                }
+            })));
+            has_started.recv().unwrap();
+        });
+        let after_stop = Arc::clone(&stop);
+        set_hook(&AFTER_COPY_BACK, move || {
+            after_stop.store(true, Ordering::SeqCst)
+        });
+
+        let result = rebuild_into(&mut live, &root, WorkBudget::UNLIMITED, IndexLimits::MANUAL);
+
+        stop.store(true, Ordering::SeqCst);
+        canceller.take().unwrap().join().unwrap();
+        drop(live);
+        let connection = rusqlite::Connection::open(root.join(".mastermind/mmcg.db")).unwrap();
+        let integrity: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let store = Store::open_read_only(root.join(".mastermind/mmcg.db")).unwrap();
+        match result {
+            // SQLite does not check for an interrupt inside a backup step, so
+            // the copy finishes and the request reports the cancel after it.
+            Ok(Some(_)) => {
+                assert!(store.extractor_contract_current().unwrap());
+                assert_eq!(store.file_count().unwrap(), 202);
+            }
+            Err(error) => {
+                assert_eq!(snapshot(&root), before, "{error}");
+            }
+            Ok(None) => panic!("the copy was outdated"),
+        }
         no_temp_files(&root);
     }
 }

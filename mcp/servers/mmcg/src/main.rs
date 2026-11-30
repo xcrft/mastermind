@@ -2356,6 +2356,12 @@ fn run_cli_inner(
                     );
                     return Err(mmcg::queries::ChangeImpactError::RebuildRequired.into());
                 }
+                Err(commands::query::OutdatedIndex::Busy) => {
+                    eprintln!(
+                        "the index was built by an older extractor and another process is writing or rebuilding it, retry the command"
+                    );
+                    return Err(mmcg::queries::ChangeImpactError::IndexBusy.into());
+                }
                 Err(_) => {
                     eprintln!(
                         "the index was built by an older extractor and could not be rebuilt, run `mastermind index .`"
@@ -4131,6 +4137,7 @@ mod tests {
                 mmcg::queries::ChangeImpactError::RebuildRequired,
                 "index_rebuild_required",
             ),
+            (mmcg::queries::ChangeImpactError::IndexBusy, "index_busy"),
             (
                 mmcg::queries::ChangeImpactError::SnapshotChanged,
                 "snapshot_changed",

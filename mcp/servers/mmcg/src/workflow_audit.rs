@@ -359,14 +359,26 @@ struct WorkflowMetadata {
     activation: WorkflowActivation,
     mutability: WorkflowMutability,
     /// Declared capabilities and their reasons. `scripts/validate.py` checks
-    /// them against the role's tools at the source. The audit only accepts
-    /// the field.
-    #[serde(default, rename = "capabilities")]
-    _capabilities: Option<serde_norway::Value>,
+    /// them against the role's tools at the source. The audit reads only
+    /// whether `shell` has a reason.
+    #[serde(default)]
+    capabilities: Option<serde_norway::Value>,
     #[serde(default)]
     skills: Vec<WorkflowSkillRelation>,
     #[serde(default)]
     writes: Vec<WorkflowWriteDeclaration>,
+}
+
+impl WorkflowMetadata {
+    /// A role that declares `capabilities.shell` with a reason runs commands
+    /// on purpose, and the source validator has checked that reason.
+    fn declares_shell(&self) -> bool {
+        self.capabilities
+            .as_ref()
+            .and_then(|value| value.get("shell"))
+            .and_then(serde_norway::Value::as_str)
+            .is_some_and(|reason| !reason.trim().is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2568,16 +2580,7 @@ pub(crate) fn valid_mmcg_registration_entry(value: &serde_json::Value) -> bool {
     let type_valid = entry
         .get("type")
         .is_none_or(|value| value.as_str() == Some("stdio"));
-    let env_valid = entry.get("env").is_none_or(|value| {
-        value.as_object().is_some_and(|env| {
-            env.is_empty()
-                || (env.len() == 1
-                    && env
-                        .get("MMCG_PROFILE_CLIENT")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(crate::miner::access::valid_client_id))
-        })
-    });
+    let env_valid = crate::setup::registration_profile_client(value).is_ok();
     type_valid && env_valid && canonical_mmcg_launcher(command, &args)
 }
 
@@ -2982,7 +2985,7 @@ fn analyze_workflow_components(
                         );
                     }
                 }
-                if component.tools.iter().any(|tool| tool == "Bash") {
+                if component.tools.iter().any(|tool| tool == "Bash") && !workflow.declares_shell() {
                     builder.diagnostic(
                         "readonly_bash_capability",
                         "warning",
@@ -4227,6 +4230,63 @@ mod tests {
                 .filter(|diagnostic| diagnostic.code == "graph_limit_exceeded")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn readonly_bash_warns_only_without_a_declared_shell_capability() {
+        let root = source_fixture();
+        let with_shell = bounded_agent(
+            "mastermind-shell",
+            "Read, Bash",
+            "",
+            "fixture",
+        )
+        .replace(
+            "  mutability: read-only\n",
+            "  mutability: read-only\n  capabilities:\n    shell: \"Runs git diff and declared VERIFY commands.\"\n",
+        );
+        write_agent(root.path(), "mastermind-shell", &with_shell);
+        let report = audit_workflow(root.path());
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "readonly_bash_capability"),
+            "{:?}",
+            report.diagnostics
+        );
+
+        let bare = bounded_agent("mastermind-bare", "Read, Bash", "", "fixture");
+        write_agent(root.path(), "mastermind-bare", &bare);
+        let report = audit_workflow(root.path());
+        assert!(
+            report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "readonly_bash_capability"
+                    && diagnostic.component_id.as_deref() == Some("mastermind-bare")
+            }),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn bundled_read_only_agents_that_declare_shell_are_not_warned() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let report = audit_workflow(&root);
+        assert!(
+            report.complete,
+            "workflow audit of the source tree is incomplete"
+        );
+        let bash_warnings: Vec<_> = report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "readonly_bash_capability")
+            .map(|diagnostic| diagnostic.component_id.clone())
+            .collect();
+        assert!(
+            bash_warnings.is_empty(),
+            "bundled agents still warned: {bash_warnings:?}"
         );
     }
 

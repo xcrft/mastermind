@@ -1050,33 +1050,6 @@ fn check_mcp_config(root: &Path) -> Check {
     )
 }
 
-/// Native client registrars may materialize protocol defaults that are
-/// semantically identical to the compact entry emitted by `setup`. Claude's
-/// CLI currently adds `type = "stdio"` and an empty `env` object. Ignore only
-/// those two exact defaults; any command, argument, environment, transport, or
-/// unknown-field change remains customized.
-fn mcp_entries_equivalent(left: &serde_json::Value, right: &serde_json::Value) -> bool {
-    fn without_native_defaults(value: &serde_json::Value) -> serde_json::Value {
-        let mut normalized = value.clone();
-        let Some(object) = normalized.as_object_mut() else {
-            return normalized;
-        };
-        if object.get("type").and_then(serde_json::Value::as_str) == Some("stdio") {
-            object.remove("type");
-        }
-        if object
-            .get("env")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(serde_json::Map::is_empty)
-        {
-            object.remove("env");
-        }
-        normalized
-    }
-
-    without_native_defaults(left) == without_native_defaults(right)
-}
-
 fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json::Value) -> Check {
     let mut statuses = Vec::new();
     let mut canonical_found = false;
@@ -1096,7 +1069,7 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
             config_found = true;
         }
         let status = match crate::setup::read_json_mmcg(&path) {
-            Ok(Some(entry)) if mcp_entries_equivalent(&entry, canonical) => {
+            Ok(Some(entry)) if crate::setup::registration_matches(&entry, canonical) => {
                 canonical_found = true;
                 "canonical"
             }
@@ -1108,7 +1081,6 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
         statuses.push(format!("{label}={status}"));
     }
 
-    let continue_shape = crate::setup::continue_entry(canonical);
     let mut continue_candidates = vec![(
         "continue-project",
         root.join(".continue/mcpServers/mastermind.yaml"),
@@ -1136,7 +1108,7 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
                 })
                 .transpose()
         }) {
-            Ok(Some(value)) if value == continue_shape => {
+            Ok(Some(value)) if crate::setup::continue_matches(&value, canonical) => {
                 canonical_found = true;
                 "canonical"
             }
@@ -1162,7 +1134,7 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
             Ok(Some(entry)) if entry.get("enabled") == Some(&serde_json::Value::Bool(false)) => {
                 "disabled"
             }
-            Ok(Some(entry)) if mcp_entries_equivalent(&entry, canonical) => {
+            Ok(Some(entry)) if crate::setup::registration_matches(&entry, canonical) => {
                 canonical_found = true;
                 "canonical"
             }
@@ -1245,6 +1217,9 @@ fn parse_codex_mmcg(bytes: &[u8]) -> Result<Option<serde_json::Value>, String> {
         "command": command,
         "args": args,
     });
+    if let Some(env) = mmcg.get("env") {
+        entry["env"] = serde_json::to_value(env).map_err(|_| "invalid_codex_env".to_string())?;
+    }
     match mmcg.get("enabled") {
         None | Some(toml::Value::Boolean(true)) => {}
         Some(toml::Value::Boolean(false)) => {
@@ -2074,37 +2049,87 @@ mod tests {
     }
 
     #[test]
-    fn mcp_entry_equivalence_ignores_only_native_stdio_defaults() {
+    fn mcp_entry_match_accepts_only_entries_setup_writes() {
         let canonical = serde_json::json!({
             "command": "/trusted/mmcg",
             "args": ["serve"],
         });
-        assert!(mcp_entries_equivalent(
-            &serde_json::json!({
-                "type": "stdio",
-                "command": "/trusted/mmcg",
-                "args": ["serve"],
-                "env": {},
-            }),
-            &canonical,
-        ));
-        assert!(!mcp_entries_equivalent(
-            &serde_json::json!({
-                "type": "stdio",
-                "command": "/trusted/mmcg",
-                "args": ["serve"],
-                "env": {"TOKEN": "changed"},
-            }),
-            &canonical,
-        ));
-        assert!(!mcp_entries_equivalent(
-            &serde_json::json!({
-                "type": "sse",
-                "command": "/trusted/mmcg",
-                "args": ["serve"],
-            }),
-            &canonical,
-        ));
+        let with = |extra: serde_json::Value| {
+            let mut entry = canonical.clone();
+            for (key, value) in extra.as_object().unwrap() {
+                entry[key] = value.clone();
+            }
+            entry
+        };
+        for accepted in [
+            with(serde_json::json!({"type": "stdio", "env": {}})),
+            with(serde_json::json!({"env": {"MMCG_PROFILE_CLIENT": "claude"}})),
+            with(serde_json::json!({"type": "stdio", "env": {"MMCG_PROFILE_CLIENT": "my-client"}})),
+        ] {
+            assert!(
+                crate::setup::registration_matches(&accepted, &canonical),
+                "{accepted}"
+            );
+        }
+        for rejected in [
+            with(serde_json::json!({"env": {"TOKEN": "changed"}})),
+            with(serde_json::json!({"env": {"MMCG_PROFILE_CLIENT": "claude", "PATH": "/x"}})),
+            with(serde_json::json!({"env": {"MMCG_PROFILE_CLIENT": "a b"}})),
+            with(serde_json::json!({"env": {"MMCG_PROFILE_CLIENT": 1}})),
+            with(serde_json::json!({"env": "MMCG_PROFILE_CLIENT=claude"})),
+            with(serde_json::json!({"type": "sse"})),
+            with(serde_json::json!({"args": ["serve", "--index", "/x"]})),
+        ] {
+            assert!(
+                !crate::setup::registration_matches(&rejected, &canonical),
+                "{rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_mcp_config_accepts_the_profile_audience_in_every_shape() {
+        let canonical = serde_json::json!({"command": "/trusted/mmcg", "args": ["serve"]});
+        let audience = serde_json::json!({
+            "command": "/trusted/mmcg",
+            "args": ["serve"],
+            "env": {"MMCG_PROFILE_CLIENT": "codex"},
+        });
+        for (label, relative, body) in [
+            (
+                "claude-user",
+                ".claude.json",
+                serde_json::to_string(&serde_json::json!({"mcpServers": {"mmcg": audience}}))
+                    .unwrap(),
+            ),
+            (
+                "continue-user",
+                ".continue/mcpServers/mastermind.yaml",
+                serde_norway::to_string(&crate::setup::continue_entry(&audience)).unwrap(),
+            ),
+            (
+                "codex-user",
+                ".codex/config.toml",
+                "[mcp_servers.mmcg]\ncommand = '/trusted/mmcg'\nargs = ['serve']\n[mcp_servers.mmcg.env]\nMMCG_PROFILE_CLIENT = 'codex'\n".into(),
+            ),
+        ] {
+            let root = tmp().canonicalize().unwrap();
+            let home = tmp().canonicalize().unwrap();
+            let path = home.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &body).unwrap();
+            let check = check_mcp_config_at(&root, Some(&home), &canonical);
+            assert_eq!(check.status, Status::Ok, "{label}: {}", check.message);
+            assert!(check.message.contains(&format!("{label}=canonical")));
+
+            let other = body.replace("MMCG_PROFILE_CLIENT", "TOKEN");
+            fs::write(&path, other).unwrap();
+            let check = check_mcp_config_at(&root, Some(&home), &canonical);
+            assert_eq!(check.status, Status::Warn, "{label}: {}", check.message);
+            assert!(check.message.contains(&format!("{label}=customized")));
+            fs::remove_dir_all(root).ok();
+            fs::remove_dir_all(home).ok();
+        }
     }
 
     #[test]

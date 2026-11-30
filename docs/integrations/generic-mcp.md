@@ -97,5 +97,7 @@ a grant the server withholds personal context, with no fallback to a static
 ## Remove the entry
 
 Run the same `setup` command with `--remove` and the scope you registered with,
-check the preview, then add `--write`. A customized entry also needs `--force`,
-and a forced change saves a backup under `~/.mastermind/setup-backups/`.
+check the preview, then add `--write`. A saved entry that is not the one
+this mastermind writes, for example a launcher pinned to an older version,
+also needs `--force`. The refusal names that command. A forced change saves
+a backup under `~/.mastermind/setup-backups/`.

@@ -916,9 +916,10 @@ fn every_served_text_field_is_fenced_and_inert() {
         .unwrap();
     assert_eq!(
         inner,
-        "kind: &lt;kind&gt;\ntask: &lt;task&gt;\ntriggers: tool:&lt;x&gt;\nanchors: src/&lt;y&gt;/**\nlesson: a &lt;/engram-lesson fence=&quot;x&quot;&gt; &amp; &lt;script&gt;&quot; evil b c"
+        "kind: &lt;kind&gt;\ntask: &lt;task&gt;\ntriggers: tool:&lt;x&gt;\nanchors: src/&lt;y&gt;/**\nlesson: a &lt;/engram-lesson fence=&quot;x&quot;&gt; &amp; &lt;script&gt;&quot; evil b \u{3008}c\u{3009}"
     );
-    assert!(!inner.contains(['<', '>', '\u{202E}', '\u{200B}', '\u{FF1C}', '\u{3008}']));
+    // `〈` is not confusable with `<` under UTS #39, so it stays.
+    assert!(!inner.contains(['<', '>', '\u{202E}', '\u{200B}', '\u{FF1C}']));
     assert_eq!(fenced, fenced_entry(entry), "stable");
     let mut other = entry.clone();
     other.id = "lesson-b".into();

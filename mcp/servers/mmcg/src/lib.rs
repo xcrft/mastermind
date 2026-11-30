@@ -77,6 +77,7 @@ mod terminal;
 #[cfg(all(test, unix))]
 mod test_executable;
 mod test_scan;
+mod text_safety;
 mod verification;
 mod verification_inputs;
 pub mod verification_receipts;

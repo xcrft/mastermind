@@ -1561,10 +1561,11 @@ pub(crate) fn accept_all_for_tests(text: &str, home: &Path) {
     }
 }
 
-/// Text made inert for a prompt. `&`, `<`, `>` and `"` are escaped, control
-/// characters become spaces, and characters that could hide or fake markup
-/// are dropped: zero-width characters, bidirectional controls, invisible tag
-/// characters and lookalike angle brackets such as `＜` and `〈`.
+/// Text made inert for a prompt. `&`, `<`, `>` and `"` are escaped, controls
+/// and line or paragraph separators become spaces, and characters that could
+/// hide or fake markup are dropped: every invisible character by its Unicode
+/// properties, and every character UTS #39 lists as confusable with `<` or
+/// `>`, such as `＜` and `‹`. See [`crate::text_safety`].
 pub(crate) fn inert_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -1574,7 +1575,7 @@ pub(crate) fn inert_text(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             ch if hidden_char(ch) => {}
-            ch if ch.is_control() => out.push(' '),
+            ch if ch.is_control() || crate::text_safety::line_breaking(ch) => out.push(' '),
             ch => out.push(ch),
         }
     }
@@ -1584,29 +1585,7 @@ pub(crate) fn inert_text(text: &str) -> String {
 /// A character [`inert_text`] drops because it could hide text or fake
 /// markup.
 pub(crate) fn hidden_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{061C}'
-            | '\u{00AD}'
-            | '\u{FEFF}'
-            | '\u{E0000}'..='\u{E007F}'
-            | '\u{FF1C}'
-            | '\u{FF1E}'
-            | '\u{FE64}'
-            | '\u{FE65}'
-            | '\u{2039}'
-            | '\u{203A}'
-            | '\u{2329}'
-            | '\u{232A}'
-            | '\u{27E8}'
-            | '\u{27E9}'
-            | '\u{3008}'
-            | '\u{3009}'
-            | '\u{276C}'..='\u{2771}'
-    )
+    crate::text_safety::invisible(ch) || crate::text_safety::markup_lookalike(ch)
 }
 
 /// An entry as inert data for a prompt: kind, task, triggers, anchors and

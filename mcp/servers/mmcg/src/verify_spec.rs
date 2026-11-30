@@ -553,6 +553,7 @@ fn check_symbol_claim(
     if skip_removed_claim(
         &claim.name,
         &spec_symbols::snapshot_scopes(spec, claim),
+        &spec_symbols::touched_file_scopes(spec, &claim.name),
         claim.signature.as_deref(),
         removals,
         errors,
@@ -589,6 +590,7 @@ fn unresolved_finding(name: &str, error: Unresolved) -> Finding {
 fn skip_removed_claim(
     name: &str,
     scopes: &[Scope<'_>],
+    touched: &[Scope<'_>],
     signature: Option<&str>,
     removals: Option<&spec_removals::Plan>,
     errors: &mut Vec<Finding>,
@@ -596,12 +598,12 @@ fn skip_removed_claim(
     let Some(removals) = removals else {
         return false;
     };
-    match removals.accepts_snapshot(name, scopes, signature) {
+    match removals.accepts_snapshot(name, scopes, touched, signature) {
         Ok(accepted) => accepted,
         Err(error) => {
             errors.push(Finding::SnapshotUnresolved {
                 symbol: name.to_string(),
-                reason: format!("baseline_{}", error.reason),
+                reason: spec_symbols::baseline_reason(error.reason),
                 matches: error.matches,
             });
             true
@@ -675,7 +677,7 @@ fn check_frontmatter_touch(
             file: Some(file),
             language,
         };
-        if skip_removed_claim(name, &[scope], sym.signature(), removals, errors) {
+        if skip_removed_claim(name, &[scope], &[], sym.signature(), removals, errors) {
             continue;
         }
         match spec_symbols::resolve(store, name, &[scope]) {

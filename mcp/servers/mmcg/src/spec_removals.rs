@@ -3,7 +3,9 @@
 use crate::diff::{DeclarationChanges, RemovedDeclarations};
 use crate::indexer::{extractor_for_path, parse_baseline_blob};
 use crate::spec::{ParsedSpec, SymbolSpec};
-use crate::spec_symbols::{components, normalize_file, snapshot_scopes, Scope, Unresolved};
+use crate::spec_symbols::{
+    components, normalize_file, snapshot_scopes, touched_file_scopes, Scope, Unresolved,
+};
 use crate::store::{PendingFile, PendingSymbol};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -68,7 +70,10 @@ impl Plan {
         }
         let mut scopes: Vec<_> = acknowledgements.iter().map(ack_scope).collect();
         for claim in &spec.pre_edit_snapshot {
-            let matching = snapshot_scopes(spec, claim);
+            let mut matching = snapshot_scopes(spec, claim);
+            if matching.is_empty() {
+                matching = touched_file_scopes(spec, &claim.name);
+            }
             if matching.is_empty() {
                 scopes.push(Scope {
                     name: &claim.name,
@@ -142,14 +147,24 @@ impl Plan {
         Ok(remaining)
     }
 
+    /// `touched` scopes apply when `scopes` is empty, see
+    /// [`touched_file_scopes`]. A bullet missing from them is no removal.
     pub(crate) fn accepts_snapshot(
         &self,
         name: &str,
         scopes: &[Scope<'_>],
+        touched: &[Scope<'_>],
         signature: Option<&str>,
     ) -> Result<bool, Unresolved> {
         let baseline = self.baseline.as_ref().map_err(Clone::clone)?;
-        let key = baseline.resolve(name, scopes, None)?;
+        let key = if scopes.is_empty() && !touched.is_empty() {
+            match baseline.resolve(name, touched, None) {
+                Err(error) if error.reason == "missing" => return Ok(false),
+                result => result?,
+            }
+        } else {
+            baseline.resolve(name, scopes, None)?
+        };
         if !self.removed.contains(&key) || !self.acknowledged.contains(&key) {
             return Ok(false);
         }
@@ -668,7 +683,76 @@ mod tests {
         .unwrap();
         assert_eq!(plan.errors[0].error.reason, "diff_incomplete");
         assert!(plan.acknowledged.is_empty());
-        assert!(plan.accepts_snapshot("run", &[], None).is_err());
+        assert!(plan.accepts_snapshot("run", &[], &[], None).is_err());
         assert!(!plan.accepts_file_removal("a.py"));
+    }
+
+    #[test]
+    fn snapshot_bullet_without_structured_touch_stays_inside_touched_files() {
+        let directory = repository();
+        let root = directory.path();
+        let lib = b"def keep():\n    return 1\n\n\ndef gone():\n    return 2\n";
+        std::fs::write(root.join("lib.py"), lib).unwrap();
+        std::fs::create_dir(root.join("fixtures")).unwrap();
+        // Any tracked file the parser cannot fully read, unrelated to the task.
+        std::fs::write(root.join("fixtures/other.py"), "def broken(:\n    pass\n").unwrap();
+        git(root, &["add", "."], None);
+        let baseline = commit_index(root);
+        let extractor = extractor_for_path(Path::new("lib.py")).unwrap();
+        let gone = parse_baseline_blob("lib.py", lib, extractor.as_ref())
+            .unwrap()
+            .symbols
+            .iter()
+            .position(|symbol| symbol.name == "gone")
+            .unwrap();
+        let removed = BTreeMap::from([("lib.py".to_string(), vec![gone])]);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let snapshot = "\n## Pre-edit Snapshot\n\n- `gone` — 0 callers; signature `def gone()`\n";
+        for touch in [
+            "  - file: lib.py\n    scope: file\n    reason: delete gone\n",
+            "  - file: lib.py\n    symbols: []\n",
+        ] {
+            let spec = crate::spec::parse_str(
+                "spec.md",
+                &format!(
+                    "---\ntouches:\n{touch}breaking_changes:\n  removed_symbols:\n    - name: gone\n      file: lib.py\n---\n{snapshot}"
+                ),
+            );
+            assert_eq!(spec.pre_edit_snapshot.len(), 1, "{touch}");
+            let claim = &spec.pre_edit_snapshot[0];
+            let plan = Plan::build(&spec, root, &baseline, &removed, deadline, true).unwrap();
+            let errors: Vec<_> = plan.errors.iter().map(|e| e.error.reason).collect();
+            assert!(errors.is_empty(), "{touch}: {errors:?}");
+            assert!(plan.unacknowledged().unwrap().is_empty(), "{touch}");
+            assert!(plan
+                .accepts_snapshot(
+                    &claim.name,
+                    &snapshot_scopes(&spec, claim),
+                    &touched_file_scopes(&spec, &claim.name),
+                    Some("def gone()"),
+                )
+                .unwrap());
+            // A bullet that names no declaration in the touched files is not
+            // an acknowledged removal; the current-index check decides it.
+            assert!(!plan
+                .accepts_snapshot(
+                    "keep_elsewhere",
+                    &[],
+                    &touched_file_scopes(&spec, "keep_elsewhere"),
+                    None
+                )
+                .unwrap());
+        }
+
+        // An acknowledgement without a file still has to prove uniqueness
+        // across every tracked file, so an unreadable file still blocks it.
+        let spec = crate::spec::parse_str(
+            "spec.md",
+            &format!(
+                "---\ntouches:\n  - file: lib.py\n    symbols: [gone]\nbreaking_changes:\n  removed_symbols: [gone]\n---\n{snapshot}"
+            ),
+        );
+        let plan = Plan::build(&spec, root, &baseline, &removed, deadline, true).unwrap();
+        assert_eq!(plan.errors[0].error.reason, "baseline_parse_failed");
     }
 }

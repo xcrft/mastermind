@@ -61,10 +61,33 @@ pub enum WorkflowBlock {
     Outdated,
 }
 
+fn is_fence_line(line: &str) -> bool {
+    let trimmed = line.trim_end();
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+/// First index of `marker` that sits outside a fenced code block.
+fn find_unfenced(text: &str, marker: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut fenced = false;
+    for line in text.split_inclusive('\n') {
+        if is_fence_line(line) {
+            fenced = !fenced;
+        } else if !fenced {
+            if let Some(at) = line.find(marker) {
+                return Some(offset + at);
+            }
+        }
+        offset += line.len();
+    }
+    None
+}
+
 fn block_span(text: &str) -> Result<Option<(usize, usize)>, String> {
-    let begin = text.find(WORKFLOW_BLOCK_BEGIN);
-    let end = text.find(WORKFLOW_BLOCK_END);
-    let duplicate = |marker: &str, at: usize| text[at + marker.len()..].contains(marker);
+    let begin = find_unfenced(text, WORKFLOW_BLOCK_BEGIN);
+    let end = find_unfenced(text, WORKFLOW_BLOCK_END);
+    let duplicate =
+        |marker: &str, at: usize| find_unfenced(&text[at + marker.len()..], marker).is_some();
     match (begin, end) {
         (None, None) => Ok(None),
         (Some(begin), Some(end))
@@ -100,7 +123,7 @@ fn legacy_section_span(text: &str) -> Option<(usize, usize)> {
     let mut fenced = false;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_end();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+        if is_fence_line(line) {
             fenced = !fenced;
         } else if !fenced {
             if start.is_none() && trimmed == WORKFLOW_HEADING {
@@ -259,6 +282,32 @@ mod tests {
         let mixed = "a\nb\r\n";
         let added = with_workflow_block(mixed).unwrap().unwrap();
         assert!(added.starts_with("a\nb\r\n\r\n"), "{added:?}");
+    }
+
+    #[test]
+    fn workflow_markers_inside_fences_are_ignored() {
+        let example = format!(
+            "# Guide\n\nExample:\n```md\n{WORKFLOW_BLOCK_BEGIN}\nold example\n{WORKFLOW_BLOCK_END}\n```\n"
+        );
+        assert_eq!(
+            workflow_block_state(&example).unwrap(),
+            WorkflowBlock::Missing { legacy: false }
+        );
+        let added = with_workflow_block(&example).unwrap().unwrap();
+        assert!(added.starts_with(&example));
+        assert_eq!(
+            workflow_block_state(&added).unwrap(),
+            WorkflowBlock::Current
+        );
+        assert!(added.contains("old example"));
+        assert_eq!(added.matches(WORKFLOW_BLOCK_BEGIN).count(), 2);
+        assert_eq!(with_workflow_block(&added).unwrap(), None);
+
+        let stale = added.replace("Use the lightest mode", "Use an old mode");
+        let refreshed = with_workflow_block(&stale).unwrap().unwrap();
+        assert!(refreshed.contains("old example"));
+        assert!(refreshed.contains("Use the lightest mode"));
+        assert!(!refreshed[example.len()..].contains("Use an old mode"));
     }
 
     #[test]

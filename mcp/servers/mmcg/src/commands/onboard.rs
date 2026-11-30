@@ -82,7 +82,7 @@ pub struct Options {
     dry_run: bool,
     #[arg(long, conflicts_with = "draft_with")]
     pub json: bool,
-    /// Replace scaffold documents, retaining backups. Client customizations remain protected.
+    /// Replace scaffold documents and keep an oldest and a latest backup of each overwritten file under .mastermind/. Client customizations stay protected.
     #[arg(long)]
     force: bool,
     /// Skip this index refresh.

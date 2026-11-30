@@ -57,6 +57,16 @@ only indexes those files in place.
 | Missing, non-regular or non-UTF-8 tracked path | Makes the inventory incomplete, so the index is stale |
 | `mmcg_change_impact` and `mmcg_test_impact` after this check | Also compare every source that differs from the commit the index recorded, as [CLI `impact`](mmcg.md#change-impact-freshness) does. A failure is `{"error": "index_stale"}` in the [cases `impact` lists](mmcg.md#when-index_stale-is-returned), or `{"error": "index_missing"}` for an index that never indexed a repository |
 
+Without `--index`, `serve` uses `.mastermind/mmcg.db` in its working directory
+or `--root`. It creates that file only inside a Git work tree. In a Git work
+tree it migrates and refreshes the index when the index records the same root,
+or records no root and holds no indexed files, history or facts. An index that
+records another root, or holds rows with no root, opens read-only and is never
+written. Outside a Git work tree, `serve` does not create the file. A leftover
+index there is left as it is, and index tools answer `not_a_repository`,
+including when that leftover has an older schema. `mmcg_effort_route` and
+`mmcg_profile` still run.
+
 A custom `--index` opens read-only, and the server never creates, migrates or
 writes it. Refresh it with `mastermind --index PATH index ROOT`. `serve` reads a
 private snapshot taken at start, so after `index` rewrites that file the tools

@@ -3156,6 +3156,10 @@ pub struct Store {
     default_budget: Cell<WorkBudget>,
     managed_root: Option<PathBuf>,
     serve_root: Option<PathBuf>,
+    /// Set when `serve` is given a folder that is not a Git work tree and
+    /// has no index that already records that folder as its root. The server
+    /// still starts, but it does not create `.mastermind/mmcg.db` there.
+    not_a_repository: bool,
     source_read_receipts: crate::source_read::Receipts,
     /// Files re-indexed by the current request because the index came from an
     /// older extractor contract. The MCP layer reports it with the answer.
@@ -3761,6 +3765,64 @@ fn connection_index_root(connection: &Connection) -> SqlResult<Option<String>> {
         .optional()
 }
 
+/// Open `.mastermind` when it is already a real directory. A missing
+/// directory is `None`, so `serve` can skip creating it outside Git.
+fn inspect_managed_index_directory(
+    root: &crate::bounded_fs::RootCapability,
+) -> SqlResult<Option<crate::bounded_fs::RootCapability>> {
+    match crate::bounded_fs::inspect_path_kind_with_capability(
+        root,
+        Path::new(".mastermind"),
+        crate::bounded_fs::ReadControl::default(),
+    ) {
+        Ok(crate::bounded_fs::BoundedPathKind::Directory) => {
+            crate::bounded_fs::RootCapability::open(&root.canonical_root().join(".mastermind"))
+                .map(Some)
+                .map_err(|error| sqlite_bounded_error("open managed index directory", error))
+        }
+        Ok(_) => Err(sqlite_bounded_error(
+            "open managed index directory",
+            crate::bounded_fs::BoundedReadError::NotRegular,
+        )),
+        Err(crate::bounded_fs::BoundedReadError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(sqlite_bounded_error(
+            "inspect managed index directory",
+            error,
+        )),
+    }
+}
+
+/// Rows the indexer refuses to bind to a root. The same rule as
+/// `Indexer::bind_or_validate_index_root`, read before any migration, so a
+/// table an older schema lacks counts as empty.
+fn connection_has_unbound_data(connection: &Connection) -> SqlResult<bool> {
+    for table in ["files", "project_history_fts", "fact_sources"] {
+        let exists = connection
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            let rows: i64 = connection.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get(0),
+            )?;
+            if rows != 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Open the index file beneath `parent` without following links, creating it
 /// when `existing` is `None`, and prove that SQLite holds the file inspected
 /// before, or the one just created. Managed and explicit writable opens share it.
@@ -3853,11 +3915,18 @@ impl Store {
         if selected != expected && selected != requested_expected {
             return Self::open_read_only_for_root(&selected, root.canonical_root());
         }
-        root.ensure_directory(Path::new(".mastermind"))
-            .map_err(|error| sqlite_bounded_error("create managed index directory", error))?;
-        let state =
-            crate::bounded_fs::RootCapability::open(&root.canonical_root().join(".mastermind"))
-                .map_err(|error| sqlite_bounded_error("open managed index directory", error))?;
+        let in_git = crate::git::inside_work_tree(root.canonical_root());
+        let Some(state) = inspect_managed_index_directory(&root)? else {
+            if !in_git {
+                return Self::open_non_repository_serve(root.canonical_root());
+            }
+            root.ensure_directory(Path::new(".mastermind"))
+                .map_err(|error| sqlite_bounded_error("create managed index directory", error))?;
+            let state =
+                crate::bounded_fs::RootCapability::open(&root.canonical_root().join(".mastermind"))
+                    .map_err(|error| sqlite_bounded_error("open managed index directory", error))?;
+            return Self::open_managed_serve_index(root, state, None, expected);
+        };
         let existing_identity =
             crate::bounded_fs::inspect_direct_regular_file_identity_with_capability(
                 &state,
@@ -3865,16 +3934,34 @@ impl Store {
                 crate::bounded_fs::ReadControl::default(),
             )
             .map_err(|error| sqlite_bounded_error("inspect managed index", error))?;
+        if existing_identity.is_none() && !in_git {
+            return Self::open_non_repository_serve(root.canonical_root());
+        }
         let (connection, expected_identity) =
             open_verified_index(&state, &expected, existing_identity, "managed index")?;
         root.verify()
             .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
         if existing_identity.is_some() {
-            let authorized = connection_index_root(&connection)?
-                .and_then(|stored| PathBuf::from(stored).canonicalize().ok())
-                .is_some_and(|stored| stored == root.canonical_root());
+            let stored_root = connection_index_root(&connection)?;
+            let authorized = match stored_root.as_deref() {
+                Some(stored) => PathBuf::from(stored)
+                    .canonicalize()
+                    .is_ok_and(|stored| stored == root.canonical_root()),
+                // A session that stopped before its first index finished
+                // leaves the file with no root. In a Git work tree, indexing
+                // would bind such an empty index to this root, so serving
+                // claims it too, or an older schema in it could never be
+                // migrated.
+                None => in_git && !connection_has_unbound_data(&connection)?,
+            };
             if !authorized {
                 drop(connection);
+                if !in_git && stored_root.is_none() {
+                    // A leftover from an earlier serve, possibly with an
+                    // older schema. Do not open it for queries: a read-only
+                    // open would answer schema_incompatible on every call.
+                    return Self::open_non_repository_serve(root.canonical_root());
+                }
                 let mut store = Self::open_read_only(&expected)?;
                 store.serve_root = Some(root.canonical_root().to_path_buf());
                 return Ok(store);
@@ -3895,6 +3982,44 @@ impl Store {
             .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
         verify_opened_index(&state, &store, expected_identity, "managed index")?;
         Ok(store)
+    }
+
+    fn open_managed_serve_index(
+        root: crate::bounded_fs::RootCapability,
+        state: crate::bounded_fs::RootCapability,
+        existing_identity: Option<crate::bounded_fs::StableFileIdentity>,
+        expected: PathBuf,
+    ) -> SqlResult<Self> {
+        let (connection, expected_identity) =
+            open_verified_index(&state, &expected, existing_identity, "managed index")?;
+        root.verify()
+            .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
+        connection.execute_batch(WRITER_PRAGMAS)?;
+        let mut store = Self::from_connection(
+            connection,
+            expected,
+            None,
+            None,
+            Arc::new(AtomicU8::new(INTERRUPT_NONE)),
+        )?;
+        store.managed_root = Some(root.canonical_root().to_path_buf());
+        store.serve_root = Some(root.canonical_root().to_path_buf());
+        store.init_schema()?;
+        root.verify()
+            .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
+        verify_opened_index(&state, &store, expected_identity, "managed index")?;
+        Ok(store)
+    }
+
+    fn open_non_repository_serve(root: &Path) -> SqlResult<Self> {
+        let mut store = Self::open_ephemeral()?;
+        store.serve_root = Some(root.to_path_buf());
+        store.not_a_repository = true;
+        Ok(store)
+    }
+
+    pub(crate) fn not_a_repository(&self) -> bool {
+        self.not_a_repository
     }
 
     pub fn open(db_path: impl AsRef<Path>) -> SqlResult<Self> {
@@ -4253,6 +4378,7 @@ impl Store {
             default_budget: Cell::new(WorkBudget::from_millis(DEFAULT_SERVE_BUDGET_MS)),
             managed_root: None,
             serve_root: None,
+            not_a_repository: false,
             source_read_receipts: crate::source_read::Receipts::default(),
             extractor_rebuild: Cell::new(None),
         };
@@ -10675,8 +10801,37 @@ mod tests {
     }
 
     #[test]
+    fn managed_serve_open_does_not_create_an_index_outside_a_git_work_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let outside_git = std::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(
+            !outside_git.status.success(),
+            "the fixture must not be in Git"
+        );
+        let expected = root.path().join(".mastermind/mmcg.db");
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        let canonical_root = root.path().canonicalize().unwrap();
+
+        assert!(served.not_a_repository());
+        assert!(served.managed_root().is_none());
+        assert_eq!(served.serve_root(), Some(canonical_root.as_path()));
+        assert!(!root.path().join(".mastermind").exists());
+        assert!(!expected.exists());
+    }
+
+    #[test]
     fn managed_serve_open_authorizes_only_the_repository_index() {
         let root = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success());
         let expected = root.path().join(".mastermind/mmcg.db");
         let managed = Store::open_for_serve(&expected, Some(root.path())).unwrap();
         let canonical_root = root.path().canonicalize().unwrap();
@@ -10716,6 +10871,26 @@ mod tests {
         assert!(served
             .insert_symbol("forbidden", "function", "src/lib.rs", 3, 4, None, None)
             .is_err());
+        drop(served);
+
+        assert_eq!(directory_bytes(&state), before);
+    }
+
+    #[test]
+    fn managed_serve_open_preserves_an_unbound_database_that_holds_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        {
+            let source = Store::open(&expected).unwrap();
+            source.upsert_file("src/lib.rs", 1, 0).unwrap();
+            source.set_meta("schema_version", "8").unwrap();
+        }
+        let before = directory_bytes(&state);
+
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert!(served.managed_root().is_none());
         drop(served);
 
         assert_eq!(directory_bytes(&state), before);

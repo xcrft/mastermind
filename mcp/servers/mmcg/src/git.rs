@@ -292,6 +292,22 @@ fn run_bounded_git(
     run_bounded_git_controlled(repo, args, input, GIT_OUTPUT_LIMIT, None, None)
 }
 
+/// True when `repo` is inside a Git work tree. A missing Git, a failed
+/// command or a directory that is not a work tree is false.
+pub(crate) fn inside_work_tree(repo: &Path) -> bool {
+    match run_bounded_git_controlled(
+        repo,
+        &["rev-parse", "--is-inside-work-tree"],
+        None,
+        64,
+        None,
+        None,
+    ) {
+        Ok(output) => output.success && output.stdout.trim_ascii() == b"true",
+        Err(_) => false,
+    }
+}
+
 pub(crate) fn run_bounded_git_controlled(
     repo: &Path,
     args: &[&str],

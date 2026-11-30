@@ -1268,6 +1268,10 @@ fn handle_tools_call_inner(
         .find(|tool| tool.name == tool_name)
         .ok_or_else(|| ToolCallError::InvalidParams("Unknown tool".into()))?;
 
+    if store.not_a_repository() && !tool_runs_without_a_repository(tool.name) {
+        return tool_result(version, not_a_repository_payload(), true);
+    }
+
     // One outer guard owns the full request lifetime. First dispatch, managed
     // refresh, retry, Git/filesystem work, and result serialization all consume
     // the same absolute deadline; no phase receives a reset duration.
@@ -1495,6 +1499,17 @@ fn schema_incompatible_payload() -> Value {
     json!({
         "code": "schema_incompatible",
         "guidance": "rebuild the managed ROOT/.mastermind/mmcg.db index; custom indexes are never migrated by the MCP server"
+    })
+}
+
+fn tool_runs_without_a_repository(name: &str) -> bool {
+    matches!(name, "mmcg_effort_route" | "mmcg_profile")
+}
+
+fn not_a_repository_payload() -> Value {
+    json!({
+        "code": "not_a_repository",
+        "guidance": "mastermind serve does not create or refresh an index outside a Git work tree. Start it from a repository, or pass --root PATH to one. A leftover .mastermind/mmcg.db in this folder is left as it is."
     })
 }
 
@@ -8080,6 +8095,142 @@ mod checks {
             assert_eq!(unwrap_content(&replaced)["code"], "index_replaced");
         }
         std::fs::remove_dir_all(root).ok();
+    }
+
+    fn folder_outside_git(name: &str) -> tempfile::TempDir {
+        let root = tempfile::Builder::new().prefix(name).tempdir().unwrap();
+        let outside_git = std::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(
+            !outside_git.status.success(),
+            "the fixture must not be in Git"
+        );
+        std::fs::write(root.path().join("a.py"), "def hello():\n    return 1\n").unwrap();
+        root
+    }
+
+    fn served_search(db: &Path, root: &Path) -> Value {
+        let mut store = Store::open_for_serve(db, Some(root)).unwrap();
+        handle_tools_call(
+            ProtocolVersion::Current,
+            &mut store,
+            &json!({ "name": "mmcg_search", "arguments": { "name": "hello" } }),
+        )
+        .unwrap()
+    }
+
+    fn unbound_index_in_git(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let root = folder_outside_git(name);
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success());
+        let db = root.path().join(".mastermind/mmcg.db");
+        drop(Store::open_for_serve(&db, Some(root.path())).unwrap());
+        assert!(Store::open_read_only(&db)
+            .unwrap()
+            .meta_value("index_root")
+            .unwrap()
+            .is_none());
+        (root, db)
+    }
+
+    #[test]
+    fn serve_does_not_create_an_index_outside_a_git_work_tree() {
+        let root = folder_outside_git("serve-nongit-create");
+        let db = root.path().join(".mastermind/mmcg.db");
+
+        let response = served_search(&db, root.path());
+
+        assert_eq!(response["isError"], true, "{response}");
+        assert_eq!(unwrap_content(&response)["code"], "not_a_repository");
+        assert!(!root.path().join(".mastermind").exists());
+    }
+
+    #[test]
+    fn serve_outside_git_does_not_answer_schema_incompatible_for_a_stale_leftover() {
+        let root = folder_outside_git("serve-nongit-stale");
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let db = state.join("mmcg.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '8');",
+            )
+            .unwrap();
+        let before = std::fs::read(&db).unwrap();
+
+        for _ in 0..2 {
+            let response = served_search(&db, root.path());
+            assert_eq!(response["isError"], true, "{response}");
+            assert_eq!(unwrap_content(&response)["code"], "not_a_repository");
+        }
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+
+    #[test]
+    fn serve_outside_git_still_answers_effort_route_and_creates_no_index() {
+        let root = folder_outside_git("serve-nongit-effort");
+        let db = root.path().join(".mastermind/mmcg.db");
+        let mut store = Store::open_for_serve(&db, Some(root.path())).unwrap();
+        let response = handle_tools_call(
+            ProtocolVersion::Current,
+            &mut store,
+            &json!({ "name": "mmcg_effort_route", "arguments": {} }),
+        )
+        .unwrap();
+        assert_eq!(response["isError"], false, "{response}");
+        let payload = unwrap_content(&response);
+        assert_ne!(payload["code"], "not_a_repository", "{payload}");
+        assert!(payload.get("requested_effort").is_some(), "{payload}");
+        assert!(!root.path().join(".mastermind").exists());
+    }
+
+    #[test]
+    fn serve_in_a_git_repo_claims_the_index_an_earlier_session_left_unbound() {
+        let (root, db) = unbound_index_in_git("serve-unbound");
+
+        let response = served_search(&db, root.path());
+
+        assert_eq!(response["isError"], false, "{response}");
+        assert_eq!(unwrap_content(&response)["total"], 1);
+        let canonical_root = root.path().canonicalize().unwrap();
+        assert_eq!(
+            Store::open_read_only(&db)
+                .unwrap()
+                .meta_value("index_root")
+                .unwrap(),
+            canonical_root.to_str().map(str::to_string)
+        );
+    }
+
+    #[test]
+    fn serve_in_a_git_repo_migrates_an_unbound_index_from_an_older_schema() {
+        let (root, db) = unbound_index_in_git("serve-unbound-old");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+
+        for _ in 0..2 {
+            let response = served_search(&db, root.path());
+            assert_eq!(response["isError"], false, "{response}");
+            assert_eq!(unwrap_content(&response)["total"], 1);
+        }
+        assert!(Store::open_read_only(&db)
+            .unwrap()
+            .schema_current()
+            .unwrap());
     }
 
     #[test]

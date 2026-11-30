@@ -710,6 +710,9 @@ class RepositoryDeliveryContractTests(unittest.TestCase):
         self.assertIn(
             "COPY mcp/servers/mmcg/build.rs ./mcp/servers/mmcg/build.rs", dockerfile
         )
+        self.assertIn(
+            "COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/embedded", dockerfile
+        )
         self.assertIsNone(
             re.search(r"^USER\s+", dockerfile, flags=re.MULTILINE),
             "GitHub Docker Actions must use the default root user for GITHUB_WORKSPACE",

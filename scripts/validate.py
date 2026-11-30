@@ -2892,6 +2892,8 @@ def validate_audit_action_security() -> list[Issue]:
             issues.append(Issue(docker_path, "error", "Docker Action must include Cargo's declared benchmark target"))
         if "COPY mcp/servers/mmcg/build.rs ./mcp/servers/mmcg/build.rs" not in docker_text:
             issues.append(Issue(docker_path, "error", "Docker Action must include Cargo's declared build script"))
+        if "COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/embedded" not in docker_text:
+            issues.append(Issue(docker_path, "error", "Docker Action must include the bundled agents the build script embeds"))
         if "COPY --chmod=0755 scripts/audit-action-entrypoint.sh" not in docker_text:
             issues.append(Issue(docker_path, "error", "Docker Action must install an executable entrypoint"))
         if re.search(r"^USER\s+", docker_text, re.MULTILINE):

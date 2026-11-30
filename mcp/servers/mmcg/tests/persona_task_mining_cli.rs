@@ -51,6 +51,12 @@ impl Fixture {
             finalizer_wait: None,
         };
         fs::write(f.root.join("sample.py"), "def sample():\n    return True\n").unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&f.root)
+            .status()
+            .unwrap()
+            .success());
         for client in ["codex", "claude"] {
             test_executable::write_executable(
                 f.bin.join(client),

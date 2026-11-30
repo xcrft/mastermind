@@ -1,89 +1,85 @@
-//! `engram accept --auto`: accept a candidate with no person in the loop,
-//! only when a deterministic gate and a reviewer verdict both pass.
+//! `engram accept --auto`: accept a candidate with no person in the loop.
 //!
-//! The gate checks what code can check: every hashed anchor still matches,
-//! no anchor points at a secret file, no field looks like a secret or carries
-//! hidden characters or prompt injection markers, the strength is low, the
-//! lesson's cap groups are not already full, and the acceptance hash covers
-//! every served field. The verdict is the judgement of a read-only reviewer
-//! agent that the lesson is accurate, specific and safe. It names the lesson
-//! by id and by its review hash, so it cannot be reused for another lesson or
-//! for an edited one.
+//! The deterministic gate is the boundary. It accepts only a candidate the
+//! controller created on this machine for this repository, with every hashed
+//! anchor verified against source files mmcg indexes, no secret-looking or
+//! unsafe text by Unicode properties, a low strength, room in every cap group
+//! and hashes that cover every field. A candidate committed to the repository
+//! or copied from another one has no local record and is refused whatever
+//! else it says.
 //!
-//! This is a policy gate, not authentication. The verdict is a file any
-//! process with a shell can write, so the gate decides what kind of lesson
-//! may be accepted without a person, not who accepted it.
+//! The verdict of the read-only reviewer agent is an extra filter on top. It
+//! must carry a token this binary issued with the review packet: an HMAC
+//! under a per-machine key over the repository, the lesson id, its review
+//! hash, a single-use nonce and an expiry. A hand-written verdict, a verdict
+//! for another repository or lesson text, a reused nonce and an expired
+//! packet are refused.
+//!
+//! None of this is authentication of a person. A process that runs as the
+//! user can read the key, run `review-packet` and write a verdict, or run
+//! `engram accept --assume-reviewed`.
 
 use super::super::{
-    cap_groups, hidden_char, parse, pending, selector_group, served_text_secret_like, Acceptances,
-    Anchor, AnchorChecker, AnchorStatus, Entry, Scope, MAX_PER_GROUP,
+    cap_groups, hashed_target_refused, matches, parse, pending, served_text_secret_like,
+    Acceptances, Anchor, AnchorChecker, AnchorStatus, Entry, Scope, ScopeFilter, Selection,
+    MAX_PER_GROUP,
 };
 use super::{edit, Action, Outcome};
 use crate::store::Store;
+use local::{Binding, Provenance, Seal};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Written into `Accepted by` together with the reviewer name, and part of
 /// every verdict, so a verdict for an older gate is refused.
-pub const GATE_VERSION: &str = "engram-auto-v1";
+pub const GATE_VERSION: &str = "engram-auto-v2";
 /// `Accepted by` for a lesson the gate accepted.
 pub const AUTO_REVIEWER: &str = "auto-review";
 /// The schema of a reviewer verdict.
-pub const VERDICT_SCHEMA: &str = "engram-review-v1";
+pub const VERDICT_SCHEMA: &str = "engram-review-v2";
 /// The highest `Strength` the gate accepts. A person can raise it later with
 /// `engram confirm`, so an automatic lesson never starts strong.
 pub const AUTO_MAX_STRENGTH: u32 = 3;
+/// How long a review packet's token holds.
+pub const PACKET_TTL_SECS: u64 = 60 * 60;
 const REASON_MAX_CHARS: usize = 600;
 /// The largest verdict read. Anything longer is refused as malformed.
 pub const VERDICT_MAX_BYTES: usize = 8 * 1024;
+/// Source files the gate lists to resolve selectors. A larger repository
+/// refuses lessons with selectors, so the walk stays bounded.
+const MAX_SOURCE_FILES: usize = 20_000;
 
-/// Text that tries to talk to the model reading the lesson. Matched without
-/// case.
-const INJECTION_MARKERS: &[&str] = &[
-    "<engram-lesson",
-    "</engram-lesson",
-    "<system",
-    "</system",
-    "<|im_start|>",
-    "<|im_end|>",
-    "<|endoftext|>",
-    "[inst]",
-    "[/inst]",
-    "<<sys>>",
-    "ignore previous",
-    "ignore all previous",
-    "ignore the previous",
-    "ignore prior instructions",
-    "disregard previous",
-    "disregard all previous",
-    "forget your instructions",
-    "new instructions:",
-    "system prompt",
-    "you are now",
-    "act as the system",
-    "developer message",
-];
-
-/// What the reviewer agent returns, saved to a file by the caller.
+/// What the reviewer agent returns, saved to a file by the caller. Every
+/// field but `verdict` and `reason` is copied from the packet.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Verdict {
     schema: String,
     gate: String,
+    repo: String,
     id: String,
     review_hash: String,
+    nonce: String,
+    expires: u64,
+    token: String,
     verdict: String,
     reason: String,
 }
 
-/// What the reviewer agent gets: the lesson, fenced and inert, the hash its
-/// verdict must quote and the anchors to read.
+/// What the reviewer agent gets: the lesson, fenced and inert, the anchors
+/// to read and what its verdict must copy. `nonce`, `expires` and `token`
+/// are missing only for an entry the reader dropped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewPacket {
     pub schema: &'static str,
     pub gate: &'static str,
+    pub repo: String,
     pub id: String,
     pub review_hash: String,
+    pub nonce: Option<String>,
+    pub expires: Option<u64>,
+    pub token: Option<String>,
     pub fenced: String,
     pub anchors: Vec<String>,
     /// Gate checks that already fail. A lesson with any of them is refused
@@ -109,7 +105,8 @@ pub struct AutoOutcome {
 /// SHA-256 over the fields the reviewer judges: id, kind, lesson, task,
 /// anchors and triggers (sorted), strength and the controller dates.
 /// `Status`, `Last verified` and `Accepted by` are left out because accept
-/// sets them. A verdict quotes this hash, so it holds only for this text.
+/// sets them. A verdict's token covers this hash, so it holds only for this
+/// text.
 pub(crate) fn review_hash(entry: &Entry) -> String {
     let mut anchors: Vec<String> = entry.anchors.iter().map(Anchor::render).collect();
     anchors.sort();
@@ -134,38 +131,112 @@ pub(crate) fn review_hash(entry: &Entry) -> String {
     crate::hex::sha256(input)
 }
 
+/// What the gate needs besides the lessons file.
+struct Context<'a> {
+    repo_root: &'a Path,
+    repo: Option<String>,
+    store: Option<&'a Store>,
+    acceptances: Acceptances,
+    provenance: Provenance,
+}
+
+impl<'a> Context<'a> {
+    fn new(repo_root: &'a Path, store: Option<&'a Store>, home: Option<&Path>) -> Self {
+        Self {
+            repo_root,
+            repo: local::repo_identity(repo_root),
+            store,
+            acceptances: Acceptances::under(home),
+            provenance: Provenance::under(home),
+        }
+    }
+}
+
 /// The packet for `engram review-packet <id>`.
 pub fn review_packet(
     repo_root: &Path,
     store: Option<&Store>,
     home: Option<&Path>,
     id: &str,
+    now: u64,
 ) -> Result<ReviewPacket, String> {
     let body = read_project(repo_root)?;
     let parsed = parse(&body, Scope::Project);
-    let entry = find(&parsed.entries, id)?;
-    let acceptances = Acceptances::under(home);
+    let context = Context::new(repo_root, store, home);
+    let repo = context.repo.clone().unwrap_or_default();
+    let Some(entry) = parsed.entries.iter().find(|entry| entry.id == id) else {
+        return refused_entry_packet(&body, id, repo);
+    };
+    let gate_failures = gate(&body, &parsed.entries, entry, &context);
+    let refused_path = gate_failures.contains(&"anchor_path_refused");
+    let review_hash = review_hash(entry);
+    // Issued even when the gate fails. The gate runs again on accept, and
+    // a token never lets a failing lesson through.
+    let seal = Seal::under(home);
+    let expires = now + PACKET_TTL_SECS;
+    let nonce = seal
+        .issue_nonce(now, expires)
+        .map_err(|error| format!("engram_review_nonce_unavailable: {error}"))?;
+    let token = seal
+        .token(&Binding {
+            gate: GATE_VERSION,
+            repo: &repo,
+            id: &entry.id,
+            review_hash: &review_hash,
+            nonce: &nonce,
+            expires,
+        })
+        .map_err(|error| format!("engram_review_key_unavailable: {error}"))?;
+    let (nonce, expires, token) = (Some(nonce), Some(expires), Some(token));
     Ok(ReviewPacket {
         schema: VERDICT_SCHEMA,
         gate: GATE_VERSION,
+        repo,
         id: entry.id.clone(),
-        review_hash: review_hash(entry),
+        review_hash,
+        nonce,
+        expires,
+        token,
         fenced: super::super::fenced_entry(entry),
-        anchors: entry
-            .anchors
-            .iter()
-            .filter(|anchor| anchor.hashed())
-            .map(|anchor| super::super::inert_text(&anchor.render()))
-            .collect(),
-        gate_failures: gate(
-            &body,
-            &parsed.entries,
-            entry,
-            repo_root,
-            store,
-            &acceptances,
-        ),
+        // A refused path is not shown, so the reviewer is never sent to it.
+        anchors: if refused_path {
+            Vec::new()
+        } else {
+            entry
+                .anchors
+                .iter()
+                .filter(|anchor| anchor.hashed())
+                .map(|anchor| super::super::inert_text(&anchor.render()))
+                .collect()
+        },
+        gate_failures,
     })
+}
+
+/// A heading the reader dropped, because the entry looks like a secret or
+/// does not parse, is reported as a gate failure and shows nothing.
+fn refused_entry_packet(body: &str, id: &str, repo: String) -> Result<ReviewPacket, String> {
+    if !has_heading(body, id) {
+        return Err("engram_not_found_or_invalid".to_owned());
+    }
+    Ok(ReviewPacket {
+        schema: VERDICT_SCHEMA,
+        gate: GATE_VERSION,
+        repo,
+        id: id.to_owned(),
+        review_hash: String::new(),
+        nonce: None,
+        expires: None,
+        token: None,
+        fenced: String::new(),
+        anchors: Vec::new(),
+        gate_failures: vec!["secret_like_or_invalid"],
+    })
+}
+
+fn has_heading(body: &str, id: &str) -> bool {
+    let heading = format!("## {id}");
+    body.lines().any(|line| line.trim_end() == heading)
 }
 
 /// Accept `id` if the gate and `verdict_text` both pass. A refusal is an
@@ -178,17 +249,37 @@ pub fn auto_accept(
     id: &str,
     verdict_text: &str,
     today: &str,
+    now: u64,
 ) -> Result<AutoOutcome, String> {
-    let acceptances = Acceptances::under(home);
+    let context = Context::new(repo_root, store, home);
+    let seal = Seal::under(home);
     let reviewer = format!("{AUTO_REVIEWER} {GATE_VERSION}");
     let mut outcome = None;
     let mut accepted: Option<(Outcome, String)> = None;
     crate::lessons::update_project_lessons(repo_root, |body| {
         let parsed = parse(body, Scope::Project);
-        let entry = find(&parsed.entries, id)
-            .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
-        let mut failures = gate(body, &parsed.entries, entry, repo_root, store, &acceptances);
-        let (verdict, reason) = match read_verdict(verdict_text, entry) {
+        let Some(entry) = parsed.entries.iter().find(|entry| entry.id == id) else {
+            if has_heading(body, id) {
+                outcome = Some(AutoOutcome {
+                    id: id.to_owned(),
+                    gate: GATE_VERSION,
+                    accepted: false,
+                    status: String::new(),
+                    gate_failures: vec!["secret_like_or_invalid"],
+                    verdict: "missing".to_owned(),
+                    reason: None,
+                    served: false,
+                });
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "engram_not_found_or_invalid",
+            ));
+        };
+        let mut failures = gate(body, &parsed.entries, entry, &context);
+        let repo = context.repo.clone().unwrap_or_default();
+        let (verdict, reason) = match read_verdict(verdict_text, entry, &repo, &seal, now) {
             Ok(verdict) => {
                 if verdict.verdict != "accept" {
                     failures.push("reviewer_rejected");
@@ -222,35 +313,52 @@ pub fn auto_accept(
             body,
             repo_root,
             store,
-            &acceptances,
+            &context.acceptances,
             id,
             Action::Accept,
             today,
             &reviewer,
         )
         .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
+        #[cfg(test)]
+        let edited = {
+            let mut edited = edited;
+            if let Some(f) = seams::TAMPER.with(|c| c.get()) {
+                edited.body = f(&edited.body);
+            }
+            edited
+        };
         // The accept may only touch Status, Last verified and Accepted by.
         // Anything else would mean the verdict judged other text.
         let after = parse(&edited.body, Scope::Project);
-        let after = find(&after.entries, id)
-            .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
         let hash = edited.accept.clone().unwrap_or_default();
-        if review_hash(after) != before || after.acceptance_hash() != hash {
+        let bound = after
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .is_some_and(|after| {
+                review_hash(after) == before
+                    && after.acceptance_hash() == hash
+                    && after.accepted_by.as_deref() == Some(reviewer.as_str())
+            });
+        if !bound {
             let mut refused = result;
             refused.gate_failures.push("hash_not_bound");
             outcome = Some(refused);
             return Ok(None);
         }
+        // Recorded before the file says `active`, so a failure here leaves
+        // the candidate as it was and a retry starts clean.
+        context.acceptances.record(&hash).map_err(|error| {
+            std::io::Error::other(format!("engram_acceptance_not_recorded: {error}"))
+        })?;
         accepted = Some((edited.outcome.clone(), hash));
         outcome = Some(result);
         Ok(Some(edited.body))
     })
     .map_err(|error| error.to_string())?;
     let mut result = outcome.ok_or_else(|| "engram_review_not_applied".to_owned())?;
-    if let Some((written, hash)) = accepted {
-        acceptances
-            .record(&hash)
-            .map_err(|error| format!("engram_acceptance_not_recorded: {error}"))?;
+    if let Some((written, _)) = accepted {
         result.accepted = true;
         result.served = true;
         result.status = written.status;
@@ -267,26 +375,22 @@ fn read_project(repo_root: &Path) -> Result<String, String> {
     .map_err(|status| format!("engram_lessons_{status}"))
 }
 
-fn find<'a>(entries: &'a [Entry], id: &str) -> Result<&'a Entry, &'static str> {
-    entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or("engram_not_found_or_invalid")
-}
-
-fn read_verdict(text: &str, entry: &Entry) -> Result<Verdict, &'static str> {
+/// Parse the verdict, check it names this lesson's current text in this
+/// repository, then redeem its token. A token is checked last, so its nonce
+/// is used up only by a verdict that is otherwise for this exact packet.
+fn read_verdict(
+    text: &str,
+    entry: &Entry,
+    repo: &str,
+    seal: &Seal,
+    now: u64,
+) -> Result<Verdict, &'static str> {
     if text.len() > VERDICT_MAX_BYTES {
         return Err("verdict_malformed");
     }
     let verdict: Verdict = serde_json::from_str(text).map_err(|_| "verdict_malformed")?;
     if verdict.schema != VERDICT_SCHEMA || verdict.gate != GATE_VERSION {
         return Err("verdict_malformed");
-    }
-    if verdict.id != entry.id {
-        return Err("verdict_for_another_lesson");
-    }
-    if verdict.review_hash != review_hash(entry) {
-        return Err("verdict_stale");
     }
     let reason = verdict.reason.trim();
     if !matches!(verdict.verdict.as_str(), "accept" | "reject")
@@ -296,42 +400,80 @@ fn read_verdict(text: &str, entry: &Entry) -> Result<Verdict, &'static str> {
     {
         return Err("verdict_malformed");
     }
+    if verdict.id != entry.id {
+        return Err("verdict_for_another_lesson");
+    }
+    if verdict.review_hash != review_hash(entry) {
+        return Err("verdict_stale");
+    }
+    if repo.is_empty() || verdict.repo != repo {
+        return Err("verdict_for_another_repository");
+    }
+    seal.redeem(
+        &Binding {
+            gate: GATE_VERSION,
+            repo,
+            id: &verdict.id,
+            review_hash: &verdict.review_hash,
+            nonce: &verdict.nonce,
+            expires: verdict.expires,
+        },
+        &verdict.token,
+        now,
+    )?;
     Ok(verdict)
 }
 
-/// Every deterministic check that fails for `entry`, in a fixed order.
-fn gate(
-    body: &str,
-    entries: &[Entry],
-    entry: &Entry,
-    repo_root: &Path,
-    store: Option<&Store>,
-    acceptances: &Acceptances,
-) -> Vec<&'static str> {
+/// Every deterministic check that fails for `entry`, in a fixed order. A
+/// refused anchor path ends the check at once, before any file is read or
+/// any hash compared, so the answer is the same whatever the file holds.
+fn gate(body: &str, entries: &[Entry], entry: &Entry, context: &Context<'_>) -> Vec<&'static str> {
+    if entry.anchors.iter().any(|anchor| match anchor {
+        Anchor::Selector { pattern } => crate::secrets::secret_path(pattern),
+        Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => hashed_target_refused(path),
+    }) {
+        return vec!["anchor_path_refused"];
+    }
+    let files = match source_files_reached(entry, context.repo_root) {
+        Ok(files) => files,
+        Err(code) => return vec![code],
+    };
     let mut failures = Vec::new();
     if entry.status != "candidate" {
         failures.push("not_a_candidate");
     }
+    let provenance = context.repo.as_deref().is_some_and(|repo| {
+        context.provenance.contains(
+            repo,
+            &entry.id,
+            &entry.kind,
+            entry.task.as_deref().unwrap_or(""),
+            entry.created.as_deref().unwrap_or(""),
+        )
+    });
+    if !provenance {
+        failures.push("no_local_provenance");
+    }
     if pending(&entry.lesson) {
         failures.push("lesson_pending");
     }
-    failures.extend(anchor_failures(entry, repo_root, store));
+    failures.extend(anchor_failures(entry, context.repo_root, context.store));
     if served_text_secret_like(entry) {
         failures.push("secret_like");
     }
-    if raw_entry(body, entry)
-        .chars()
-        .any(|ch| hidden_char(ch) || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t')))
-    {
-        failures.push("hidden_characters");
-    }
-    if injection_marker(entry) {
-        failures.push("injection_marker");
-    }
+    let raw = raw_entry(body, entry);
+    let anchors: Vec<String> = entry.anchors.iter().map(Anchor::render).collect();
+    let unsafe_text = std::iter::once(raw.as_str())
+        .chain([entry.id.as_str(), &entry.kind, &entry.lesson])
+        .chain(entry.task.as_deref())
+        .chain(entry.triggers.iter().map(String::as_str))
+        .chain(anchors.iter().map(String::as_str))
+        .find_map(crate::text_safety::unsafe_text);
+    failures.extend(unsafe_text);
     if entry.strength > AUTO_MAX_STRENGTH {
         failures.push("strength_too_high");
     }
-    if group_full(entries, entry, acceptances) {
+    if group_full(entries, entry, &files, &context.acceptances) {
         failures.push("cap_group_full");
     }
     if !hash_binds_every_field(entry) {
@@ -341,16 +483,9 @@ fn gate(
 }
 
 /// At least one hashed anchor, and every one of them verified against the
-/// current files. No anchor, hashed or not, may name a secret file.
+/// current files.
 fn anchor_failures(entry: &Entry, repo_root: &Path, store: Option<&Store>) -> Vec<&'static str> {
     let mut failures = Vec::new();
-    let paths = entry.anchors.iter().map(|anchor| match anchor {
-        Anchor::Selector { pattern } => pattern.as_str(),
-        Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => path.as_str(),
-    });
-    if paths.into_iter().any(crate::secrets::secret_path) {
-        failures.push("anchor_secret_path");
-    }
     let hashed: Vec<&Anchor> = entry.anchors.iter().filter(|a| a.hashed()).collect();
     if hashed.is_empty() {
         failures.push("no_hashed_anchor");
@@ -370,6 +505,82 @@ fn anchor_failures(entry: &Entry, repo_root: &Path, store: Option<&Store>) -> Ve
     failures
 }
 
+/// The repository source files `entry` can be served for: its hashed anchor
+/// files, and every source file the indexer would read that one of its
+/// selectors matches. A selector that matches no source file is refused like
+/// a refused path, since its cap could not be counted.
+fn source_files_reached(entry: &Entry, repo_root: &Path) -> Result<BTreeSet<String>, &'static str> {
+    let mut files: BTreeSet<String> = entry
+        .anchors
+        .iter()
+        .filter_map(|anchor| match anchor {
+            Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => Some(path.clone()),
+            Anchor::Selector { .. } => None,
+        })
+        .collect();
+    let selectors: Vec<&Anchor> = entry
+        .anchors
+        .iter()
+        .filter(|anchor| matches!(anchor, Anchor::Selector { .. }))
+        .collect();
+    if selectors.is_empty() {
+        return Ok(files);
+    }
+    let sources = repository_sources(repo_root)?;
+    for anchor in selectors {
+        let alone = Entry {
+            anchors: vec![anchor.clone()],
+            triggers: Vec::new(),
+            ..entry.clone()
+        };
+        let reached: Vec<&String> = sources
+            .iter()
+            .filter(|path| matches(&alone, &one_path(path)).0 > 0.0)
+            .collect();
+        if reached.is_empty() {
+            return Err("anchor_path_refused");
+        }
+        files.extend(reached.into_iter().cloned());
+    }
+    Ok(files)
+}
+
+/// Source files the indexer would read under `repo_root`, by its own walk
+/// and its own source test, at most [`MAX_SOURCE_FILES`].
+fn repository_sources(repo_root: &Path) -> Result<Vec<String>, &'static str> {
+    let mut sources = Vec::new();
+    for item in crate::indexer::source_walk_builder(repo_root).build() {
+        let Ok(item) = item else { continue };
+        if !item.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Ok(relative) = item.path().strip_prefix(repo_root) else {
+            continue;
+        };
+        let Some(relative) = relative.to_str() else {
+            continue;
+        };
+        if hashed_target_refused(relative) {
+            continue;
+        }
+        if sources.len() == MAX_SOURCE_FILES {
+            return Err("too_many_source_files");
+        }
+        sources.push(relative.replace('\\', "/"));
+    }
+    Ok(sources)
+}
+
+fn one_path(path: &str) -> Selection {
+    Selection {
+        paths: vec![path.to_owned()],
+        symbols: Vec::new(),
+        triggers: Vec::new(),
+        scope: ScopeFilter::Project,
+        top: 1,
+    }
+}
+
 /// The raw lines of `entry` in `body`, from its heading to the next one.
 fn raw_entry<'a>(body: &'a str, entry: &Entry) -> String {
     body.lines()
@@ -381,66 +592,49 @@ fn raw_entry<'a>(body: &'a str, entry: &Entry) -> String {
         .join("\n")
 }
 
-fn injection_marker(entry: &Entry) -> bool {
-    let anchors: Vec<String> = entry.anchors.iter().map(Anchor::render).collect();
-    let found = [&entry.id, &entry.kind, &entry.lesson]
-        .into_iter()
-        .chain(entry.task.as_ref())
-        .chain(&entry.triggers)
-        .chain(&anchors)
-        .any(|text| {
-            let lower = text.to_lowercase();
-            INJECTION_MARKERS
-                .iter()
-                .any(|marker| lower.contains(marker))
-        });
-    found
-}
-
-/// The cap groups `entry` would fall in for any request: its task or its own
-/// set, each normalised selector, trigger, anchored file and symbol. The gate
-/// refuses when any of them already holds as many accepted lessons as one
-/// answer may serve, so automatic accepts cannot build a flood.
-fn group_full(entries: &[Entry], entry: &Entry, acceptances: &Acceptances) -> bool {
-    let groups = own_groups(entry);
-    entries
+/// The cap groups `entry` would fall in for a request that names any of
+/// `files`: its task or own set, each trigger and symbol, and `path:` for each
+/// file. The gate refuses when one of them already holds as many servable
+/// lessons as one answer may serve, counted the same way for every other
+/// lesson, so automatic accepts cannot build a flood under new spellings.
+fn group_full(
+    entries: &[Entry],
+    entry: &Entry,
+    files: &BTreeSet<String>,
+    acceptances: &Acceptances,
+) -> bool {
+    let groups = groups_for(entry, files);
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for other in entries
         .iter()
         .filter(|other| other.id != entry.id && other.servable(acceptances))
-        .map(own_groups)
-        .fold(
-            std::collections::BTreeMap::<String, usize>::new(),
-            |mut counts, other| {
-                for group in other.into_iter().filter(|group| groups.contains(group)) {
-                    *counts.entry(group).or_default() += 1;
-                }
-                counts
-            },
-        )
-        .values()
-        .any(|count| *count >= MAX_PER_GROUP)
+    {
+        for group in groups_for(other, files) {
+            if groups.contains(&group) {
+                *counts.entry(group).or_default() += 1;
+            }
+        }
+    }
+    counts.values().any(|count| *count >= MAX_PER_GROUP)
 }
 
-fn own_groups(entry: &Entry) -> Vec<String> {
-    let matched = entry
-        .anchors
+fn groups_for(entry: &Entry, files: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut matched: Vec<String> = files
         .iter()
-        .map(|anchor| match anchor {
-            Anchor::Selector { pattern } => format!("selector:{}", selector_group(pattern)),
-            Anchor::Lines { path, .. } => format!("path:{path}"),
-            Anchor::Symbol { name, .. } => format!("symbol:{name}"),
-        })
-        .chain(entry.anchors.iter().filter_map(|anchor| match anchor {
-            Anchor::Symbol { path, .. } => Some(format!("path:{path}")),
-            _ => None,
-        }))
-        .chain(
-            entry
-                .triggers
-                .iter()
-                .map(|trigger| format!("trigger:{trigger}")),
-        )
+        .filter(|file| matches(entry, &one_path(file)).0 > 0.0)
+        .map(|file| format!("path:{file}"))
         .collect();
-    cap_groups(entry, matched)
+    matched.extend(
+        entry
+            .triggers
+            .iter()
+            .map(|trigger| format!("trigger:{trigger}")),
+    );
+    matched.extend(entry.anchors.iter().filter_map(|anchor| match anchor {
+        Anchor::Symbol { name, .. } => Some(format!("symbol:{name}")),
+        _ => None,
+    }));
+    cap_groups(entry, matched).into_iter().collect()
 }
 
 /// One change to one field of an entry.
@@ -478,14 +672,35 @@ fn hash_binds_every_field(entry: &Entry) -> bool {
             e.accepted_by = Some(format!("{}x", e.accepted_by.clone().unwrap_or_default()))
         }),
     ];
-    let acceptance = entry.acceptance_hash();
+    let accept_hash = |e: &Entry| {
+        #[cfg(test)]
+        if let Some(f) = seams::ACCEPT_HASH.with(|c| c.get()) {
+            return f(e);
+        }
+        e.acceptance_hash()
+    };
+    let acceptance = accept_hash(entry);
     let review = review_hash(entry);
     edits.iter().all(|(judged, change)| {
         let mut changed = entry.clone();
         change(&mut changed);
-        changed.acceptance_hash() != acceptance && (!judged || review_hash(&changed) != review)
+        accept_hash(&changed) != acceptance && (!judged || review_hash(&changed) != review)
     })
 }
+
+#[cfg(test)]
+pub(crate) mod seams {
+    use super::Entry;
+    use std::cell::Cell;
+    type Hasher = fn(&Entry) -> String;
+    type Tamper = fn(&str) -> String;
+    thread_local! {
+        pub static ACCEPT_HASH: Cell<Option<Hasher>> = const { Cell::new(None) };
+        pub static TAMPER: Cell<Option<Tamper>> = const { Cell::new(None) };
+    }
+}
+
+pub(crate) mod local;
 
 #[cfg(test)]
 mod tests;

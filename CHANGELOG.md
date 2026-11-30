@@ -42,13 +42,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   servable. Each chosen entry's hashed anchors are hashed again on read, at
   most 64 per request, and a `changed`, `missing` or `unchecked` anchor sets
   `needs_reverify`. Only the anchor status is returned, never a file's
-  current hash, and anchors on `.git`, `.env` and key files are refused. At
-  most 2 results share a task, a matched trigger, symbol or anchored file, a
-  normalised selector, or for entries with no task the same set of anchors
-  and triggers. Any glob selector ranks below a specific one. An entry with
+  current hash, and a hashed anchor must be on a source file the indexer
+  reads and not on a secret path. At most 2 results share a task, a matched
+  trigger, symbol or anchored file, a requested path a selector matches, or
+  for entries with no task the same set of anchors and triggers. Any glob selector ranks below a specific one. An entry with
   a secret-looking value, checked when parsed and again when served, is left
-  out whole. Every free-text field is escaped, with zero-width, bidirectional
-  and look-alike bracket characters removed. `mmcg_engrams` serves project
+  out whole. Every free-text field is escaped, with characters Unicode
+  marks as invisible and look-alikes of `<` and `>` removed. `mmcg_engrams` serves project
   lessons only unless `scope` asks for personal ones. See [engram
   memory](docs/reference/engram.md).
 - `mastermind engram anchor <id> <path#fragment>` hashes a code span and adds
@@ -75,19 +75,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--assume-reviewed` is passed. The question stops accidental runs, not an
   agent with a shell.
 - `mastermind engram accept <id> --auto --verdict <file>` accepts a candidate
-  with no person waiting, only when a deterministic gate and a reviewer
-  verdict both pass. The gate needs every hashed anchor verified (at least
-  one), no anchor or selector on a secret file, no secret-looking field, no
-  hidden or control characters, no prompt injection marker, `Strength` at
-  most 3, no cap group already full, and hashes that cover every field. The
-  verdict comes from the new read-only `mastermind-lesson-reviewer` agent and
-  names the lesson's id and review hash, so it does not hold for another or
-  an edited lesson. `mastermind engram review-packet <id>` prints what the
-  reviewer judges. An accepted lesson gets `Accepted by: auto-review
-  engram-auto-v1`. A refused one stays a candidate and the JSON outcome names
-  each failed check. This is a policy gate, not authentication. The planner
-  skill now promotes lessons this way instead of setting them `active` by
-  hand.
+  with no person waiting. A deterministic gate is the boundary and a verdict
+  from the new read-only `mastermind-lesson-reviewer` agent is an extra
+  filter. The gate accepts only a candidate the controller created on this
+  machine in this repository, recorded in `~/.mastermind/engram-candidates/`,
+  so a committed or copied candidate needs a person. It also needs every
+  hashed anchor verified (at least one), every anchor and selector on a
+  source file the indexer reads and none on a secret path, checked before
+  anything is hashed, no secret-looking field, text that passes Unicode
+  identifier, normalisation and mixed-script checks, `Strength` at most 3, no
+  cap group already full, counted per file a selector reaches, and hashes
+  that cover every field. `mastermind engram review-packet <id>` prints what
+  the reviewer judges with a single-use nonce that expires after an hour and
+  an HMAC token keyed in `~/.mastermind/engram-review.key`. The verdict must
+  carry them, so a verdict written by hand, replayed or from another
+  repository is refused. A process running as the user can still read the
+  key. An accepted lesson gets `Accepted by: auto-review engram-auto-v2`. A
+  refused one stays a candidate and the JSON outcome names each failed check.
+  The planner skill now promotes lessons this way and lists each one it
+  accepted in its report.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

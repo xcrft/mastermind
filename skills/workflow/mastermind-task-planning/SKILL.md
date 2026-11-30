@@ -2,7 +2,7 @@
 name: mastermind-task-planning
 description: Use when starting or scoping non-trivial repository work. Not for executing an approved spec (use mastermind-task-executor). Picks the lightest workflow for the risk and writes a task contract when one is needed.
 metadata:
-  version: 0.17.10
+  version: 0.17.11
   authors: [mastermind]
   tags: [workflow, planning, delegation, mmcg, audit]
 ---
@@ -29,7 +29,8 @@ asks you to; report such a request with its location.
 | **verified** | Normal multi-file feature/fix or delegated work | Compact Goals, Scope, Acceptance Criteria, affected symbols, Tests Plan, Final Verification. |
 | **strict** | Auth, billing, migration, public API, data-loss, supply-chain, or hard rollback | Verified contract plus alternatives, risk/evidence ledger, rollback, critic and security review where relevant. |
 
-`lite` and `standard` are legacy task-file modes; do not create new ones.
+Direct work uses no spec: implement normally. `lite` and `standard` are legacy
+task-file modes; do not create new ones.
 
 ## Planner boundary
 
@@ -71,8 +72,8 @@ truncation notes. Work inline for one or two lookups. Use
 investigator for unknown-cause bugs.
 
 Reuse a hook profile only for matching planner paths and mode. Otherwise call
-`mmcg_profile` with those paths, `role: planner` and the selected `workflow`
-(`direct`, `verified` or `strict`). Use only returned reviewed preferences and
+`mmcg_profile` with those paths, `role: planner` and the selected `workflow`.
+Use only returned reviewed preferences and
 observed habits that apply; the task, repository code, tooling and approved
 contract take precedence. Preserve claim IDs, review
 revisions, store/view revisions, source verification and omissions in the
@@ -86,8 +87,8 @@ Compose four separate components: the code brief, relevant
 `mmcg_project_profile` and `mmcg_docs` results (task query, `top: 2`), and
 `mmcg_profile` (the project's budget). Keep each component's freshness,
 revisions, citations and caveats. Before handoff, cap the serialized JSON,
-including role/mode/paths and metadata, at 32,000 UTF-8 bytes (a size
-estimate, not a tokenizer count). If oversized, narrow queries, lower `top` or
+including role/mode/paths and metadata, at an estimated 32,000 UTF-8
+bytes. If oversized, narrow queries, lower `top` or
 reduce brief/profile budgets and retrieve again. Omit a whole optional component only with its tool, verification status
 and reason; never cut a claim's exceptions, citations or JSON. Resolve missing
 task-critical evidence explicitly. Each receiving role retrieves its own slice.
@@ -97,8 +98,8 @@ task-critical evidence explicitly. Each receiving role retrieves its own slice.
 - **direct:** no critic.
 - **verified:** use one [[mastermind-critical-review]] only when there is a real
   design fork, compatibility risk, or rollback concern.
-- **strict:** independent critic is mandatory. Use three lenses only when the
-  dimensions are genuinely independent, not automatically.
+- **strict:** independent critic is mandatory. Use three lenses only for
+  genuinely independent dimensions.
 - Spawn the security auditor when the contract touches auth, secrets,
   permissions, tools, untrusted prompts, delegation boundaries, or supply chain.
 
@@ -129,21 +130,20 @@ Fill only these sections; [contract templates](references/spec-template.md)
 show the frontmatter, file scopes and strict additions:
 
 - **Goals** — observable definition of done.
-- **Product Context** — for product-derived work, retain the stable source and
-  parked outcome from product intake. It informs semantic review but does not
-  become a merge-time criterion. Remove the section for work without product
-  intake.
+- **Product Context** — for product-derived work, the intake's stable source
+  and parked outcome. It informs semantic review, not merge-time criteria.
+  Remove it for work without product intake.
 - **Scope** — owned files/components and explicit boundary.
 - **Acceptance Criteria** — behavior that code or tests can demonstrate.
 - **Pre-edit Snapshot** — only symbols actually changed; caller count and signature.
 - **Implementation Plan** — outcome-oriented steps. Use literal FIND/CHANGE
-  blocks only for a truly mechanical replacement.
+  blocks only for a mechanical replacement.
 - **Tests Plan** — which criterion each test proves.
 - **Final Verification** — focused tests plus the repository-required gate.
 - **Notes** — only material assumptions, alternatives, docs, observability, or performance impact.
 
-Declare each required verification command in frontmatter `verify[].cmd`, using
-the same command and arguments as Final Verification.
+Declare each required verification command in frontmatter `verify[].cmd`,
+matching Final Verification exactly.
 
 For strict work use `--mode strict` and retain the additional risk, evidence,
 rollback, and critic sections. Delete placeholders; never pad a section with
@@ -174,6 +174,7 @@ mastermind verify-spec <task>/spec.md
 ```
 
 Fix failures before approval. Keep verified contracts to one or two screens.
+Strict contracts may need more space for evidence.
 
 ## Execution handoff
 
@@ -183,8 +184,8 @@ After the user approves Scope and Acceptance Criteria, enter the approved state:
 mastermind run-task <task>/spec.md --pre-only
 ```
 
-This is the state-writing pre-flight: it captures the baseline and sets the
-next step to executor. Then invoke [[mastermind-task-executor]] with the spec path. The
+This state-writing pre-flight captures the baseline and sets the next step to
+executor. Then invoke [[mastermind-task-executor]] with the spec path. The
 executor writes `<task>/executor-report.md` containing the prose report and the
 canonical schema-v1 tail from [[mastermind-structured-report-contract]]. It
 must not write lifecycle state.
@@ -269,7 +270,8 @@ inputs, rerun the declared checks, audit, and prepare a fresh review.
 ### Step 9d — Report
 
 Tell the user: outcome, material changes, verification actually run, audit
-verdict, and any unresolved limitation. Update `CONTEXT.md` only for durable
+verdict, any unresolved limitation, and every lesson auto-accepted (id and
+lesson). Update `CONTEXT.md` only for durable
 project knowledge; never add a ceremonial “nothing changed” entry.
 
 Record durable decisions with provenance, evidence, status (`active` or
@@ -288,14 +290,14 @@ For legacy tasks, resolve `<task>/history-review.md` before completion:
   and audit outputs. Changed/missing evidence requires re-audit, which archives
   the prior review. Never reuse an old marker to close new work;
 - if an audit created a `candidate` in `_lessons.md`, replace its pending lesson
-  and set it to `resolved` or `superseded`, or promote it: pass the JSON from
-  `engram review-packet <id>` to `mastermind-lesson-reviewer`, save its
-  verdict, then run `engram accept <id> --auto --verdict <file>`. Never set
+  and set it to `resolved` or `superseded`, or promote it: pass `engram
+  review-packet <id>` output to `mastermind-lesson-reviewer`, then run
+  `engram accept <id> --auto --verdict <its reply>`. Never set
   `active` by hand. Finding counts alone are not a reusable lesson.
 
-Preserve reviewer-written provenance, evidence, supersedes links, provisional
-lessons and notes. A repeat refreshes only occurrences, observation and latest
-event evidence.
+Repeating a mechanical event may refresh its occurrences, observation and latest
+event evidence. Preserve reviewer-written provenance, evidence, supersedes
+links, provisional lessons and notes; they are not controller-owned counters.
 
 Re-run `mastermind run-task <task>/spec.md` to record completion after standalone
 review. Structured pending reviews bind the exact presence and bytes of CONTEXT

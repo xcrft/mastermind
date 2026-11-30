@@ -90,6 +90,15 @@ pub fn review(
             &name,
         )
         .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
+        // Recorded before the file is written, so a failure leaves the file
+        // as it was and a retry starts clean. A hash recorded for a write
+        // that then fails names text that is not in the file and serves
+        // nothing.
+        if let Some(hash) = &result.accept {
+            acceptances.record(hash).map_err(|error| {
+                std::io::Error::other(format!("engram_acceptance_not_recorded: {error}"))
+            })?;
+        }
         let edited = result.body.clone();
         outcome = Some(result);
         Ok(Some(edited))
@@ -98,9 +107,6 @@ pub fn review(
     let edit = outcome.ok_or_else(|| "engram_review_not_applied".to_owned())?;
     let mut result = edit.outcome;
     if let Some(hash) = edit.accept {
-        acceptances
-            .record(&hash)
-            .map_err(|error| format!("engram_acceptance_not_recorded: {error}"))?;
         // A confirm on the same day at full strength leaves the hash as it
         // was, so the old hash is forgotten only when it differs.
         if let Some(previous) = edit.previous.filter(|previous| *previous != hash) {
@@ -123,8 +129,9 @@ pub struct AnchorOutcome {
 }
 
 /// Hash `target` in the current files and add it to the `Anchors` of the
-/// project entry `id`. `.git`, `.env*`, key files and other secret paths are
-/// refused, so this can't be used to learn the hash of their lines.
+/// project entry `id`. Only source files the indexer reads, and no secret
+/// path, can be anchored, so this can't be used to learn the hash of lines
+/// in a credentials file.
 pub fn add_anchor(
     repo_root: &Path,
     store: Option<&Store>,

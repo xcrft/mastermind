@@ -441,7 +441,7 @@ impl AnchorError {
     pub fn code(self) -> &'static str {
         match self {
             Self::Path => "engram_anchor_path_invalid",
-            Self::SecretPath => "engram_anchor_path_secret",
+            Self::SecretPath => "engram_anchor_path_refused",
             Self::Fragment => "engram_anchor_fragment_invalid",
             Self::Hash => "engram_anchor_hash_invalid",
             Self::Pattern => "engram_anchor_pattern_invalid",
@@ -470,11 +470,21 @@ pub(crate) fn parse_anchor(raw: &str) -> Result<Anchor, AnchorError> {
     })
 }
 
+/// Whether a hashed anchor may not point at `path`: a secret path as the
+/// engram reader defines it, or any file the indexer would not read as
+/// source. A hash is only ever taken of code mmcg already indexes, so a
+/// lesson cannot use an anchor to test guesses against a credentials file,
+/// whatever its name. Selectors are never hashed and are not affected.
+pub(crate) fn hashed_target_refused(path: &str) -> bool {
+    crate::secrets::secret_path(path)
+        || crate::indexer::extractor_for_path(Path::new(path)).is_none()
+}
+
 /// Parse `path#L10-L24`, `path#L10` or `path#name` without a hash.
 pub fn parse_target(raw: &str) -> Result<AnchorTarget, AnchorError> {
     let (path, fragment) = raw.trim().split_once('#').ok_or(AnchorError::Fragment)?;
     let path = repository_path(path).ok_or(AnchorError::Path)?;
-    if crate::secrets::secret_path(&path) {
+    if hashed_target_refused(&path) {
         return Err(AnchorError::SecretPath);
     }
     if let Some(lines) = line_range(fragment) {
@@ -666,7 +676,7 @@ impl<'a> AnchorChecker<'a> {
         target: &AnchorTarget,
     ) -> Result<Vec<String>, AnchorStatus> {
         let (AnchorTarget::Lines { path, .. } | AnchorTarget::Symbol { path, .. }) = target;
-        if crate::secrets::secret_path(path) {
+        if hashed_target_refused(path) {
             return Err(AnchorStatus::Unchecked);
         }
         match target {
@@ -945,8 +955,9 @@ fn selector_group(pattern: &str) -> String {
 }
 
 /// Match weight, the reasons in a stable order and the cap groups of what
-/// matched: each trigger, symbol, anchored file and selector group. A broad selector weighs a quarter of a specific one.
-fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<String>) {
+/// matched: each trigger, symbol, and requested path an anchor or selector
+/// reached. A broad selector weighs a quarter of a specific one.
+pub(crate) fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<String>) {
     if selection.is_empty() {
         return (1.0, Vec::new(), Vec::new());
     }
@@ -1017,11 +1028,10 @@ fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<Strin
                 broad = true;
             }
             reasons.push(format!("selector:{path}"));
-            groups.extend(
-                matched
-                    .into_iter()
-                    .map(|pattern| format!("selector:{}", selector_group(pattern))),
-            );
+            // Keyed on the path the request named, which a selection only
+            // accepts in normalised form, never on how a selector is spelled.
+            // Any number of spellings that reach one file share its cap.
+            groups.insert(format!("path:{path}"));
         }
     }
     // A broad selector such as `**` matches every path, so it counts once
@@ -1383,7 +1393,7 @@ fn served_text_secret_like(entry: &Entry) -> bool {
             crate::secrets::secret_like(&anchor.render())
                 || match anchor {
                     Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => {
-                        crate::secrets::secret_path(path)
+                        hashed_target_refused(path)
                     }
                     Anchor::Selector { .. } => false,
                 }
@@ -1493,6 +1503,19 @@ pub fn default_home() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
+/// The home the lessons writer records candidates under. Unit tests that
+/// set no home record nothing, so they never write to the real one.
+pub(crate) fn controller_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_HOME.with(|home| home.borrow().clone())
+    }
+    #[cfg(not(test))]
+    {
+        std::env::home_dir()
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
@@ -1561,10 +1584,11 @@ pub(crate) fn accept_all_for_tests(text: &str, home: &Path) {
     }
 }
 
-/// Text made inert for a prompt. `&`, `<`, `>` and `"` are escaped, control
-/// characters become spaces, and characters that could hide or fake markup
-/// are dropped: zero-width characters, bidirectional controls, invisible tag
-/// characters and lookalike angle brackets such as `＜` and `〈`.
+/// Text made inert for a prompt. `&`, `<`, `>` and `"` are escaped, controls
+/// and line or paragraph separators become spaces, and characters that could
+/// hide or fake markup are dropped: every invisible character by its Unicode
+/// properties, and every character UTS #39 lists as confusable with `<` or
+/// `>`, such as `＜` and `‹`. See [`crate::text_safety`].
 pub(crate) fn inert_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -1574,7 +1598,7 @@ pub(crate) fn inert_text(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             ch if hidden_char(ch) => {}
-            ch if ch.is_control() => out.push(' '),
+            ch if ch.is_control() || crate::text_safety::line_breaking(ch) => out.push(' '),
             ch => out.push(ch),
         }
     }
@@ -1584,29 +1608,7 @@ pub(crate) fn inert_text(text: &str) -> String {
 /// A character [`inert_text`] drops because it could hide text or fake
 /// markup.
 pub(crate) fn hidden_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{061C}'
-            | '\u{00AD}'
-            | '\u{FEFF}'
-            | '\u{E0000}'..='\u{E007F}'
-            | '\u{FF1C}'
-            | '\u{FF1E}'
-            | '\u{FE64}'
-            | '\u{FE65}'
-            | '\u{2039}'
-            | '\u{203A}'
-            | '\u{2329}'
-            | '\u{232A}'
-            | '\u{27E8}'
-            | '\u{27E9}'
-            | '\u{3008}'
-            | '\u{3009}'
-            | '\u{276C}'..='\u{2771}'
-    )
+    crate::text_safety::invisible(ch) || crate::text_safety::markup_lookalike(ch)
 }
 
 /// An entry as inert data for a prompt: kind, task, triggers, anchors and

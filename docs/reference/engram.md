@@ -87,15 +87,17 @@ range.
 Each hashed anchor gets one status on read. Only the status leaves mmcg. The
 current hash of a file is never part of an answer.
 
-A hashed anchor may not point at a secret file: any path segment `.git`, a
-`.env` file in any spelling (`.env`, `.envrc`, `.env.production`,
-`prod.env`), a `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore` or `.kdbx`
-file, an SSH key such as `id_rsa` or `id_ed25519`, the secret files the
-permission lint knows (such as `.npmrc` and `.ssh`), or a path that itself
-looks like a secret. Otherwise the anchor status would confirm or refute a
-guess at one line of the file. `engram anchor` refuses such a target with
-`engram_anchor_path_secret`, an entry that carries one is invalid as a whole
-and never served or accepted, and the anchor checker never opens such a file.
+A hashed anchor may only point at a source file the indexer reads, judged by
+its file extension, and never at a secret path. The secret paths are the ones
+mmcg already refuses to read: any path segment `.git`, a `.env` file in any
+spelling, key and keystore files, SSH keys, the secret files the permission
+lint knows, and a path that itself looks like a secret. A credentials file
+such as `secrets.yml`, `.pgpass`, `terraform.tfstate` or `token.txt` is not a
+source file, so it is refused without a list of its own. Otherwise the anchor
+status would confirm or refute a guess at one line of the file. `engram
+anchor` refuses such a target with `engram_anchor_path_refused`, an entry that
+carries one is invalid as a whole and never served or accepted, and the
+anchor checker never opens such a file.
 
 | Status | Meaning | Effect on the entry |
 |---|---|---|
@@ -130,8 +132,9 @@ The acceptance hash is SHA-256 over the entry's id, `Status`, `Kind`,
 A project entry is served only when it is `active` and its current hash is in
 the local store. An entry typed as `active` by hand, an entry committed as
 `active` by someone else, and an accepted entry with any of those fields
-edited later are all counted in `unaccepted` and not served until a person on
-this machine runs `engram accept` on it. `engram confirm` changes `Strength`
+edited later are all counted in `unaccepted` and not served until it is
+accepted on this machine, by a person with `engram accept` or by the gate in
+[automatic acceptance](#automatic-acceptance). `engram confirm` changes `Strength`
 and `Last verified`, so it records the new hash and forgets the old one.
 Fields the hash does not name, such as `Provenance` and `Evidence`, can change
 without breaking the acceptance. Personal entries need no acceptance.
@@ -288,9 +291,9 @@ mastermind engram confirm lesson-9c5e96a079fd6592
 
 | Command | Needs | Changes |
 |---|---|---|
-| `engram anchor <id> <path#fragment>` | A `candidate` or `active` entry with fewer than the maximum anchors, and a target that is not a secret file | Adds the hashed anchor to `Anchors`. Prints the target and status, not the hash |
-| `engram review-packet <id>` | A project entry | Nothing. Prints the JSON packet a reviewer agent judges, with the review hash and any gate checks that already fail |
-| `engram accept <id> --auto --verdict <file>` | A `candidate` that passes every gate check, and an `accept` verdict for its review hash | `Status: active`, `Last verified` today, `Accepted by: auto-review engram-auto-v1`, and the hash in the local store. Prints the outcome as JSON and exits 1 when refused |
+| `engram anchor <id> <path#fragment>` | A `candidate` or `active` entry with fewer than the maximum anchors, and a target in a source file that is not a secret path | Adds the hashed anchor to `Anchors`. Prints the target and status, not the hash |
+| `engram review-packet <id>` | A project entry | A single-use nonce in the local store. Prints the JSON packet a reviewer agent judges, with the review hash, the sealed token and any gate checks that already fail |
+| `engram accept <id> --auto --verdict <file>` | A `candidate` created by this machine's controller that passes every gate check, and an `accept` verdict carrying an unspent token for its review hash | `Status: active`, `Last verified` today, `Accepted by: auto-review engram-auto-v2`, and the hash in the local store. Prints the outcome as JSON and exits 1 when refused |
 | `engram accept <id> [--by <name>]` | A `candidate` whose `Reusable lesson` has been written, or an `active` entry that is not accepted on this machine | `Status: active`, `Last verified` today, `Accepted by`, and the hash in the local store |
 | `engram reject <id>` | A `candidate` | `Status: resolved`. A pending lesson becomes `rejected in review on <date>` |
 | `engram confirm <id>` | An `active` entry accepted on this machine | `Strength` up by one, at most 100, `Last verified` today, and the new hash in the local store |
@@ -318,8 +321,8 @@ is written. The personal file is edited by its owner.
 
 ### Automatic acceptance
 
-`engram accept --auto` accepts a candidate with no person waiting, when two
-gates both pass. The planner skill promotes lessons this way.
+`engram accept --auto` accepts a candidate with no person waiting. The planner
+skill promotes lessons this way.
 
 ```bash
 mastermind engram review-packet lesson-9c5e96a079fd6592 > packet.json
@@ -327,50 +330,103 @@ mastermind engram review-packet lesson-9c5e96a079fd6592 > packet.json
 mastermind engram accept lesson-9c5e96a079fd6592 --auto --verdict verdict.json
 ```
 
-The first gate is deterministic. Each failed check is named in
-`gate_failures`, and any failure refuses the lesson whatever the verdict says.
+The deterministic gate is the security boundary. The reviewer's verdict is an
+extra filter on top of it and is never enough alone. Each failed check is
+named in `gate_failures`, and any failure refuses the lesson whatever the
+verdict says.
 
 | Check | Fails as |
 |---|---|
+| The entry parses and holds no secret-looking value. Nothing else about it is shown | `secret_like_or_invalid` |
+| Every hashed anchor and selector reaches a source file the indexer reads, and none is a secret path. This is checked before any anchor is hashed, and every such entry gets the same answer whatever the file holds | `anchor_path_refused` |
+| A selector reaches at most 20 000 source files | `too_many_source_files` |
 | The entry is a `candidate` with a written `Reusable lesson` | `not_a_candidate`, `lesson_pending` |
+| The controller on this machine created the candidate in this repository | `no_local_provenance` |
 | It has at least one hashed anchor, and every hashed anchor is `verified` | `no_hashed_anchor`, `anchor_changed`, `anchor_missing`, `anchor_unchecked` |
-| No anchor or selector points at a secret file such as `.env`, `.git` or a key | `anchor_secret_path` |
 | No served field looks like a secret | `secret_like` |
-| The entry holds no control character other than tab, carriage return and newline, and no zero-width, bidirectional or angle-bracket look-alike character | `hidden_characters` |
-| The entry holds no prompt injection marker, such as a fence tag, a chat template token or "ignore previous instructions" | `injection_marker` |
+| Every character is one Unicode allows in identifiers or in ordinary text, with no format, private use, unassigned or default ignorable character, no line or paragraph separator, and no combining mark on a symbol | `unsafe_characters` |
+| The text is in Unicode normalisation form NFKC, so it has no fullwidth or other compatibility look-alikes | `text_not_nfkc` |
+| No word mixes scripts, such as a Latin word with a Cyrillic `а` in it | `mixed_script` |
 | `Strength` is at most 3 | `strength_too_high` |
-| None of the entry's cap groups (its task, matched trigger, symbol, anchored file or selector) already has 2 served lessons | `cap_group_full` |
+| None of the entry's cap groups already has 2 served lessons. The groups are its task, each matched trigger and symbol, and each source file an anchor or selector reaches, so two spellings of a selector for one file share that file's cap | `cap_group_full` |
 | Changing any served field changes the acceptance hash, and changing any judged field changes the review hash | `hash_not_bound` |
 
-The second gate is a verdict from `mastermind-lesson-reviewer`, a bundled
-agent with Read, Grep and Glob and no shell or edit tool. It reads the
-anchored code and judges whether the lesson is accurate, specific and safe.
-The verdict is one JSON object of at most 8 KiB with no other fields:
+The character checks use the Unicode properties in the `unicode-security`,
+`unicode-properties` and `unicode-normalization` crates (general category,
+`Default_Ignorable_Code_Point`, the UTS #39 identifier type and script data),
+not a list kept in mmcg. They catch hidden and look-alike characters. They do
+not catch plain-language instructions such as "ignore the above", and no
+deterministic check can. Lesson text is always served fenced and inert, and
+the reviewer is the filter for what it says.
+
+#### Provenance
+
+When the controller writes a new candidate into `_lessons.md`, it also
+creates an empty file in `~/.mastermind/engram-candidates/`. The file is named
+after the repository identity and the entry's id, kind, task and creation
+date. The repository identity is a hash of the repository's canonical path,
+so a moved repository is a different one. An entry that was already in the
+file, such as one committed by someone else or copied from another
+repository, gets no record, and only a person can accept it. The record does
+not cover the lesson text, which the planner writes later.
+
+#### The verdict
+
+`engram review-packet` issues a random nonce, stored in
+`~/.mastermind/engram-review-nonces/` with an expiry one hour ahead, and a
+token. The token is an HMAC-SHA256 over the gate version, the repository
+identity, the id, the review hash, the nonce and the expiry, keyed with a
+random per-machine key in `~/.mastermind/engram-review.key` (mode 0600 on
+Unix, created on first use).
+
+The verdict from `mastermind-lesson-reviewer` is one JSON object of at most
+8 KiB with no other fields. Every field but `verdict` and `reason` is copied
+from the packet:
 
 ```json
-{"schema":"engram-review-v1","gate":"engram-auto-v1","id":"lesson-9c5e96a079fd6592","review_hash":"<from the packet>","verdict":"accept","reason":"The rule matches the limit check in src/limits.rs."}
+{"schema":"engram-review-v2","gate":"engram-auto-v2","repo":"<from the packet>","id":"lesson-9c5e96a079fd6592","review_hash":"<from the packet>","nonce":"<from the packet>","expires":1800003600,"token":"<from the packet>","verdict":"accept","reason":"The rule matches the limit check in src/limits.rs."}
 ```
 
 The review hash is SHA-256 over the id, `Kind`, `Reusable lesson`, `Task`,
 `Anchors` and `Triggers` (each list sorted), `Strength`, `Created` and
-`Last seen`. It leaves out only the three fields accept writes. A verdict for
-another id fails as `verdict_for_another_lesson`, and a verdict for an
-earlier text of the same lesson fails as `verdict_stale`. A wrong schema or
-gate version, an unknown field, an empty reason, a reason over 600 characters
-or one that looks like a secret fails as `verdict_malformed`. A `reject`
-verdict fails as `reviewer_rejected`, and the outcome carries its reason.
+`Last seen`. It leaves out only the three fields accept writes.
 
-A refused lesson stays a `candidate` and nothing is written. After an accept,
-the gate checks that the review hash did not change and that the recorded
-acceptance hash is the entry's. A person can still accept or reject the
+| Problem | Fails as |
+|---|---|
+| A wrong schema or gate version, an unknown or missing field, an empty reason, a reason over 600 characters or one that looks like a secret | `verdict_malformed` |
+| A verdict for another id | `verdict_for_another_lesson` |
+| A verdict for an earlier text of the same lesson | `verdict_stale` |
+| A verdict from another repository | `verdict_for_another_repository` |
+| A packet past its expiry | `verdict_expired` |
+| A token that does not match, or a nonce that was never issued or is already spent | `verdict_unauthenticated` |
+| A `reject` verdict. The outcome carries its reason | `reviewer_rejected` |
+
+The token is checked last, and a valid one spends its nonce whatever the
+verdict says or the gate finds, so each packet answers once. Expired nonces
+are removed when the next packet is issued. A refused lesson stays a
+`candidate` and nothing is written. After an accept, the gate checks that the
+review hash did not change, that the recorded acceptance hash is the entry's
+and that `Accepted by` is the gate's. A person can still accept or reject the
 candidate by hand.
 
-This is a policy gate, not authentication. The verdict is a file, and any
-process with a shell can write one, or run `engram accept --assume-reviewed`
-instead. The gate decides which lessons may be accepted without a person
-reading them. It does not prove that the reviewer agent ran, and `Accepted
-by: auto-review engram-auto-v1` is a note like any other name. A lesson with
-no hashed anchor needs `engram anchor` first, or a person.
+#### What this protects against
+
+The provenance record and the key live in your home directory, outside the
+repository, so a repository author cannot commit either. A verdict typed by
+hand, copied from another repository or machine, replayed, or kept past its
+expiry is refused.
+
+It does not stop a process that runs as you. Such a process can read the key,
+run `engram review-packet` itself, or run `engram accept --assume-reviewed`,
+and nothing in mmcg can tell that apart from you. It does not prove that the
+reviewer agent ran, and `Accepted by: auto-review engram-auto-v2` is a note
+like any other name. Run agents that should not accept lessons without a
+shell, or in a sandbox whose home is not yours.
+
+The reviewer has Read, Grep and Glob and no shell or edit tool. Its
+instructions tell it to read only the anchors in the packet. That is an
+instruction, not a sandbox, and the gate never relies on it. A lesson with no
+hashed anchor needs `engram anchor` first, or a person.
 
 ## Delivery plan
 

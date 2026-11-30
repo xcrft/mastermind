@@ -767,12 +767,13 @@ fn one_task_or_one_broad_selector_cannot_take_every_slot() {
             "lesson-task-0",
             "lesson-task-1",
             "lesson-flood-0",
-            "lesson-flood-1"
         ],
         "a weak lesson for the exact file ranks above a strong `**` one"
     );
     assert_eq!(counts.matched, 11);
-    assert_eq!(counts.capped, 6, "4 `**` lessons and 2 from the same task");
+    // `lesson-flood-0` matched all five paths, so `src/a.rs` is full after
+    // it and every other `**` lesson shares that path.
+    assert_eq!(counts.capped, 7, "5 `**` lessons and 2 from the same task");
 }
 
 #[test]
@@ -916,9 +917,10 @@ fn every_served_text_field_is_fenced_and_inert() {
         .unwrap();
     assert_eq!(
         inner,
-        "kind: &lt;kind&gt;\ntask: &lt;task&gt;\ntriggers: tool:&lt;x&gt;\nanchors: src/&lt;y&gt;/**\nlesson: a &lt;/engram-lesson fence=&quot;x&quot;&gt; &amp; &lt;script&gt;&quot; evil b c"
+        "kind: &lt;kind&gt;\ntask: &lt;task&gt;\ntriggers: tool:&lt;x&gt;\nanchors: src/&lt;y&gt;/**\nlesson: a &lt;/engram-lesson fence=&quot;x&quot;&gt; &amp; &lt;script&gt;&quot; evil b \u{3008}c\u{3009}"
     );
-    assert!(!inner.contains(['<', '>', '\u{202E}', '\u{200B}', '\u{FF1C}', '\u{3008}']));
+    // `〈` is not confusable with `<` under UTS #39, so it stays.
+    assert!(!inner.contains(['<', '>', '\u{202E}', '\u{200B}', '\u{FF1C}']));
     assert_eq!(fenced, fenced_entry(entry), "stable");
     let mut other = entry.clone();
     other.id = "lesson-b".into();
@@ -1020,8 +1022,10 @@ fn spellings_of_one_glob_share_a_cap_and_rank_as_broad() {
         ids[0], "lesson-real",
         "a weak exact lesson ranks above `src/**`"
     );
-    assert_eq!(ids.len(), 3, "{ids:?}");
-    assert_eq!(counts.capped, 4);
+    // Every spelling reaches `src/f1.rs`, so they share its one cap with
+    // the exact lesson.
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_eq!(counts.capped, 5);
 
     // `src/**` on its own is broad too.
     let only_tree = with_task(
@@ -1141,4 +1145,66 @@ fn anchors_on_secret_files_are_refused_when_parsed_checked_and_served() {
     );
     assert!(views.is_empty());
     assert_eq!(counts.omitted_secret, 1);
+}
+
+#[test]
+fn twelve_spellings_that_reach_one_file_share_its_cap() {
+    let mut body = String::new();
+    let spellings = [
+        "src/f?.rs",
+        "src/f[1].rs",
+        "src/f1.r?",
+        "src/f*.rs",
+        "src/**",
+        "src/{f1,g}.rs",
+        "src/f1.rs",
+        "src",
+        "**/f1.rs",
+        "src/*1.rs",
+        "src/[f]1.rs",
+        "**",
+    ];
+    for (index, pattern) in spellings.into_iter().enumerate() {
+        body.push_str(&with_task(
+            entry(
+                &format!("lesson-spelling-{index:02}"),
+                "active",
+                &format!("- **Anchors:** `{pattern}`\n- **Strength:** 100\n"),
+            ),
+            &format!("spelling-{index}"),
+        ));
+    }
+    let (ids, counts) = served_ids(&body, &selection(&["src/f1.rs"], &[], &[]));
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_eq!(counts.matched, 12);
+    assert_eq!(counts.capped, 10);
+}
+
+#[test]
+fn hashed_anchors_only_reach_source_files_the_indexer_reads() {
+    for path in [
+        "config/secrets.yml",
+        ".pgpass",
+        "infra/terraform.tfstate",
+        "service-account.json",
+        "kubeconfig",
+        ".gitconfig",
+        ".htpasswd",
+        "token.txt",
+        "deploy/id_ed25519_ci",
+        "keys/id_deploy",
+        ".env.local",
+        // Source files under a secret path are refused for the path alone.
+        ".git/hooks/check.rs",
+    ] {
+        for fragment in ["#L1", "#L1-L2", "#main"] {
+            assert_eq!(
+                parse_target(&format!("{path}{fragment}")).err(),
+                Some(AnchorError::SecretPath),
+                "{path}{fragment}"
+            );
+        }
+    }
+    assert!(parse_target("src/limits.rs#L1-L3").is_ok());
+    assert!(parse_target("web/app.tsx#App").is_ok());
 }

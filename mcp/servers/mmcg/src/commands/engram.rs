@@ -93,12 +93,14 @@ pub fn anchor(
     Ok(())
 }
 
+fn now() -> Result<u64, Box<dyn std::error::Error>> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs())
+}
+
 fn today() -> Result<String, Box<dyn std::error::Error>> {
-    Ok(mmcg::lessons::ymd_from_unix(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs(),
-    ))
+    Ok(mmcg::lessons::ymd_from_unix(now()?))
 }
 
 /// `mastermind engram review-packet <id>`.
@@ -109,7 +111,7 @@ pub fn review_packet(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open_read_only_for_root(index_path, root).ok();
     let home = mmcg::engram::default_home();
-    let packet = review::auto::review_packet(root, store.as_ref(), home.as_deref(), id)?;
+    let packet = review::auto::review_packet(root, store.as_ref(), home.as_deref(), id, now()?)?;
     println!("{}", serde_json::to_string_pretty(&packet)?);
     Ok(())
 }
@@ -141,6 +143,7 @@ pub fn auto_accept(
         id,
         &verdict_text,
         &today()?,
+        now()?,
     )?;
     println!("{}", serde_json::to_string_pretty(&outcome)?);
     Ok(outcome.accepted)

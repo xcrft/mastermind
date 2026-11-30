@@ -1268,6 +1268,10 @@ fn handle_tools_call_inner(
         .find(|tool| tool.name == tool_name)
         .ok_or_else(|| ToolCallError::InvalidParams("Unknown tool".into()))?;
 
+    if store.not_a_repository() && tool.name != "mmcg_effort_route" {
+        return tool_result(version, not_a_repository_payload(), true);
+    }
+
     // One outer guard owns the full request lifetime. First dispatch, managed
     // refresh, retry, Git/filesystem work, and result serialization all consume
     // the same absolute deadline; no phase receives a reset duration.
@@ -1495,6 +1499,13 @@ fn schema_incompatible_payload() -> Value {
     json!({
         "code": "schema_incompatible",
         "guidance": "rebuild the managed ROOT/.mastermind/mmcg.db index; custom indexes are never migrated by the MCP server"
+    })
+}
+
+fn not_a_repository_payload() -> Value {
+    json!({
+        "code": "not_a_repository",
+        "guidance": "mastermind serve does not create or refresh an index outside a Git work tree. Start it from a repository, or pass --root PATH to one. A leftover .mastermind/mmcg.db in this folder is left as it is."
     })
 }
 
@@ -8082,9 +8093,7 @@ mod checks {
         std::fs::remove_dir_all(root).ok();
     }
 
-    /// A folder outside any Git work tree whose first `serve` stopped before
-    /// a tool call left `.mastermind/mmcg.db` with a schema and no root.
-    fn unbound_index_outside_git(name: &str) -> (tempfile::TempDir, PathBuf) {
+    fn folder_outside_git(name: &str) -> tempfile::TempDir {
         let root = tempfile::Builder::new().prefix(name).tempdir().unwrap();
         let outside_git = std::process::Command::new("git")
             .args(["rev-parse", "--is-inside-work-tree"])
@@ -8096,14 +8105,7 @@ mod checks {
             "the fixture must not be in Git"
         );
         std::fs::write(root.path().join("a.py"), "def hello():\n    return 1\n").unwrap();
-        let db = root.path().join(".mastermind/mmcg.db");
-        drop(Store::open_for_serve(&db, Some(root.path())).unwrap());
-        assert!(Store::open_read_only(&db)
-            .unwrap()
-            .meta_value("index_root")
-            .unwrap()
-            .is_none());
-        (root, db)
+        root
     }
 
     fn served_search(db: &Path, root: &Path) -> Value {
@@ -8116,9 +8118,62 @@ mod checks {
         .unwrap()
     }
 
+    fn unbound_index_in_git(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let root = folder_outside_git(name);
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success());
+        let db = root.path().join(".mastermind/mmcg.db");
+        drop(Store::open_for_serve(&db, Some(root.path())).unwrap());
+        assert!(Store::open_read_only(&db)
+            .unwrap()
+            .meta_value("index_root")
+            .unwrap()
+            .is_none());
+        (root, db)
+    }
+
     #[test]
-    fn serve_outside_git_claims_the_index_an_earlier_session_left_unbound() {
-        let (root, db) = unbound_index_outside_git("serve-unbound");
+    fn serve_does_not_create_an_index_outside_a_git_work_tree() {
+        let root = folder_outside_git("serve-nongit-create");
+        let db = root.path().join(".mastermind/mmcg.db");
+
+        let response = served_search(&db, root.path());
+
+        assert_eq!(response["isError"], true, "{response}");
+        assert_eq!(unwrap_content(&response)["code"], "not_a_repository");
+        assert!(!root.path().join(".mastermind").exists());
+    }
+
+    #[test]
+    fn serve_outside_git_does_not_answer_schema_incompatible_for_a_stale_leftover() {
+        let root = folder_outside_git("serve-nongit-stale");
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let db = state.join("mmcg.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO meta(key, value) VALUES ('schema_version', '8');",
+            )
+            .unwrap();
+        let before = std::fs::read(&db).unwrap();
+
+        for _ in 0..2 {
+            let response = served_search(&db, root.path());
+            assert_eq!(response["isError"], true, "{response}");
+            assert_eq!(unwrap_content(&response)["code"], "not_a_repository");
+        }
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+
+    #[test]
+    fn serve_in_a_git_repo_claims_the_index_an_earlier_session_left_unbound() {
+        let (root, db) = unbound_index_in_git("serve-unbound");
 
         let response = served_search(&db, root.path());
 
@@ -8135,8 +8190,8 @@ mod checks {
     }
 
     #[test]
-    fn serve_outside_git_migrates_an_unbound_index_from_an_older_schema() {
-        let (root, db) = unbound_index_outside_git("serve-unbound-old");
+    fn serve_in_a_git_repo_migrates_an_unbound_index_from_an_older_schema() {
+        let (root, db) = unbound_index_in_git("serve-unbound-old");
         rusqlite::Connection::open(&db)
             .unwrap()
             .execute(

@@ -3941,6 +3941,28 @@ impl Store {
     /// MCP serving may refresh only the canonical repository-owned index.
     /// Explicit custom paths are opened through the non-mutating snapshot
     /// reader, including when their schema is incompatible.
+    fn resolve_work_tree_root(requested: &Path) -> SqlResult<PathBuf> {
+        let metadata = std::fs::symlink_metadata(requested)
+            .map_err(|error| sqlite_io_error("inspect serve root", error))?;
+        if !metadata.file_type().is_symlink() {
+            return Ok(requested.to_path_buf());
+        }
+        // A serve root may be a symlink to a work tree, as `cd` would follow.
+        // Files under that resolved root, including `.mastermind`, stay nofollow.
+        let canonical = requested
+            .canonicalize()
+            .map_err(|error| sqlite_io_error("resolve serve root", error))?;
+        let canonical_metadata = std::fs::symlink_metadata(&canonical)
+            .map_err(|error| sqlite_io_error("inspect resolved serve root", error))?;
+        if canonical_metadata.file_type().is_symlink() || !canonical_metadata.file_type().is_dir() {
+            return Err(sqlite_bounded_error(
+                "open managed repository root",
+                crate::bounded_fs::BoundedReadError::NotRegular,
+            ));
+        }
+        Ok(canonical)
+    }
+
     pub fn open_for_serve(
         db_path: impl AsRef<Path>,
         managed_root: Option<&Path>,
@@ -3949,10 +3971,13 @@ impl Store {
         let Some(managed_root) = managed_root else {
             return Self::open_read_only(db_path);
         };
-        let root = crate::bounded_fs::RootCapability::open(managed_root)
+        let requested_absolute = std::path::absolute(managed_root)
+            .map_err(|error| sqlite_io_error("resolve managed repository root", error))?;
+        let resolved_root = Self::resolve_work_tree_root(&requested_absolute)?;
+        let root = crate::bounded_fs::RootCapability::open(&resolved_root)
             .map_err(|error| sqlite_bounded_error("open managed repository root", error))?;
         let expected = root.canonical_root().join(".mastermind/mmcg.db");
-        let requested_expected = root.requested_root().join(".mastermind/mmcg.db");
+        let requested_expected = requested_absolute.join(".mastermind/mmcg.db");
         let selected = std::path::absolute(db_path)
             .map_err(|error| sqlite_io_error("resolve managed index", error))?;
         if selected != expected && selected != requested_expected {
@@ -10367,6 +10392,7 @@ mod tests {
             Some(CONCEPT_NORMALIZATION_VERSION),
         ] {
             let root = tempfile::tempdir().unwrap();
+            git_init(root.path());
             let path = root.path().join(".mastermind/mmcg.db");
             let canonical_root = root.path().canonicalize().unwrap();
             let before_edge;

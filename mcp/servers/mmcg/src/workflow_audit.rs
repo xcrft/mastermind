@@ -381,6 +381,33 @@ impl WorkflowMetadata {
     }
 }
 
+/// Official roles shipped in `agents/subagents`. A consumer repository may
+/// copy one of these names, but a custom agent is not in this list.
+const BUNDLED_AGENT_IDS: &[&str] = &[
+    "mastermind-auditor",
+    "mastermind-comment-auditor",
+    "mastermind-critic",
+    "mastermind-feedback-collector",
+    "mastermind-frontend-auditor",
+    "mastermind-investigator",
+    "mastermind-prompt-refiner",
+    "mastermind-researcher",
+    "mastermind-security-auditor",
+    "mastermind-task-executor",
+    "mastermind-test-auditor",
+];
+
+/// `capabilities.shell` only silences the Bash warning for bundled roles and
+/// agents owned by an installed Mastermind manifest. A consumer-repo agent
+/// that declares the same field is still warned.
+fn suppresses_readonly_bash(
+    workflow: &WorkflowMetadata,
+    installed: Option<&InstalledWorkflowManifest>,
+    component_id: &str,
+) -> bool {
+    workflow.declares_shell() && (installed.is_some() || BUNDLED_AGENT_IDS.contains(&component_id))
+}
+
 #[derive(Debug, Clone)]
 struct LoadedWorkflowComponent {
     id: String,
@@ -2985,7 +3012,9 @@ fn analyze_workflow_components(
                         );
                     }
                 }
-                if component.tools.iter().any(|tool| tool == "Bash") && !workflow.declares_shell() {
+                if component.tools.iter().any(|tool| tool == "Bash")
+                    && !suppresses_readonly_bash(workflow, installed, &component.id)
+                {
                     builder.diagnostic(
                         "readonly_bash_capability",
                         "warning",
@@ -4234,10 +4263,10 @@ mod tests {
     }
 
     #[test]
-    fn readonly_bash_warns_only_without_a_declared_shell_capability() {
+    fn consumer_read_only_agent_with_declared_shell_is_still_warned() {
         let root = source_fixture();
         let with_shell = bounded_agent(
-            "mastermind-shell",
+            "consumer-shell",
             "Read, Bash",
             "",
             "fixture",
@@ -4246,25 +4275,53 @@ mod tests {
             "  mutability: read-only\n",
             "  mutability: read-only\n  capabilities:\n    shell: \"Runs git diff and declared VERIFY commands.\"\n",
         );
-        write_agent(root.path(), "mastermind-shell", &with_shell);
+        write_agent(root.path(), "consumer-shell", &with_shell);
         let report = audit_workflow(root.path());
+        assert!(
+            report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "readonly_bash_capability"
+                    && diagnostic.component_id.as_deref() == Some("consumer-shell")
+            }),
+            "{:?}",
+            report.diagnostics
+        );
+
+        let bare = bounded_agent("consumer-bare", "Read, Bash", "", "fixture");
+        write_agent(root.path(), "consumer-bare", &bare);
+        let report = audit_workflow(root.path());
+        assert!(
+            report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "readonly_bash_capability"
+                    && diagnostic.component_id.as_deref() == Some("consumer-bare")
+            }),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn installed_read_only_agent_with_declared_shell_is_not_warned() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join(".claude");
+        fs::create_dir_all(install.join("agents")).unwrap();
+        fs::create_dir_all(install.join("skills")).unwrap();
+        let agent = bounded_agent("consumer-shell", "Read, Bash", "", "fixture").replace(
+            "  mutability: read-only\n",
+            "  mutability: read-only\n  capabilities:\n    shell: \"Runs git diff and declared VERIFY commands.\"\n",
+        );
+        fs::write(install.join("agents/consumer-shell.md"), agent).unwrap();
+        installed_manifest(&install, "core", &["consumer-shell.md"], &[]);
+        let report = audit_workflow(&install);
+        assert!(
+            report.complete,
+            "installed audit incomplete: {:?}",
+            report.diagnostics
+        );
         assert!(
             !report
                 .diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.code == "readonly_bash_capability"),
-            "{:?}",
-            report.diagnostics
-        );
-
-        let bare = bounded_agent("mastermind-bare", "Read, Bash", "", "fixture");
-        write_agent(root.path(), "mastermind-bare", &bare);
-        let report = audit_workflow(root.path());
-        assert!(
-            report.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == "readonly_bash_capability"
-                    && diagnostic.component_id.as_deref() == Some("mastermind-bare")
-            }),
             "{:?}",
             report.diagnostics
         );

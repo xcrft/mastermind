@@ -103,16 +103,74 @@ fn profile_base_entry(entry: &Value) -> Option<Value> {
 }
 
 /// Whether the saved entry already is the one setup would write. Without
-/// `--profile-client`, an entry that also names a profile audience counts as
-/// current, so plain `setup` keeps what `init` wrote.
-fn json_entry_is_current(existing: &Value, entry: &Value) -> bool {
+/// `--profile-client`, an entry that names only the profile audience for the
+/// client that owns this config file counts as current, so plain `setup`
+/// keeps what `init` wrote. A valid audience for a different client is not
+/// current.
+fn json_entry_is_current(existing: &Value, entry: &Value, expected_client: &str) -> bool {
     existing == entry
-        || (entry.get("env").is_none() && profile_base_entry(existing).as_ref() == Some(entry))
+        || (entry.get("env").is_none()
+            && matching_profile_audience(existing, expected_client).is_some()
+            && profile_base_entry(existing).as_ref() == Some(entry))
 }
 
-fn continue_entry_is_current(existing: &Value, entry: &Value) -> bool {
+fn continue_entry_is_current(existing: &Value, entry: &Value, expected_client: &str) -> bool {
     existing == &continue_entry(entry)
-        || (entry.get("env").is_none() && continue_matches(existing, entry))
+        || (entry.get("env").is_none() && continue_matches(existing, entry, expected_client))
+}
+
+/// The saved `MMCG_PROFILE_CLIENT` when it is exactly the client that owns
+/// this config file.
+fn matching_profile_audience<'a>(entry: &'a Value, expected_client: &str) -> Option<&'a str> {
+    match registration_profile_client(entry) {
+        Ok(Some(client)) if client == expected_client => Some(client),
+        _ => None,
+    }
+}
+
+/// If the proposed entry has no environment and the saved one names only the
+/// profile audience for this config's client, keep that audience. Then
+/// `--force` without `--profile-client` does not drop what `init` wrote.
+fn keep_saved_profile_audience(existing: Option<&Value>, entry: &mut Value, expected_client: &str) {
+    if entry.get("env").is_some() {
+        return;
+    }
+    if existing.is_some_and(|current| matching_profile_audience(current, expected_client).is_some())
+    {
+        entry["env"] = json!({"MMCG_PROFILE_CLIENT": expected_client});
+    }
+}
+
+fn keep_saved_continue_audience(
+    existing: Option<&Value>,
+    entry: &mut Value,
+    expected_client: &str,
+) {
+    keep_saved_profile_audience(
+        existing.and_then(|value| value.pointer("/mcpServers/0")),
+        entry,
+        expected_client,
+    );
+}
+
+/// When a saved profile audience would not appear in the entry this command
+/// writes, tell the user that `--force` without `--profile-client` drops it.
+fn audience_drop_note(existing: Option<&Value>, entry: &Value) -> Option<String> {
+    let saved = registration_profile_client(existing?).ok().flatten()?;
+    let kept = registration_profile_client(entry).ok().flatten();
+    if kept == Some(saved) {
+        return None;
+    }
+    Some(format!(
+        "The saved MMCG_PROFILE_CLIENT={saved} audience is not in the entry this command would write. Pass --profile-client to keep an audience. --force without that flag drops it."
+    ))
+}
+
+fn continue_audience_drop_note(existing: Option<&Value>, entry: &Value) -> Option<String> {
+    audience_drop_note(
+        existing.and_then(|value| value.pointer("/mcpServers/0")),
+        entry,
+    )
 }
 
 /// The environment `setup` may write into an `mmcg` entry: none, or exactly
@@ -136,13 +194,20 @@ pub(crate) fn registration_profile_client(entry: &Value) -> Result<Option<&str>,
     }
 }
 
-/// Whether a saved entry is one `setup` writes for `canonical`, with or
-/// without a profile audience. Claude's CLI also saves `type = "stdio"` and an
+/// Whether a saved entry is one `setup` writes for `canonical`. A profile
+/// audience is accepted only when it equals `expected_client`, the client
+/// that owns the config file. Claude's CLI also saves `type = "stdio"` and an
 /// empty `env`, which mean the same as leaving them out. Any other command,
 /// argument, environment, transport or unknown field is a customized entry.
-pub(crate) fn registration_matches(observed: &Value, canonical: &Value) -> bool {
-    if registration_profile_client(observed).is_err() {
-        return false;
+pub(crate) fn registration_matches(
+    observed: &Value,
+    canonical: &Value,
+    expected_client: &str,
+) -> bool {
+    match registration_profile_client(observed) {
+        Ok(None) => {}
+        Ok(Some(client)) if client == expected_client => {}
+        _ => return false,
     }
     let mut observed = observed.clone();
     let Some(fields) = observed.as_object_mut() else {
@@ -695,23 +760,37 @@ fn run_json(request: &Request, target: &Target, entry: &Value) -> Outcome {
         Some(servers) => servers.get("mmcg").cloned(),
         None => None,
     };
+    let expected_client = client_label(request.client);
+    let mut entry = entry.clone();
+    if !request.remove {
+        keep_saved_profile_audience(existing.as_ref(), &mut entry, expected_client);
+    }
+    let entry = &entry;
 
     if request.remove {
-        let Some(current) = existing else {
+        let Some(ref current) = existing else {
             return finish_outcome(request, &target.label, "remove", entry, Outcome::NoChange);
         };
-        let customized = !json_entry_is_current(&current, entry);
+        let customized = !json_entry_is_current(current, entry, expected_client);
         if customized && !request.force {
-            return finish_outcome(
+            return finish_setup_outcome(
                 request,
                 &target.label,
                 "remove",
                 entry,
                 Outcome::RefusedOverwrite,
+                existing.as_ref(),
             );
         }
         if !request.write {
-            return finish_outcome(request, &target.label, "remove", entry, Outcome::DryRun);
+            return finish_setup_outcome(
+                request,
+                &target.label,
+                "remove",
+                entry,
+                Outcome::DryRun,
+                existing.as_ref(),
+            );
         }
         if customized {
             if let Some(bytes) = observed_bytes {
@@ -726,7 +805,7 @@ fn run_json(request: &Request, target: &Target, entry: &Value) -> Outcome {
     } else {
         if existing
             .as_ref()
-            .is_some_and(|current| json_entry_is_current(current, entry))
+            .is_some_and(|current| json_entry_is_current(current, entry, expected_client))
         {
             return finish_outcome(request, &target.label, "install", entry, Outcome::NoChange);
         }
@@ -735,16 +814,24 @@ fn run_json(request: &Request, target: &Target, entry: &Value) -> Outcome {
             .is_some_and(|current| profile_base_entry(entry).as_ref() == Some(current));
         let customized = existing.is_some() && !profile_upgrade;
         if customized && !request.force {
-            return finish_outcome(
+            return finish_setup_outcome(
                 request,
                 &target.label,
                 "install",
                 entry,
                 Outcome::RefusedOverwrite,
+                existing.as_ref(),
             );
         }
         if !request.write {
-            return finish_outcome(request, &target.label, "install", entry, Outcome::DryRun);
+            return finish_setup_outcome(
+                request,
+                &target.label,
+                "install",
+                entry,
+                Outcome::DryRun,
+                existing.as_ref(),
+            );
         }
         if customized {
             if let Some(bytes) = observed_bytes {
@@ -773,28 +860,34 @@ fn run_json(request: &Request, target: &Target, entry: &Value) -> Outcome {
     };
     body.push(b'\n');
     match safe_replace(&target.path, observed.as_ref(), &body) {
-        Ok(()) => finish_outcome(
+        Ok(()) => finish_setup_outcome(
             request,
             &target.label,
             operation(request),
             entry,
             Outcome::Wrote,
+            existing.as_ref(),
         ),
         Err(class) => finish_error(request, &target.label, operation(request), entry, &class),
     }
 }
 
 /// [`registration_matches`] for a Continue file, which holds the entry under
-/// `mcpServers[0]` with its own name and schema fields.
-pub(crate) fn continue_matches(observed: &Value, canonical: &Value) -> bool {
-    let audience = observed
-        .pointer("/mcpServers/0")
-        .and_then(|server| registration_profile_client(server).ok().flatten());
-    let mut expected = canonical.clone();
-    if let Some(client) = audience {
-        expected["env"] = json!({"MMCG_PROFILE_CLIENT": client});
+/// `mcpServers[0]` with its own name and schema fields. The audience is
+/// accepted only when it equals `expected_client`.
+pub(crate) fn continue_matches(observed: &Value, canonical: &Value, expected_client: &str) -> bool {
+    let Some(server) = observed.pointer("/mcpServers/0") else {
+        return false;
+    };
+    match registration_profile_client(server) {
+        Ok(None) => *observed == continue_entry(canonical),
+        Ok(Some(client)) if client == expected_client => {
+            let mut expected = canonical.clone();
+            expected["env"] = json!({"MMCG_PROFILE_CLIENT": client});
+            *observed == continue_entry(&expected)
+        }
+        _ => false,
     }
-    *observed == continue_entry(&expected)
 }
 
 pub(crate) fn continue_entry(entry: &Value) -> Value {
@@ -821,7 +914,6 @@ fn run_continue(request: &Request, target: &Target, entry: &Value) -> Outcome {
             return finish_error(request, &target.label, operation(request), entry, &class)
         }
     };
-    let canonical = continue_entry(entry);
     let observed_bytes = observed.as_ref().map(ConfigSnapshot::bytes);
     let existing = match observed_bytes {
         None => None,
@@ -837,22 +929,38 @@ fn run_continue(request: &Request, target: &Target, entry: &Value) -> Outcome {
         },
     };
 
+    let expected_client = client_label(request.client);
+    let mut entry = entry.clone();
+    if !request.remove {
+        keep_saved_continue_audience(existing.as_ref(), &mut entry, expected_client);
+    }
+    let entry = &entry;
+    let canonical = continue_entry(entry);
+
     if request.remove {
         let Some(current) = existing.as_ref() else {
             return finish_outcome(request, &target.label, "remove", entry, Outcome::NoChange);
         };
-        let customized = !continue_entry_is_current(current, entry);
+        let customized = !continue_entry_is_current(current, entry, expected_client);
         if customized && !request.force {
-            return finish_outcome(
+            return finish_setup_outcome(
                 request,
                 &target.label,
                 "remove",
                 entry,
                 Outcome::RefusedOverwrite,
+                existing.as_ref(),
             );
         }
         if !request.write {
-            return finish_outcome(request, &target.label, "remove", entry, Outcome::DryRun);
+            return finish_setup_outcome(
+                request,
+                &target.label,
+                "remove",
+                entry,
+                Outcome::DryRun,
+                existing.as_ref(),
+            );
         }
         if customized {
             if let Some(bytes) = observed_bytes {
@@ -869,7 +977,7 @@ fn run_continue(request: &Request, target: &Target, entry: &Value) -> Outcome {
 
     if existing
         .as_ref()
-        .is_some_and(|current| continue_entry_is_current(current, entry))
+        .is_some_and(|current| continue_entry_is_current(current, entry, expected_client))
     {
         return finish_outcome(request, &target.label, "install", entry, Outcome::NoChange);
     }
@@ -880,16 +988,24 @@ fn run_continue(request: &Request, target: &Target, entry: &Value) -> Outcome {
             == Some(current)
     });
     if existing.is_some() && !profile_upgrade && !request.force {
-        return finish_outcome(
+        return finish_setup_outcome(
             request,
             &target.label,
             "install",
             entry,
             Outcome::RefusedOverwrite,
+            existing.as_ref(),
         );
     }
     if !request.write {
-        return finish_outcome(request, &target.label, "install", entry, Outcome::DryRun);
+        return finish_setup_outcome(
+            request,
+            &target.label,
+            "install",
+            entry,
+            Outcome::DryRun,
+            existing.as_ref(),
+        );
     }
     if existing.is_some() && !profile_upgrade {
         if let Some(bytes) = observed_bytes {
@@ -911,7 +1027,14 @@ fn run_continue(request: &Request, target: &Target, entry: &Value) -> Outcome {
         }
     };
     match safe_replace(&target.path, observed.as_ref(), body.as_bytes()) {
-        Ok(()) => finish_outcome(request, &target.label, "install", entry, Outcome::Wrote),
+        Ok(()) => finish_setup_outcome(
+            request,
+            &target.label,
+            "install",
+            entry,
+            Outcome::Wrote,
+            existing.as_ref(),
+        ),
         Err(class) => finish_error(request, &target.label, "install", entry, &class),
     }
 }
@@ -2329,16 +2452,39 @@ fn finish_outcome(
     entry: &Value,
     outcome: Outcome,
 ) -> Outcome {
+    finish_setup_outcome(request, target, action, entry, outcome, None)
+}
+
+fn finish_setup_outcome(
+    request: &Request,
+    target: &str,
+    action: &str,
+    entry: &Value,
+    outcome: Outcome,
+    existing: Option<&Value>,
+) -> Outcome {
     print_plan_summary(request, target, action, entry, outcome);
     if outcome == Outcome::RefusedOverwrite {
         eprintln!("setup error: existing_entry_differs");
-        eprintln!("  {}", refused_overwrite_hint(request));
+        eprintln!("  {}", refused_overwrite_hint(request, existing, entry));
+    } else if matches!(outcome, Outcome::DryRun | Outcome::Wrote) {
+        if let Some(note) = audience_note_for(request.client, existing, entry) {
+            eprintln!("  {note}");
+        }
     }
     outcome
 }
 
+fn audience_note_for(client: Client, existing: Option<&Value>, entry: &Value) -> Option<String> {
+    if client == Client::Continue {
+        continue_audience_drop_note(existing, entry)
+    } else {
+        audience_drop_note(existing, entry)
+    }
+}
+
 /// Why setup left a saved entry alone and the command that replaces it.
-fn refused_overwrite_hint(request: &Request) -> String {
+fn refused_overwrite_hint(request: &Request, existing: Option<&Value>, entry: &Value) -> String {
     let mut command = format!(
         "mastermind setup {} --scope {}",
         client_label(request.client),
@@ -2347,12 +2493,14 @@ fn refused_overwrite_hint(request: &Request) -> String {
     if request.remove {
         command.push_str(" --remove");
     }
-    format!(
-        "The saved mmcg entry is not one this mastermind writes: its command, arguments, \
-         environment or settings differ, for example a launcher pinned to an older version. \
-         Setup does not replace it without --force. Run `{command}` to see the entry it \
-         would write, then `{command} --write --force` to replace it."
-    )
+    let mut hint = format!(
+        "The saved mmcg entry is not one this mastermind writes: its command, arguments, environment or settings differ, for example a launcher pinned to an older version. Setup does not replace it without --force. Run `{command}` to see the entry it would write, then `{command} --write --force` to replace it."
+    );
+    if let Some(note) = audience_note_for(request.client, existing, entry) {
+        hint.push(' ');
+        hint.push_str(&note);
+    }
+    hint
 }
 
 fn finish_error(
@@ -3201,7 +3349,7 @@ mod tests {
         let base = json!({"command": "/bin/mmcg", "args": ["serve"]});
         let _entry = TestCanonicalEntryGuard::new(base.clone());
         let mut written = json!({"mcpServers": {"mmcg": base.clone()}});
-        written["mcpServers"]["mmcg"]["env"] = json!({"MMCG_PROFILE_CLIENT": "claude"});
+        written["mcpServers"]["mmcg"]["env"] = json!({"MMCG_PROFILE_CLIENT": "cursor"});
         fs::write(&path, serde_json::to_vec_pretty(&written).unwrap()).unwrap();
         let request = Request {
             client: Client::Cursor,
@@ -3213,7 +3361,7 @@ mod tests {
             force: false,
         };
         // Cursor project uses JSON. Without --profile-client the proposed
-        // entry has no env. The saved init-shaped entry must stay.
+        // entry has no env. The saved init-shaped entry for cursor must stay.
         assert_eq!(
             run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
             Outcome::NoChange
@@ -3222,6 +3370,97 @@ mod tests {
             serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
             written
         );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn setup_rejects_a_profile_audience_for_a_different_client() {
+        let root = tmp("mismatched-audience");
+        let path = root.join(".cursor/mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let base = json!({"command": "/bin/mmcg", "args": ["serve"]});
+        let _entry = TestCanonicalEntryGuard::new(base.clone());
+        let mut written = json!({"mcpServers": {"mmcg": base.clone()}});
+        written["mcpServers"]["mmcg"]["env"] = json!({"MMCG_PROFILE_CLIENT": "claude"});
+        fs::write(&path, serde_json::to_vec_pretty(&written).unwrap()).unwrap();
+        let request = Request {
+            client: Client::Cursor,
+            scope: Scope::Project,
+            root: root.clone(),
+            config: None,
+            write: true,
+            remove: false,
+            force: false,
+        };
+        assert_eq!(
+            run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+            Outcome::RefusedOverwrite
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+            written
+        );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn setup_force_without_profile_client_keeps_a_matching_audience() {
+        let root = tmp("keep-matching-audience");
+        let path = root.join(".cursor/mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let base = json!({"command": "/bin/mmcg", "args": ["serve"]});
+        let _entry = TestCanonicalEntryGuard::new(base.clone());
+        let mut written = json!({"mcpServers": {"mmcg": base.clone()}});
+        written["mcpServers"]["mmcg"]["env"] = json!({"MMCG_PROFILE_CLIENT": "cursor"});
+        written["mcpServers"]["mmcg"]["cwd"] = json!("/custom");
+        fs::write(&path, serde_json::to_vec_pretty(&written).unwrap()).unwrap();
+        let request = Request {
+            client: Client::Cursor,
+            scope: Scope::Project,
+            root: root.clone(),
+            config: None,
+            write: true,
+            remove: false,
+            force: true,
+        };
+        assert_eq!(
+            run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+            Outcome::Wrote
+        );
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["mcpServers"]["mmcg"]["env"],
+            json!({"MMCG_PROFILE_CLIENT": "cursor"})
+        );
+        assert!(saved["mcpServers"]["mmcg"].get("cwd").is_none());
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn setup_force_without_profile_client_drops_a_mismatched_audience() {
+        let root = tmp("drop-mismatched-audience");
+        let path = root.join(".cursor/mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let base = json!({"command": "/bin/mmcg", "args": ["serve"]});
+        let _entry = TestCanonicalEntryGuard::new(base.clone());
+        let mut written = json!({"mcpServers": {"mmcg": base.clone()}});
+        written["mcpServers"]["mmcg"]["env"] = json!({"MMCG_PROFILE_CLIENT": "claude"});
+        fs::write(&path, serde_json::to_vec_pretty(&written).unwrap()).unwrap();
+        let request = Request {
+            client: Client::Cursor,
+            scope: Scope::Project,
+            root: root.clone(),
+            config: None,
+            write: true,
+            remove: false,
+            force: true,
+        };
+        assert_eq!(
+            run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+            Outcome::Wrote
+        );
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["mcpServers"]["mmcg"].get("env").is_none(), "{saved}");
         fs::remove_dir_all(root).ok();
     }
 
@@ -3236,7 +3475,7 @@ mod tests {
             remove: false,
             force: false,
         };
-        let hint = super::refused_overwrite_hint(&request);
+        let hint = super::refused_overwrite_hint(&request, None, &json!({"command": "/bin/mmcg"}));
         assert!(hint.contains("--force"), "{hint}");
         assert!(
             hint.contains("mastermind setup claude --scope user"),
@@ -3244,6 +3483,22 @@ mod tests {
         );
         assert!(
             hint.contains("mastermind setup claude --scope user --write --force"),
+            "{hint}"
+        );
+        let existing = json!({
+            "command": "/old/mmcg",
+            "args": ["serve"],
+            "env": {"MMCG_PROFILE_CLIENT": "claude"},
+        });
+        let proposed = json!({"command": "/bin/mmcg", "args": ["serve"]});
+        let hint = super::refused_overwrite_hint(&request, Some(&existing), &proposed);
+        assert!(hint.contains("MMCG_PROFILE_CLIENT=claude"), "{hint}");
+        assert!(
+            hint.contains("Pass --profile-client to keep an audience"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("--force without that flag drops it"),
             "{hint}"
         );
     }

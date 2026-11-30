@@ -252,10 +252,12 @@ fn workflow_init_adds_and_refreshes_a_managed_block_in_client_instructions() {
         fs::read_to_string(f.root.join("AGENTS.md")).unwrap(),
         agents
     );
-    assert!(
-        instruction_backups(&f.root, "CLAUDE.md").is_empty(),
-        "refreshing only the managed block must not write a backup"
+    let edited_backup = f.root.join(".mastermind/CLAUDE.md.mastermind-backup");
+    assert_eq!(
+        instruction_backups(&f.root, "CLAUDE.md"),
+        vec![edited_backup.clone()]
     );
+    assert_eq!(fs::read_to_string(&edited_backup).unwrap(), stale);
     assert!(instruction_backups(&f.root, "AGENTS.md").is_empty());
 
     let forced = f.run(&[
@@ -275,14 +277,22 @@ fn workflow_init_adds_and_refreshes_a_managed_block_in_client_instructions() {
         fs::read_to_string(f.root.join("CLAUDE.md")).unwrap(),
         agents
     );
-    let forced_backup = f.root.join(".mastermind/CLAUDE.md.mastermind-backup");
+    let latest = f
+        .root
+        .join(".mastermind/CLAUDE.md.mastermind-backup.latest");
     assert_eq!(
         instruction_backups(&f.root, "CLAUDE.md"),
-        vec![forced_backup.clone()]
+        vec![edited_backup.clone(), latest.clone()]
     );
+    assert_eq!(fs::read_to_string(&edited_backup).unwrap(), stale);
     assert_eq!(
-        fs::read_to_string(&forced_backup).unwrap(),
+        fs::read_to_string(&latest).unwrap(),
         format!("{claude}tail kept\n")
+    );
+    let forced_out = String::from_utf8_lossy(&forced.stdout);
+    assert!(
+        forced_out.contains("(oldest)") && forced_out.contains("(latest)"),
+        "force after a prior backup must name both copies: {forced:?}"
     );
 }
 
@@ -308,6 +318,9 @@ fn workflow_init_replaces_an_unmarked_section_from_an_older_release_and_says_so(
     assert!(claude.ends_with("<!-- mastermind:workflow:end -->\n\n## Team rules\nkept\n"));
     assert!(!claude.contains("Old rules from 3.x."));
     let backup = f.root.join(".mastermind/CLAUDE.md.mastermind-backup");
+    let latest = f
+        .root
+        .join(".mastermind/CLAUDE.md.mastermind-backup.latest");
     assert_eq!(
         instruction_backups(&f.root, "CLAUDE.md"),
         vec![backup.clone()]
@@ -323,9 +336,10 @@ fn workflow_init_replaces_an_unmarked_section_from_an_older_release_and_says_so(
     f.run(&["init", "--client", "claude", "--workflow", "on"]);
     assert_eq!(
         instruction_backups(&f.root, "CLAUDE.md"),
-        vec![backup.clone()]
+        vec![backup.clone(), latest.clone()]
     );
     assert_eq!(fs::read_to_string(&backup).unwrap(), older);
+    assert_eq!(fs::read_to_string(&latest).unwrap(), stale);
     assert_eq!(
         fs::read_to_string(f.root.join("CLAUDE.md")).unwrap(),
         claude
@@ -342,9 +356,10 @@ fn workflow_init_replaces_an_unmarked_section_from_an_older_release_and_says_so(
     ]);
     assert_eq!(
         instruction_backups(&f.root, "CLAUDE.md"),
-        vec![backup.clone()]
+        vec![backup.clone(), latest.clone()]
     );
     assert_eq!(fs::read_to_string(&backup).unwrap(), older);
+    assert_eq!(fs::read_to_string(&latest).unwrap(), claude);
 }
 
 #[test]

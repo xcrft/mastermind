@@ -1007,7 +1007,7 @@ fn check_instructions(root: &Path, name: &'static str) -> Check {
         ),
         Ok(crate::templates::WorkflowBlock::Missing { legacy: true }) => warn(
             "workflow section has no managed-block markers".into(),
-            "run `mastermind init --workflow on`. It replaces the section with the managed block and keeps the old file as `.mastermind/<file>.mastermind-backup`",
+            "run `mastermind init --workflow on`. It replaces the section with the managed block and keeps the old file as `.mastermind/<file>.mastermind-backup`. A later overwrite also writes `.mastermind/<file>.mastermind-backup.latest`",
         ),
         Ok(crate::templates::WorkflowBlock::Missing { legacy: false }) => {
             warn("no managed mastermind workflow block".into(), INIT_HINT)

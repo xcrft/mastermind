@@ -185,16 +185,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent that grants `Bash` is still warned, even when it declares that field.
 - `mastermind init` no longer writes `CLAUDE.md.mastermind-backup` or
   `AGENTS.md.mastermind-backup` at the repository root when it only
-  refreshes the managed workflow block. A backup is kept only when an
-  unmarked 3.x workflow section is replaced, or when `--force` replaces
-  the whole file, including `CONTEXT.md`. That copy is one file under
-  `.mastermind/`, for example `.mastermind/CLAUDE.md.mastermind-backup`,
-  which `init` already ignores. A later `init` leaves that file as it
-  is, so numbered copies do not pile up and a later `--force` cannot
-  overwrite a 3.x backup. Root backups such as
-  `CLAUDE.md.mastermind-backup.3` left by earlier versions are not
-  deleted, because `init` cannot tell whether you still need them.
-  Remove them yourself.
+  appends a managed workflow block. A backup is kept when an unmarked
+  3.x workflow section is replaced, when a marked block that was edited
+  by hand or is from another version is refreshed, or when `--force`
+  replaces the whole file, including `CONTEXT.md`. The first copy is
+  `.mastermind/<relative-path>.mastermind-backup` and is never
+  overwritten. A later overwrite also writes
+  `.mastermind/<relative-path>.mastermind-backup.latest` with the
+  previous file, so a repeated `--force` does not lose the last edit.
+  Slashes in the relative path are encoded, so two files with the same
+  basename keep separate backups. A symlink, a directory, or an empty or
+  incomplete file at a backup path is an error, and the original file is
+  left as it is. Markers inside a CommonMark fenced code block are not treated as
+  the managed block. If `.mastermind/.gitignore` already exists, `init`
+  appends the backup ignore patterns and does not replace the file. Root
+  backups such as `CLAUDE.md.mastermind-backup.3` left by earlier
+  versions are not deleted, because `init` cannot tell whether you still
+  need them. Remove them yourself.
 
 - `mastermind status` says when the extractor contract is outdated. It used
   to print `Index stale_or_incomplete` with 0 stale files and no reason.

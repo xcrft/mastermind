@@ -215,6 +215,35 @@ fn refresh(store: &mut Store) -> Result<Refresh, Error> {
     REFRESH_TEST_CALLS.with(|calls| calls.set(calls.get() + 1));
     let forced = !store.extractor_contract_current().unwrap_or(false)
         || !store.concept_contract_current().unwrap_or(false);
+    if forced {
+        // A forced run rewrites every row, so it runs on a copy: a failed,
+        // interrupted or killed one leaves the live index and its recorded
+        // commit and contracts as they were.
+        let budget = store.remaining_work_budget();
+        let limits = crate::indexer::IndexLimits::AUTO_REFRESH;
+        match crate::rebuild::rebuild_into(store, &root, budget, limits) {
+            Ok(Some(rebuilt)) => {
+                if rebuilt.extractor_contract {
+                    store.note_extractor_rebuild(rebuilt.files_indexed);
+                }
+                return Ok(Refresh::Completed);
+            }
+            // Another process rebuilt it first. Index what is left in place.
+            Ok(None) => {}
+            Err(crate::rebuild::RebuildError::Busy) => return Err(Error::IndexBusy),
+            Err(crate::rebuild::RebuildError::BudgetExceeded) => {
+                return Err(Error::RebuildRequired)
+            }
+            Err(crate::rebuild::RebuildError::Cancelled) => return Err(Error::WorkLimitExceeded),
+            Err(crate::rebuild::RebuildError::LimitExceeded { dimension, cap }) => {
+                return Err(Error::RefreshLimit { dimension, cap })
+            }
+            Err(
+                crate::rebuild::RebuildError::Incomplete { .. }
+                | crate::rebuild::RebuildError::Failed(_),
+            ) => return Ok(Refresh::Incomplete),
+        }
+    }
     let indexed = crate::indexer::Indexer::new(root).index_all_with_limits(
         store,
         false,

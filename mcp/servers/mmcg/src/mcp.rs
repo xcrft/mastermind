@@ -7644,6 +7644,56 @@ mod checks {
     }
 
     #[test]
+    fn a_failed_forced_refresh_leaves_the_live_index_as_it_was() {
+        let (root, mut store) = impact_fixture("failed-forced-refresh");
+        store
+            .set_meta(
+                crate::indexer::EXTRACTOR_CONTRACT_META_KEY,
+                "outdated-contract",
+            )
+            .unwrap();
+        let connection = rusqlite::Connection::open(store.db_path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_file_refresh BEFORE INSERT ON files
+                 BEGIN SELECT RAISE(FAIL, 'refresh failure'); END;",
+            )
+            .unwrap();
+        let rows = |connection: &rusqlite::Connection| -> Vec<String> {
+            let mut rows = Vec::new();
+            for sql in [
+                "SELECT key || '=' || value FROM meta ORDER BY key",
+                "SELECT path || ' ' || content_sha256 || ' ' || indexed_at FROM files ORDER BY path",
+                "SELECT name || ' ' || kind || ' ' || file_path FROM symbols ORDER BY 1",
+            ] {
+                let mut statement = connection.prepare(sql).unwrap();
+                rows.extend(
+                    statement
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .map(Result::unwrap),
+                );
+            }
+            rows
+        };
+        let before = rows(&connection);
+
+        let result = handle_tools_call(
+            ProtocolVersion::Current,
+            &mut store,
+            &json!({ "name": "mmcg_search", "arguments": { "name": "value" } }),
+        )
+        .unwrap();
+
+        assert_eq!(result["isError"], true);
+        assert_eq!(unwrap_content(&result)["code"], "index_stale");
+        assert_eq!(unwrap_content(&result)["refresh_attempted"], true);
+        assert_eq!(rows(&connection), before);
+        assert!(!root.join(".mastermind/mmcg.db.rebuild").exists());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn status_reports_concept_contract_drift_without_fake_source_staleness() {
         let (root, mut store) = impact_fixture("stale-concept-contract");
         store

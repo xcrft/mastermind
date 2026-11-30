@@ -104,8 +104,16 @@ The rebuild never writes the live index while it indexes. It copies the index
 to `.mastermind/mmcg.db.rebuild`, re-indexes the copy, and copies it back in one
 SQLite transaction only when every file indexed. A failed, interrupted or
 killed rebuild leaves the old index as it was. The next rebuild removes a copy
-that a killed one left. `.mastermind/mmcg.db.rebuild.lock` stays as the lock
-that keeps two rebuilds apart, and a second rebuild while one runs fails as
+that a killed one left. The copy back holds the index writer lock, so a
+`mastermind index`, an MCP refresh or a watcher update that starts during it
+waits for it, and one that ran while the copy was indexed stops the copy back
+instead of being overwritten. A raw SQL write that skips the writer lock is not
+covered after that check.
+
+`.mastermind/mmcg.db.rebuild.lock` and `.mastermind/mmcg.db-writer.lock` stay
+after a run. They are the locks that keep two rebuilds, and two writers, apart.
+Removing a lock file would let a process that opened the old file and one that
+creates a new one both hold the lock. A second rebuild while one runs fails as
 busy.
 
 | Case | Result |

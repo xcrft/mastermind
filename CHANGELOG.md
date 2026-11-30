@@ -73,7 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Unicode format character, such as a bidi control (U+202A to U+202E, U+2066
   to U+2069, U+200E, U+200F), a zero-width character or U+FEFF, is
   `unsafe_path`, like a C0 control character or DEL. They used to pass the
-  check.
+  check. The zero-width joiner U+200D is one of them, so a path with an emoji
+  ZWJ sequence, or with some Indic conjuncts written with a joiner, is now
+  rejected too.
 
 - `mastermind doctor` reports a program in a Windows temporary directory as
   `Runs a program from a temporary directory`. It matched only paths that start
@@ -131,7 +133,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an index, and their answer now has an `index_refreshed` object when they did.
   The rebuild indexes a copy, `.mastermind/mmcg.db.rebuild`, and copies it
   back in one SQLite transaction only when it is complete. A failed or killed
-  rebuild leaves the old index as it was. The rebuild runs under
+  rebuild leaves the old index as it was. The copy back holds the index writer
+  lock, so a `mastermind index`, MCP refresh or watcher update that writes
+  meanwhile is never overwritten. An MCP refresh for an outdated extractor or
+  concept contract also runs on the copy, so a failed one no longer leaves the
+  index with dirty contracts and a lost recorded commit. The rebuild runs under
   `MMCG_QUERY_BUDGET_MS`, as an MCP refresh does, and a rebuild that does not
   fit exits 1 with `index_rebuild_required`. `impact` on an index with a newer
   extractor or concept contract prints the sentence `query` prints, which names

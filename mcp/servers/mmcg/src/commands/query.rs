@@ -2802,7 +2802,11 @@ mod outdated_extractor_tests {
     #[test]
     fn a_rebuild_that_wrote_nothing_prints_no_notice() {
         assert_eq!(rebuild_notice(None), None);
-        let notice = rebuild_notice(Some(mmcg::rebuild::Rebuilt { files_indexed: 2 })).unwrap();
+        let notice = rebuild_notice(Some(mmcg::rebuild::Rebuilt {
+            files_indexed: 2,
+            extractor_contract: true,
+        }))
+        .unwrap();
         assert!(notice.starts_with("re-indexed:") && notice.contains(" 2 files "));
     }
 

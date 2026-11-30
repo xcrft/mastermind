@@ -1,4 +1,5 @@
-//! Rebuild of a repository's own index after an extractor contract change.
+//! Rebuild of a repository's own index after an extractor or concept
+//! contract change.
 //!
 //! The rebuild never writes the live index while it indexes. It copies
 //! `ROOT/.mastermind/mmcg.db` into `mmcg.db.rebuild` in the same folder,
@@ -7,17 +8,33 @@
 //! index, so a failed, interrupted or killed rebuild leaves the old index as
 //! it was. A file rename is not used because the live index runs in WAL mode
 //! and an old `-wal` file must never pair with a new database file.
+//!
+//! The copy back runs under the live index's writer lock, the lock every
+//! index writer takes, so a write that lands while the copy is being indexed
+//! either changes `data_version` before the check, which stops the copy back,
+//! or waits for the copy back to finish. A raw SQL write that skips the writer
+//! lock is only caught until the check.
+//!
+//! Locks are taken in one order: `mmcg.db.rebuild.lock`, then the copy's own
+//! writer lock while it is indexed, released before the live writer lock.
+//! The rebuild lock is a try-lock, so a writer that holds the live writer lock
+//! never waits for a rebuild.
 
-use crate::indexer::{IndexError, Indexer};
-use crate::store::{InterruptSource, Store, WorkBudget};
+use crate::indexer::{IndexError, IndexLimits, Indexer};
+use crate::store::{InterruptSource, Store, WorkBudget, WRITER_LOCK_SUFFIX};
 use std::path::{Path, PathBuf};
 
 const INDEX_NAME: &str = "mmcg.db";
 const TEMP_NAME: &str = "mmcg.db.rebuild";
 /// Held for the whole rebuild, so two rebuilds never share the temporary
-/// database. The operating system drops the lock when the process dies.
+/// database. The operating system drops the lock when the process dies. The
+/// file stays: removing it would let a process that opened it before the
+/// removal and one that creates it afresh both hold "the" lock.
 const LOCK_NAME: &str = "mmcg.db.rebuild.lock";
-const TEMP_SIDECARS: &[&str] = &["", "-wal", "-shm", "-journal"];
+/// The copy and its sidecars, including its writer lock. Only a rebuild
+/// writes the copy, and only under [`LOCK_NAME`], so removing them while
+/// holding that lock races with nothing.
+const TEMP_SIDECARS: &[&str] = &["", "-wal", "-shm", "-journal", WRITER_LOCK_SUFFIX];
 
 #[derive(Debug)]
 pub enum RebuildError {
@@ -25,6 +42,17 @@ pub enum RebuildError {
     Busy,
     /// The rebuild did not fit the work budget.
     BudgetExceeded,
+    /// The request that ran the rebuild was cancelled.
+    Cancelled,
+    /// The run finished, but some files failed to index.
+    Incomplete {
+        failed: u32,
+    },
+    /// The repository is larger than the run may index.
+    LimitExceeded {
+        dimension: &'static str,
+        cap: u64,
+    },
     Failed(String),
 }
 
@@ -33,6 +61,9 @@ impl std::fmt::Display for RebuildError {
         match self {
             Self::Busy => f.write_str("another process is writing the index"),
             Self::BudgetExceeded => f.write_str("the rebuild did not fit the work budget"),
+            Self::Cancelled => f.write_str("the rebuild was cancelled"),
+            Self::Incomplete { failed } => write!(f, "{failed} files failed to index"),
+            Self::LimitExceeded { dimension, cap } => write!(f, "{dimension} exceeds {cap}"),
             Self::Failed(reason) => f.write_str(reason),
         }
     }
@@ -43,6 +74,8 @@ impl std::error::Error for RebuildError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rebuilt {
     pub files_indexed: u32,
+    /// The extractor contract was outdated, not only the concept contract.
+    pub extractor_contract: bool,
 }
 
 /// Removes the temporary database and its sidecars, after a success, an
@@ -99,6 +132,16 @@ fn lock(path: &Path) -> Result<std::fs::File, RebuildError> {
     }
 }
 
+fn state_directory(root: &Path) -> Result<PathBuf, RebuildError> {
+    let state = root.join(".mastermind");
+    if !std::fs::symlink_metadata(&state).is_ok_and(|metadata| metadata.is_dir()) {
+        return Err(failed(
+            "the .mastermind folder is missing or is not a plain directory",
+        ));
+    }
+    Ok(state)
+}
+
 /// Rebuild `root/.mastermind/mmcg.db` under `budget`. `root` must be the
 /// canonical repository root the index belongs to. `Ok(None)` means the copy
 /// was already current, as when another process rebuilt it first, so nothing
@@ -107,54 +150,85 @@ pub fn rebuild_managed_index(
     root: &Path,
     budget: WorkBudget,
 ) -> Result<Option<Rebuilt>, RebuildError> {
-    let state = root.join(".mastermind");
-    if !std::fs::symlink_metadata(&state).is_ok_and(|metadata| metadata.is_dir()) {
-        return Err(failed(
-            "the .mastermind folder is missing or is not a plain directory",
-        ));
-    }
+    let state = state_directory(root)?;
+    let mut live =
+        Store::open_existing_without_migration(state.join(INDEX_NAME)).map_err(sqlite_error)?;
+    rebuild_into(&mut live, root, budget, IndexLimits::MANUAL)
+}
+
+/// Rebuild `live`, the open `root/.mastermind/mmcg.db` of the canonical
+/// repository root `root`, on a copy and copy the result back. The copy
+/// shares the cancel and budget marker of `live`, so the caller reads why a
+/// rebuild stopped from `live` as it would after an in-place index.
+pub(crate) fn rebuild_into(
+    live: &mut Store,
+    root: &Path,
+    budget: WorkBudget,
+    limits: IndexLimits,
+) -> Result<Option<Rebuilt>, RebuildError> {
+    let state = state_directory(root)?;
     let _lock = lock(&state.join(LOCK_NAME))?;
     let temp = TempFiles(state.join(TEMP_NAME));
     temp.remove();
-    let mut current =
-        Store::open_existing_without_migration(state.join(INDEX_NAME)).map_err(sqlite_error)?;
-    let version = current.data_version().map_err(sqlite_error)?;
+    let version = live.data_version().map_err(sqlite_error)?;
     let mut fresh = Store::open(&temp.0).map_err(sqlite_error)?;
-    fresh.replace_from(&current).map_err(sqlite_error)?;
+    fresh.share_interrupt_source(live).map_err(sqlite_error)?;
+    fresh.replace_from(live).map_err(sqlite_error)?;
 
     let expired = fresh.push_work_budget(budget);
-    let indexed = (!expired).then(|| Indexer::new(root).index_all(&mut fresh, false));
-    let out_of_budget =
-        expired || matches!(fresh.take_interrupt_source(), Some(InterruptSource::Budget));
+    let indexed =
+        (!expired).then(|| Indexer::new(root).index_all_with_limits(&mut fresh, false, limits));
+    let interrupted = fresh.interrupt_source();
     fresh.pop_work_budget();
     // The deadline can stop a write that the indexer then reports as a plain
-    // error or as a finished run, so the budget marker decides first.
+    // error or as a finished run, so the interrupt marker decides first.
     let stats = match indexed {
-        _ if out_of_budget => return Err(RebuildError::BudgetExceeded),
-        Some(Ok(stats)) if stats.complete() => stats,
-        Some(Ok(stats)) => {
-            return Err(failed(format!(
-                "{} files failed to index",
-                stats.files_failed - stats.files_unindexable
-            )))
-        }
-        Some(Err(IndexError::Busy)) => return Err(RebuildError::Busy),
-        Some(Err(IndexError::DeadlineExceeded | IndexError::Cancelled)) => {
+        _ if interrupted == Some(InterruptSource::Cancel) => return Err(RebuildError::Cancelled),
+        _ if expired || interrupted == Some(InterruptSource::Budget) => {
             return Err(RebuildError::BudgetExceeded)
         }
+        Some(Ok(stats)) if stats.complete() => stats,
+        Some(Ok(stats)) => {
+            return Err(RebuildError::Incomplete {
+                failed: stats.files_failed - stats.files_unindexable,
+            })
+        }
+        Some(Err(IndexError::Busy)) => return Err(RebuildError::Busy),
+        Some(Err(IndexError::Cancelled)) => return Err(RebuildError::Cancelled),
+        Some(Err(IndexError::DeadlineExceeded)) | None => return Err(RebuildError::BudgetExceeded),
+        Some(Err(IndexError::LimitExceeded { dimension, cap })) => {
+            return Err(RebuildError::LimitExceeded { dimension, cap })
+        }
         Some(Err(error)) => return Err(failed(error)),
-        None => return Err(RebuildError::BudgetExceeded),
     };
-    if !stats.extractor_contract_rebuilt {
+    if !stats.extractor_contract_rebuilt && !stats.concept_contract_rebuilt {
         return Ok(None);
     }
-    if current.data_version().map_err(sqlite_error)? != version {
-        return Err(failed("the index changed while it was rebuilt"));
-    }
-    current.replace_from(&fresh).map_err(sqlite_error)?;
+    copy_back(live, &fresh, version)?;
     Ok(Some(Rebuilt {
         files_indexed: stats.files_indexed,
+        extractor_contract: stats.extractor_contract_rebuilt,
     }))
+}
+
+/// Replace `live` with `fresh` unless another writer changed `live` since
+/// `version`. The writer lock is held from the check to the end of the copy,
+/// so no index writer can slip in between and have its write replaced.
+fn copy_back(live: &mut Store, fresh: &Store, version: u64) -> Result<(), RebuildError> {
+    let _writer = live.lock_writer().map_err(sqlite_error)?;
+    if live.data_version().map_err(sqlite_error)? != version {
+        return Err(failed("the index changed while it was rebuilt"));
+    }
+    #[cfg(test)]
+    BEFORE_COPY_BACK.with(|hook| hook.take().map(|hook| hook()));
+    live.replace_from(fresh).map_err(sqlite_error)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs after the version check, inside the window a lost update needs.
+    static BEFORE_COPY_BACK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -230,6 +304,8 @@ mod tests {
         assert!(store.extractor_contract_current().unwrap());
         assert!(store.meta_value("indexed_commit").unwrap().is_some());
         no_temp_files(&root);
+        let copy_writer_lock = format!(".mastermind/{TEMP_NAME}{WRITER_LOCK_SUFFIX}");
+        assert!(!root.join(copy_writer_lock).exists());
     }
 
     #[cfg(unix)]
@@ -252,7 +328,10 @@ mod tests {
         let error = rebuild_managed_index(&root, WorkBudget::UNLIMITED).unwrap_err();
 
         std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(matches!(error, RebuildError::Failed(_)), "{error}");
+        assert!(
+            matches!(error, RebuildError::Incomplete { failed: 1 }),
+            "{error}"
+        );
         assert_eq!(snapshot(&root), before);
         no_temp_files(&root);
     }
@@ -305,6 +384,80 @@ mod tests {
         );
 
         assert_eq!(snapshot(&root), before);
+        no_temp_files(&root);
+    }
+
+    fn indexed_commit(root: &Path) -> Option<String> {
+        Store::open_read_only(root.join(".mastermind/mmcg.db"))
+            .unwrap()
+            .meta_value("indexed_commit")
+            .unwrap()
+    }
+
+    #[test]
+    fn a_write_after_the_version_check_waits_for_the_copy_back_and_is_kept() {
+        use std::sync::mpsc;
+        let (_directory, root) = outdated_repository();
+        let index = root.join(".mastermind/mmcg.db");
+        let writer = std::rc::Rc::new(std::cell::Cell::new(None));
+        let hook_writer = std::rc::Rc::clone(&writer);
+        BEFORE_COPY_BACK.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                let (written, was_written) = mpsc::channel();
+                hook_writer.set(Some(std::thread::spawn(move || {
+                    // An index writer: it takes the writer lock, then writes.
+                    let store = Store::open_existing_without_migration(&index).unwrap();
+                    let _lock = store.lock_writer().unwrap();
+                    store
+                        .set_meta("indexed_commit", "written-meanwhile")
+                        .unwrap();
+                    let _ = written.send(());
+                })));
+                // Without the lock the write lands well inside this wait and the
+                // copy back then replaces it.
+                let _ = was_written.recv_timeout(std::time::Duration::from_secs(1));
+            })));
+        });
+
+        let rebuilt = rebuild_managed_index(&root, WorkBudget::UNLIMITED).unwrap();
+
+        writer.take().unwrap().join().unwrap();
+        assert!(rebuilt.is_some());
+        assert_eq!(indexed_commit(&root).as_deref(), Some("written-meanwhile"));
+        let store = Store::open_read_only(root.join(".mastermind/mmcg.db")).unwrap();
+        assert!(store.extractor_contract_current().unwrap());
+    }
+
+    #[test]
+    fn a_full_disk_during_the_copy_back_leaves_the_old_index() {
+        let (_directory, root) = outdated_repository();
+        // Enough new rows that the rebuilt copy outgrows the live file.
+        for n in 0..200 {
+            std::fs::write(
+                root.join(format!("grow_{n}.py")),
+                format!("def grow_{n}(value):\n    return value + {n}\n"),
+            )
+            .unwrap();
+        }
+        let before = snapshot(&root);
+        let mut live =
+            Store::open_existing_without_migration(root.join(".mastermind/mmcg.db")).unwrap();
+        live.cap_file_size_at_current().unwrap();
+
+        let error =
+            rebuild_into(&mut live, &root, WorkBudget::UNLIMITED, IndexLimits::MANUAL).unwrap_err();
+
+        drop(live);
+        assert!(
+            matches!(&error, RebuildError::Failed(reason) if reason.contains("full")),
+            "{error}"
+        );
+        assert_eq!(snapshot(&root), before);
+        let connection = rusqlite::Connection::open(root.join(".mastermind/mmcg.db")).unwrap();
+        let integrity: String = connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
         no_temp_files(&root);
     }
 }

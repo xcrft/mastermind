@@ -37,6 +37,12 @@ briefs share one freshness check with the CLI. Each call makes at most one
 refresh attempt under its original deadline, after it checks the repository root
 against the stored index identity.
 
+A refresh for an outdated extractor or concept contract rewrites every row, so
+it runs on a copy the way [the CLI rebuild](mmcg.md#index-from-an-older-extractor)
+does. A failed, cancelled or killed one leaves the index, its recorded commit
+and its contracts as they were. A refresh for changed source files only indexes
+those files in place.
+
 | Condition | Result |
 |---|---|
 | Source files or extractor contract drifted | One refresh of `.mastermind/mmcg.db`, then the query runs. When the refresh rebuilt an index from an older extractor, the answer has an `index_refreshed` object with `reason: extractor_contract` and `files_reindexed`, so the client knows the rows are new |

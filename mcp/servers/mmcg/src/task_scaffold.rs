@@ -449,10 +449,13 @@ mod tests {
             std::fs::create_dir_all(tasks.join(task)).unwrap();
             std::fs::write(tasks.join(task).join("spec.md"), "# Spec\n").unwrap();
         }
+        // The lessons writer keeps its lock beside the lessons file.
+        std::fs::write(tasks.join("_lessons.md.lock"), "").unwrap();
         assert_eq!(
             discover_canonical_task_specs(root.path()).unwrap(),
             Some(vec![tasks.join("001-real/spec.md")])
         );
+        assert!(!is_task_directory_entry("_lessons.md.lock"));
         assert!(is_task_entry("001-real"));
         assert!(!is_task_entry("_draft") && !is_task_entry(".archive"));
     }

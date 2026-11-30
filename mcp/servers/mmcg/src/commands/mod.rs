@@ -9,6 +9,7 @@ pub mod audit;
 pub mod ci;
 pub mod demo;
 pub mod effort;
+pub mod engram;
 pub mod init;
 pub mod new_spec;
 pub mod onboard;

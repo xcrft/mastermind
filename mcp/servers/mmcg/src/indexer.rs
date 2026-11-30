@@ -168,7 +168,7 @@ pub trait LanguageExtractor: Send + Sync {
     fn extract(&self, tree: &Tree, source: &[u8], pending: &mut PendingFile, module_index: usize);
 }
 
-fn placeholder_documentation_value(value: &str) -> bool {
+pub(crate) fn placeholder_documentation_value(value: &str) -> bool {
     let trimmed = value
         .trim()
         .trim_matches(|character: char| {

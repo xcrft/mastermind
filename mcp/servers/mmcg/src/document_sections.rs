@@ -3,7 +3,7 @@
 //! section search units. Source files remain authoritative.
 
 use crate::store::ProjectHistoryEntry;
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
@@ -190,6 +190,38 @@ fn parser_input(body: &str) -> String {
         }
     }
     String::from_utf8(bytes).expect("only ASCII line breaks and tabs are replaced")
+}
+
+/// Byte ranges of CommonMark fenced code blocks, from the same parse as
+/// [`prose_lines`]. A marker or heading in one of these ranges is inside a
+/// fence, not part of the document structure.
+pub(crate) fn code_block_spans(body: &str) -> Vec<(usize, usize)> {
+    let parsed = parser_input(body);
+    let mut open = Vec::new();
+    let mut spans = Vec::new();
+    for (event, range) in Parser::new(&parsed).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => open.push(Some(range.start)),
+            Event::Start(Tag::CodeBlock(_)) => open.push(None),
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(Some(start)) = open.pop() {
+                    spans.push((start, range.end));
+                }
+            }
+            _ => {}
+        }
+    }
+    // An unclosed fence stays a code block through the end of the file.
+    if let Some(Some(start)) = open.pop() {
+        spans.push((start, body.len()));
+    }
+    spans
+}
+
+pub(crate) fn in_code_block(spans: &[(usize, usize)], offset: usize) -> bool {
+    spans
+        .iter()
+        .any(|&(start, end)| offset >= start && offset < end)
 }
 
 /// Parse the whole document before slicing into records. Byte ranges from the
@@ -433,5 +465,37 @@ mod tests {
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].text, "### Real");
         assert_eq!(visible[0].index, 1);
+    }
+
+    #[test]
+    fn code_block_spans_follow_commonmark_fence_rules() {
+        let body = concat!(
+            "before\n",
+            "```md\n",
+            "~~~\n",
+            "hidden-tilde\n",
+            "~~~\n",
+            "```\n",
+            "live\n",
+            "````md\n",
+            "```\n",
+            "hidden-short\n",
+            "````\n",
+            "   ~~~ok\n",
+            "hidden-indent\n",
+            "   ~~~\n",
+            "live-again\n",
+            "    ```\n",
+            "not-a-fence\n",
+        );
+        let spans = code_block_spans(body);
+        let hidden = |needle: &str| in_code_block(&spans, body.find(needle).unwrap());
+        assert!(hidden("hidden-tilde"));
+        assert!(hidden("hidden-short"));
+        assert!(hidden("hidden-indent"));
+        assert!(!hidden("before"));
+        assert!(!hidden("live\n"));
+        assert!(!hidden("live-again"));
+        assert!(!hidden("not-a-fence"));
     }
 }

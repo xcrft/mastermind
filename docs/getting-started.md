@@ -84,7 +84,7 @@ version.
 | Missing | Writes a project header for you to fill in, then the block |
 | Present, no block | Appends the block. Your text stays |
 | Older block, or a block edited by hand | Replaces only the block and keeps a backup under `.mastermind/`. Run `init` after each update |
-| Unmarked `## Mastermind workflow` section from a 3.x `init` | Replaces that section, up to the next `#` or `##` heading, with the block. Keeps the old file as `.mastermind/CLAUDE.md.mastermind-backup` or `.mastermind/AGENTS.md.mastermind-backup` and warns. Copy back anything you changed in that section. A later overwrite also writes `.mastermind/<file>.mastermind-backup.latest` and leaves the oldest file as it is. Markers shown inside a fenced code block are not treated as the managed block. `init` adds those backup names to `.mastermind/.gitignore` if a team file is already there |
+| Unmarked `## Mastermind workflow` section from a 3.x `init` | Replaces that section, up to the next `#` or `##` heading, with the block. Keeps the old file as `.mastermind/CLAUDE.md.mastermind-backup` or `.mastermind/AGENTS.md.mastermind-backup` and warns. Copy back anything you changed in that section. A later overwrite also writes `.mastermind/<file>.mastermind-backup.latest` and leaves the oldest file as it is. Markers shown inside a CommonMark fenced code block are not treated as the managed block. `init` adds those backup names to `.mastermind/.gitignore` if a team file is already there |
 | Any state, with `--force` | Replaces the whole file and keeps an oldest and a latest backup under `.mastermind/` |
 
 ## Register MCP without init

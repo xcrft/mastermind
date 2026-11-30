@@ -196,7 +196,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Slashes in the relative path are encoded, so two files with the same
   basename keep separate backups. A symlink, a directory, or an empty or
   incomplete file at a backup path is an error, and the original file is
-  left as it is. Markers inside a fenced code block are not treated as
+  left as it is. Markers inside a CommonMark fenced code block are not treated as
   the managed block. If `.mastermind/.gitignore` already exists, `init`
   appends the backup ignore patterns and does not replace the file. Root
   backups such as `CLAUDE.md.mastermind-backup.3` left by earlier

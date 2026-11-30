@@ -61,24 +61,16 @@ pub enum WorkflowBlock {
     Outdated,
 }
 
-fn is_fence_line(line: &str) -> bool {
-    let trimmed = line.trim_end();
-    trimmed.starts_with("```") || trimmed.starts_with("~~~")
-}
-
-/// First index of `marker` that sits outside a fenced code block.
+/// First index of `marker` that sits outside a CommonMark fenced code block.
 fn find_unfenced(text: &str, marker: &str) -> Option<usize> {
-    let mut offset = 0;
-    let mut fenced = false;
-    for line in text.split_inclusive('\n') {
-        if is_fence_line(line) {
-            fenced = !fenced;
-        } else if !fenced {
-            if let Some(at) = line.find(marker) {
-                return Some(offset + at);
-            }
+    let fences = crate::document_sections::code_block_spans(text);
+    let mut search = 0;
+    while let Some(at) = text[search..].find(marker) {
+        let offset = search + at;
+        if !crate::document_sections::in_code_block(&fences, offset) {
+            return Some(offset);
         }
-        offset += line.len();
+        search = offset + marker.len();
     }
     None
 }
@@ -118,14 +110,12 @@ pub fn workflow_block_state(text: &str) -> Result<WorkflowBlock, String> {
 /// its heading to the next top- or second-level heading outside a code fence,
 /// or to the end of the file.
 fn legacy_section_span(text: &str) -> Option<(usize, usize)> {
+    let fences = crate::document_sections::code_block_spans(text);
     let mut offset = 0;
     let mut start = None;
-    let mut fenced = false;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_end();
-        if is_fence_line(line) {
-            fenced = !fenced;
-        } else if !fenced {
+        if !crate::document_sections::in_code_block(&fences, offset) {
             if start.is_none() && trimmed == WORKFLOW_HEADING {
                 start = Some(offset);
             } else if start.is_some() && (trimmed.starts_with("# ") || trimmed.starts_with("## ")) {
@@ -308,6 +298,45 @@ mod tests {
         assert!(refreshed.contains("old example"));
         assert!(refreshed.contains("Use the lightest mode"));
         assert!(!refreshed[example.len()..].contains("Use an old mode"));
+    }
+
+    #[test]
+    fn workflow_markers_follow_commonmark_fence_rules() {
+        // A different fence marker inside an open fence does not close it.
+        let nested = format!(
+            "# Guide\n\n```md\n~~~\n{WORKFLOW_BLOCK_BEGIN}\nhidden\n{WORKFLOW_BLOCK_END}\n~~~\n```\n"
+        );
+        assert_eq!(
+            workflow_block_state(&nested).unwrap(),
+            WorkflowBlock::Missing { legacy: false }
+        );
+
+        // A shorter run does not close a longer opener, and a closer with
+        // trailing text is not a closer.
+        let longer = format!(
+            "# Guide\n\n````md\n```\n{WORKFLOW_BLOCK_BEGIN}\nhidden\n{WORKFLOW_BLOCK_END}\n``` trailing\n````\n"
+        );
+        assert_eq!(
+            workflow_block_state(&longer).unwrap(),
+            WorkflowBlock::Missing { legacy: false }
+        );
+
+        // Up to three spaces may indent a fence.
+        let indented = format!(
+            "# Guide\n\n   ```\n{WORKFLOW_BLOCK_BEGIN}\nhidden\n{WORKFLOW_BLOCK_END}\n   ```\n"
+        );
+        assert_eq!(
+            workflow_block_state(&indented).unwrap(),
+            WorkflowBlock::Missing { legacy: false }
+        );
+
+        // Four leading spaces do not open a fence, so the markers are live.
+        let not_a_fence =
+            format!("# Guide\n\n    ```\n{WORKFLOW_BLOCK_BEGIN}\n{WORKFLOW_BLOCK_END}\n    ```\n");
+        assert_eq!(
+            workflow_block_state(&not_a_fence).unwrap(),
+            WorkflowBlock::Outdated
+        );
     }
 
     #[test]

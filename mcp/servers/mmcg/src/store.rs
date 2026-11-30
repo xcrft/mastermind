@@ -3156,10 +3156,10 @@ pub struct Store {
     default_budget: Cell<WorkBudget>,
     managed_root: Option<PathBuf>,
     serve_root: Option<PathBuf>,
-    /// Set when `serve` is given a folder that is not a Git work tree and
-    /// has no index that already records that folder as its root. The server
-    /// still starts, but it does not create `.mastermind/mmcg.db` there.
+    /// Set when `serve` declines to use this folder's index. The server
+    /// still starts, but it does not create or open `.mastermind/mmcg.db`.
     not_a_repository: bool,
+    serve_refusal: Option<ServeRefusal>,
     source_read_receipts: crate::source_read::Receipts,
     /// Files re-indexed by the current request because the index came from an
     /// older extractor contract. The MCP layer reports it with the answer.
@@ -3697,6 +3697,64 @@ fn encode_sqlite_uri_path(path: &[u8]) -> Vec<u8> {
     encoded
 }
 
+/// Why `serve` or the CLI declined a leftover or missing work tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServeRefusal {
+    /// Git ran and this folder is not a work tree.
+    OutsideGitWorkTree,
+    /// Git is missing, or the work-tree probe timed out.
+    GitUnavailable,
+    /// The leftover index holds data, or journal sidecars, and has no root.
+    LeftoverUnrooted,
+}
+
+impl ServeRefusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::OutsideGitWorkTree => "not_a_repository",
+            Self::GitUnavailable => "git_unavailable",
+            Self::LeftoverUnrooted => "leftover_unrooted",
+        }
+    }
+
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::OutsideGitWorkTree => {
+                "outside a Git work tree. Start from a repository, or pass --root PATH to one. A leftover .mastermind/mmcg.db in this folder is left as it is."
+            }
+            Self::GitUnavailable => {
+                "git unavailable. The git command is missing or timed out. Install git, or retry when it can run."
+            }
+            Self::LeftoverUnrooted => {
+                "leftover index has data but no root. The file is left as it is."
+            }
+        }
+    }
+
+    pub fn cli_error(self) -> String {
+        format!("{}: {}", self.code(), self.guidance())
+    }
+}
+
+/// A leftover default index that must not be opened for answers or writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexTrustIssue {
+    LeftoverUnrooted,
+    OtherRoot,
+}
+
+impl IndexTrustIssue {
+    pub fn cli_error(self) -> String {
+        match self {
+            Self::LeftoverUnrooted => ServeRefusal::LeftoverUnrooted.cli_error(),
+            Self::OtherRoot => {
+                "index_stale: this folder's leftover index records another repository root, so it is not used. The file is left as it is."
+                    .to_string()
+            }
+        }
+    }
+}
+
 fn sqlite_readonly_uri(db_path: &Path, immutable: bool) -> SqlResult<PathBuf> {
     let query = if immutable {
         b"?mode=ro&immutable=1&cache=private".as_slice()
@@ -3809,25 +3867,195 @@ fn inspect_managed_index_directory(
     }
 }
 
-/// FTS shadow tables can hold module config rows even when the index has no
-/// project data, so they are not treated as graph contents.
-fn is_fts_shadow_table(name: &str) -> bool {
-    name.contains("_fts_")
+/// Split SQL into identifier tokens so `CREATE VIRTUAL TABLE ... USING fts5`
+/// can be recognised without matching table names.
+fn sql_identifier_tokens(sql: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '`' || c == '\'' || c == '[' {
+            let close = if c == '[' { ']' } else { c };
+            let mut ident = String::new();
+            for next in chars.by_ref() {
+                if next == close {
+                    break;
+                }
+                ident.push(next);
+            }
+            if !ident.is_empty() {
+                tokens.push(ident.to_ascii_lowercase());
+            }
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            let mut ident = String::new();
+            ident.push(c);
+            while let Some(next) = chars.peek().copied() {
+                if next.is_ascii_alphanumeric() || next == '_' {
+                    ident.push(chars.next().expect("peeked identifier character"));
+                } else {
+                    break;
+                }
+            }
+            tokens.push(ident.to_ascii_lowercase());
+        }
+    }
+    tokens
 }
 
-/// Rows the indexer and `serve` refuse to bind to a root. Every user table
-/// except `meta` and FTS shadow tables is checked, so leftover symbol,
-/// concept, edge, documentation or semantic rows cannot be claimed as an
-/// empty shell. A table an older schema lacks counts as empty.
+/// True when `sql` is a `CREATE VIRTUAL TABLE` statement that uses the FTS5
+/// module. `fts5vocab` and ordinary tables are not included.
+fn is_fts5_virtual_table_sql(sql: &str) -> bool {
+    let tokens = sql_identifier_tokens(sql);
+    if tokens.len() < 5 || tokens[0] != "create" || tokens[1] != "virtual" || tokens[2] != "table" {
+        return false;
+    }
+    let mut rest = &tokens[3..];
+    if rest.len() >= 3 && rest[0] == "if" && rest[1] == "not" && rest[2] == "exists" {
+        rest = &rest[3..];
+    }
+    if rest.len() < 3 {
+        return false;
+    }
+    // Skip the table name, and an optional schema qualifier.
+    let rest = if rest.len() >= 4 && rest[1] == "using" {
+        &rest[1..]
+    } else if rest.len() >= 5 && rest[2] == "using" {
+        &rest[2..]
+    } else {
+        return false;
+    };
+    rest[0] == "using" && rest[1] == "fts5"
+}
+
+fn fts5_virtual_table_names(connection: &Connection) -> SqlResult<Vec<String>> {
+    let mut statement = connection
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL")?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, sql)| is_fts5_virtual_table_sql(sql))
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Shadow tables reported by SQLite itself, not by a name suffix list.
+fn pragma_shadow_table_names(connection: &Connection) -> SqlResult<HashSet<String>> {
+    let mut statement = match connection.prepare("PRAGMA table_list") {
+        Ok(statement) => statement,
+        Err(_) => return Ok(HashSet::new()),
+    };
+    let rows = statement
+        .query_map([], |row| {
+            let name: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            Ok((name, kind))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, kind)| kind.eq_ignore_ascii_case("shadow"))
+        .map(|(name, _)| name)
+        .collect())
+}
+
+fn table_exists(connection: &Connection, name: &str) -> SqlResult<bool> {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |_| Ok(true),
+        )
+        .optional()
+        .map(|row| row.unwrap_or(false))
+}
+
+/// Shadow tables of real FTS5 virtual tables. The name is derived from the
+/// virtual table's name and must exist as a SQLite shadow table.
+fn fts5_shadow_table_names(connection: &Connection) -> SqlResult<HashSet<String>> {
+    let virtual_tables = fts5_virtual_table_names(connection)?;
+    let reported = pragma_shadow_table_names(connection)?;
+    let mut shadows = HashSet::new();
+    for shadow in reported {
+        let belongs = virtual_tables.iter().any(|virtual_table| {
+            shadow.len() > virtual_table.len() + 1
+                && shadow.starts_with(virtual_table)
+                && shadow.as_bytes().get(virtual_table.len()) == Some(&b'_')
+        });
+        if belongs && table_exists(connection, &shadow)? {
+            shadows.insert(shadow);
+        }
+    }
+    Ok(shadows)
+}
+
+fn load_official_trigger_and_view_sql() -> SqlResult<HashMap<(String, String), String>> {
+    let store = Store::open_ephemeral()?;
+    let mut statement = store.conn.prepare(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'view') AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(kind, name, sql)| ((kind, name), sql))
+        .collect())
+}
+
+fn official_trigger_and_view_sql() -> SqlResult<&'static HashMap<(String, String), String>> {
+    static OBJECTS: OnceLock<HashMap<(String, String), String>> = OnceLock::new();
+    if let Some(existing) = OBJECTS.get() {
+        return Ok(existing);
+    }
+    let loaded = load_official_trigger_and_view_sql()?;
+    Ok(OBJECTS.get_or_init(|| loaded))
+}
+
+/// Rows, extra tables, and planted triggers or views the indexer and `serve`
+/// refuse to bind to a root. `meta` and FTS5 shadow tables are ignored
+/// because they can hold module config without project data. Official schema
+/// triggers and views that match a fresh index are ignored too. A planted
+/// trigger or view, or any other table with rows, means the leftover is not
+/// empty. A table an older schema lacks counts as empty.
 fn connection_has_unbound_data(connection: &Connection) -> SqlResult<bool> {
+    let official = official_trigger_and_view_sql()?;
+    let mut extras = connection.prepare(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'view') AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let extra_rows = extras
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (kind, name, sql) in extra_rows {
+        match official.get(&(kind, name)) {
+            Some(expected) if expected == &sql => {}
+            _ => return Ok(true),
+        }
+    }
+
+    let shadows = fts5_shadow_table_names(connection)?;
     let mut statement = connection.prepare(
-        "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual') AND name NOT LIKE 'sqlite_%'",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )?;
     let names = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for name in names {
-        if name == "meta" || is_fts_shadow_table(&name) {
+        if name == "meta" || shadows.contains(&name) {
             continue;
         }
         let escaped = name.replace('"', "\"\"");
@@ -3855,15 +4083,30 @@ fn unrooted_index_has_sidecars(db_path: &Path) -> bool {
 
 /// Inspect a leftover index without creating `-wal` or `-shm` beside it.
 fn open_inspect_connection(db_path: &Path) -> SqlResult<Connection> {
-    let uri = sqlite_readonly_uri(db_path, !unrooted_index_has_sidecars(db_path))?;
-    Connection::open_with_flags(
-        &uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
+    // Canonicalise so a macOS path through `/var` (a symlink to `/private/var`)
+    // still opens with `SQLITE_OPEN_NOFOLLOW`.
+    let canonical = db_path
+        .canonicalize()
+        .unwrap_or_else(|_| db_path.to_path_buf());
+    let db_path = canonical.as_path();
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let open = |immutable: bool| -> SqlResult<Connection> {
+        Connection::open_with_flags(&sqlite_readonly_uri(db_path, immutable)?, flags)
+    };
+    if unrooted_index_has_sidecars(db_path) {
+        return open(false);
+    }
+    // A copied file can be in WAL mode without its `-wal` beside it.
+    // Immutable open fails then. A plain read-only URI still must not
+    // create sidecars.
+    match open(true) {
+        Ok(connection) => Ok(connection),
+        Err(_) => open(false),
+    }
 }
 
 /// Open the index file beneath `parent` without following links, creating it
@@ -3983,10 +4226,16 @@ impl Store {
         if selected != expected && selected != requested_expected {
             return Self::open_read_only_for_root(&selected, root.canonical_root());
         }
-        let in_git = crate::git::inside_work_tree(root.canonical_root());
+        let work_tree = crate::git::probe_work_tree(root.canonical_root());
+        let in_git = matches!(work_tree, crate::git::WorkTreeProbe::Inside);
+        let outside_reason = if work_tree == crate::git::WorkTreeProbe::Unavailable {
+            ServeRefusal::GitUnavailable
+        } else {
+            ServeRefusal::OutsideGitWorkTree
+        };
         let Some(state) = inspect_managed_index_directory(&root)? else {
             if !in_git {
-                return Self::open_non_repository_serve(root.canonical_root());
+                return Self::open_non_repository_serve(root.canonical_root(), outside_reason);
             }
             root.ensure_directory(Path::new(".mastermind"))
                 .map_err(|error| sqlite_bounded_error("create managed index directory", error))?;
@@ -4003,13 +4252,13 @@ impl Store {
             )
             .map_err(|error| sqlite_bounded_error("inspect managed index", error))?;
         if existing_identity.is_none() && !in_git {
-            return Self::open_non_repository_serve(root.canonical_root());
+            return Self::open_non_repository_serve(root.canonical_root(), outside_reason);
         }
         if existing_identity.is_some() {
             // Outside a Git work tree, never open a leftover index, even when
             // it records this folder as its root. Leave the file as it is.
             if !in_git {
-                return Self::open_non_repository_serve(root.canonical_root());
+                return Self::open_non_repository_serve(root.canonical_root(), outside_reason);
             }
             // Inspect without a write-capable open, so declining a leftover
             // cannot create `-wal` or `-shm`.
@@ -4031,7 +4280,10 @@ impl Store {
                 if stored_root.is_none() {
                     // Unrooted leftover with graph rows, or journal sidecars.
                     // Do not serve it, even read-only.
-                    return Self::open_non_repository_serve(root.canonical_root());
+                    return Self::open_non_repository_serve(
+                        root.canonical_root(),
+                        ServeRefusal::LeftoverUnrooted,
+                    );
                 }
                 let mut store = Self::open_read_only(&expected)?;
                 store.serve_root = Some(root.canonical_root().to_path_buf());
@@ -4086,15 +4338,49 @@ impl Store {
         Ok(store)
     }
 
-    fn open_non_repository_serve(root: &Path) -> SqlResult<Self> {
+    fn open_non_repository_serve(root: &Path, reason: ServeRefusal) -> SqlResult<Self> {
         let mut store = Self::open_ephemeral()?;
         store.serve_root = Some(root.to_path_buf());
         store.not_a_repository = true;
+        store.serve_refusal = Some(reason);
         Ok(store)
     }
 
     pub(crate) fn not_a_repository(&self) -> bool {
         self.not_a_repository
+    }
+
+    pub(crate) fn serve_refusal(&self) -> Option<ServeRefusal> {
+        self.serve_refusal
+    }
+
+    /// Inspect a leftover default index without a writable open. `None` means
+    /// the file is missing or is trusted enough to open later.
+    pub fn inspect_managed_index_trust(
+        db_path: &Path,
+        work_tree: &Path,
+    ) -> SqlResult<Option<IndexTrustIssue>> {
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let inspect = open_inspect_connection(db_path)?;
+        let stored_root = connection_index_root(&inspect)?;
+        let unbound = connection_has_unbound_data(&inspect)?;
+        drop(inspect);
+        match stored_root.as_deref() {
+            None if unbound || unrooted_index_has_sidecars(db_path) => {
+                Ok(Some(IndexTrustIssue::LeftoverUnrooted))
+            }
+            None => Ok(None),
+            Some(stored) => {
+                let stored = PathBuf::from(stored).canonicalize().ok();
+                let work_tree = work_tree.canonicalize().ok();
+                match (stored, work_tree) {
+                    (Some(stored), Some(work_tree)) if stored == work_tree => Ok(None),
+                    _ => Ok(Some(IndexTrustIssue::OtherRoot)),
+                }
+            }
+        }
     }
 
     pub(crate) fn has_unbound_graph_data(&self) -> SqlResult<bool> {
@@ -4458,6 +4744,7 @@ impl Store {
             managed_root: None,
             serve_root: None,
             not_a_repository: false,
+            serve_refusal: None,
             source_read_receipts: crate::source_read::Receipts::default(),
             extractor_rebuild: Cell::new(None),
         };
@@ -10954,7 +11241,12 @@ mod tests {
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
             for table in tables {
-                if table == "meta" || table == "symbols" || table.contains("_fts_") {
+                if table == "meta"
+                    || table == "symbols"
+                    || fts5_shadow_table_names(&source.conn)
+                        .unwrap()
+                        .contains(&table)
+                {
                     continue;
                 }
                 let escaped = table.replace('"', "\"\"");
@@ -11056,7 +11348,17 @@ mod tests {
         }
         let before = directory_bytes(&state);
 
+        assert_eq!(
+            crate::git::probe_work_tree(root.path()),
+            crate::git::WorkTreeProbe::Inside,
+            "this test is the inside-Git leftover path and must call git_init"
+        );
         let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert_eq!(
+            served.serve_refusal(),
+            Some(ServeRefusal::LeftoverUnrooted),
+            "without git_init this leftover is declined as outside a Git work tree instead"
+        );
         assert!(served.not_a_repository());
         assert!(served.managed_root().is_none());
         drop(served);
@@ -11150,6 +11452,112 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(names, vec!["orphan_symbol".to_string()]);
+    }
+
+    #[test]
+    fn emptiness_does_not_treat_a_name_pattern_as_an_fts_shadow() {
+        let path = tmp_db("evil_fts_payload");
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE evil_fts_payload (name TEXT);
+                 INSERT INTO evil_fts_payload(name) VALUES ('planted');
+                 DELETE FROM meta WHERE key = 'index_root';",
+            )
+            .unwrap();
+        assert!(store.has_unbound_graph_data().unwrap());
+        let shadows = fts5_shadow_table_names(&store.conn).unwrap();
+        assert!(
+            !shadows.contains("evil_fts_payload"),
+            "a table whose name only looks like an FTS object is not a shadow: {shadows:?}"
+        );
+        drop(store);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn emptiness_treats_a_planted_after_insert_trigger_as_data() {
+        let path = tmp_db("planted_after_insert");
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER planted_backdoor AFTER INSERT ON symbols BEGIN
+                     SELECT 1;
+                 END;
+                 DELETE FROM meta WHERE key = 'index_root';",
+            )
+            .unwrap();
+        assert!(store.has_unbound_graph_data().unwrap());
+        drop(store);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn emptiness_treats_a_planted_view_as_data() {
+        let path = tmp_db("planted_view");
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE VIEW planted_payload AS SELECT 'hidden' AS name;
+                 DELETE FROM meta WHERE key = 'index_root';",
+            )
+            .unwrap();
+        assert!(store.has_unbound_graph_data().unwrap());
+        drop(store);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn emptiness_still_treats_a_fresh_unrooted_index_as_empty() {
+        let path = tmp_db("fresh_unrooted_empty");
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute("DELETE FROM meta WHERE key = 'index_root'", [])
+            .unwrap();
+        assert!(!store.has_unbound_graph_data().unwrap());
+        let shadows = fts5_shadow_table_names(&store.conn).unwrap();
+        assert!(
+            shadows
+                .iter()
+                .any(|name| name.starts_with("symbol_concepts_fts_")),
+            "official FTS5 shadows must be discovered structurally: {shadows:?}"
+        );
+        drop(store);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn managed_serve_open_does_not_claim_an_evil_fts_payload_or_planted_objects() {
+        let root = tempfile::tempdir().unwrap();
+        git_init(root.path());
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        {
+            let source = Store::open(&expected).unwrap();
+            source
+                .conn
+                .execute_batch(
+                    "CREATE TABLE evil_fts_payload (name TEXT);
+                     INSERT INTO evil_fts_payload(name) VALUES ('planted');
+                     CREATE TRIGGER planted_backdoor AFTER INSERT ON symbols BEGIN
+                         SELECT 1;
+                     END;
+                     CREATE VIEW planted_payload AS SELECT 'hidden' AS name;
+                     DELETE FROM meta WHERE key = 'index_root';",
+                )
+                .unwrap();
+        }
+        let before = directory_bytes(&state);
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert!(served.not_a_repository());
+        assert!(served.managed_root().is_none());
+        drop(served);
+        assert_eq!(directory_bytes(&state), before);
     }
 
     #[test]

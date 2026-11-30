@@ -292,9 +292,20 @@ fn run_bounded_git(
     run_bounded_git_controlled(repo, args, input, GIT_OUTPUT_LIMIT, None, None)
 }
 
-/// True when `repo` is inside a Git work tree. A missing Git, a failed
-/// command or a directory that is not a work tree is false.
-pub fn inside_work_tree(repo: &Path) -> bool {
+/// How a Git probe classified `repo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkTreeProbe {
+    /// `git rev-parse --is-inside-work-tree` returned `true`.
+    Inside,
+    /// Git ran and this directory is not a work tree.
+    Outside,
+    /// Git is missing, or the probe timed out.
+    Unavailable,
+}
+
+/// Classify whether `repo` is inside a Git work tree, is outside one, or
+/// cannot be checked because Git is missing or timed out.
+pub fn probe_work_tree(repo: &Path) -> WorkTreeProbe {
     match run_bounded_git_controlled(
         repo,
         &["rev-parse", "--is-inside-work-tree"],
@@ -303,9 +314,21 @@ pub fn inside_work_tree(repo: &Path) -> bool {
         None,
         None,
     ) {
-        Ok(output) => output.success && output.stdout.trim_ascii() == b"true",
-        Err(_) => false,
+        Ok(output) if output.success && output.stdout.trim_ascii() == b"true" => {
+            WorkTreeProbe::Inside
+        }
+        Ok(_) => WorkTreeProbe::Outside,
+        Err(WorkingTreeDiffError::GitTimeout | WorkingTreeDiffError::GitUnavailable) => {
+            WorkTreeProbe::Unavailable
+        }
+        Err(_) => WorkTreeProbe::Outside,
     }
+}
+
+/// True when `repo` is inside a Git work tree. A missing Git, a timed-out
+/// probe or a directory that is not a work tree is false.
+pub fn inside_work_tree(repo: &Path) -> bool {
+    matches!(probe_work_tree(repo), WorkTreeProbe::Inside)
 }
 
 pub(crate) fn run_bounded_git_controlled(
@@ -2401,5 +2424,46 @@ pub(crate) mod tests {
         ] {
             assert!(!is_mastermind_runtime_artifact(path.as_bytes()), "{path}");
         }
+    }
+
+    #[test]
+    fn probe_work_tree_separates_inside_outside_and_unavailable() {
+        let inside = init_repo("probe-inside");
+        assert_eq!(probe_work_tree(&inside), WorkTreeProbe::Inside);
+        assert!(inside_work_tree(&inside));
+        let _ = std::fs::remove_dir_all(&inside);
+
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(probe_work_tree(outside.path()), WorkTreeProbe::Outside);
+        assert!(!inside_work_tree(outside.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_work_tree_reports_unavailable_when_git_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = override_git("/no-such-mastermind-git", &[], Duration::from_millis(200));
+        assert_eq!(probe_work_tree(root.path()), WorkTreeProbe::Unavailable);
+        assert!(!inside_work_tree(root.path()));
+        let db = root.path().join(".mastermind/mmcg.db");
+        let served = crate::store::Store::open_for_serve(&db, Some(root.path())).unwrap();
+        assert_eq!(
+            served.serve_refusal(),
+            Some(crate::store::ServeRefusal::GitUnavailable)
+        );
+        assert!(!root.path().join(".mastermind").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_work_tree_reports_unavailable_when_git_times_out() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = override_git(
+            "python3",
+            &["-c", "import signal; signal.pause()"],
+            Duration::from_millis(50),
+        );
+        assert_eq!(probe_work_tree(root.path()), WorkTreeProbe::Unavailable);
+        assert!(!inside_work_tree(root.path()));
     }
 }

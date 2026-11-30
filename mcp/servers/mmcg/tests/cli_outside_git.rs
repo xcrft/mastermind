@@ -1,4 +1,5 @@
-//! CLI index commands outside a Git work tree answer `not_a_repository`.
+//! Default-index CLI commands outside a Git work tree answer `not_a_repository`.
+//! `doctor` and `engram` still run in that folder.
 
 use std::process::Command;
 
@@ -96,7 +97,7 @@ fn status_outside_git_does_not_report_counts_from_a_foreign_leftover() {
     );
     let planted = unrelated.path().join(".mastermind/mmcg.db");
     assert!(planted.is_file());
-    std::fs::copy(&planted, &db).unwrap();
+    copy_index(&planted, &db);
 
     let output = mmcg()
         .args(["status", root.path().to_str().unwrap()])
@@ -113,4 +114,353 @@ fn status_outside_git_does_not_report_counts_from_a_foreign_leftover() {
         !text.contains(" files") && !text.contains("0 files"),
         "{text}"
     );
+}
+
+fn plant_indexed_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+    let repo = tempfile::Builder::new()
+        .prefix("cli-plant-")
+        .tempdir()
+        .unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(repo.path())
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(repo.path().join("src")).unwrap();
+    std::fs::write(repo.path().join("src/lib.rs"), "pub fn planted() {}\n").unwrap();
+    let plant = mmcg()
+        .args(["index", "."])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        plant.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&plant.stderr)
+    );
+    let db = repo.path().join(".mastermind/mmcg.db");
+    assert!(db.is_file());
+    compact_index(&db);
+    (repo, db)
+}
+
+fn copy_index(src: &std::path::Path, dest: &std::path::Path) {
+    std::fs::copy(src, dest).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let from = {
+            let mut path = src.as_os_str().to_os_string();
+            path.push(suffix);
+            std::path::PathBuf::from(path)
+        };
+        if from.is_file() {
+            let mut to = dest.as_os_str().to_os_string();
+            to.push(suffix);
+            std::fs::copy(&from, to).unwrap();
+        }
+    }
+}
+
+fn compact_index(db: &std::path::Path) {
+    let py = db.parent().unwrap().join("compact_index.py");
+    std::fs::write(
+        &py,
+        r#"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("PRAGMA journal_mode=DELETE")
+c.commit()
+c.close()
+"#,
+    )
+    .unwrap();
+    let out = Command::new("python3")
+        .args([py.to_str().unwrap(), db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_file(py);
+}
+
+fn drop_index_root(db: &std::path::Path) {
+    let py = db.parent().unwrap().join("drop_root.py");
+    std::fs::write(
+        &py,
+        r#"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("PRAGMA journal_mode=DELETE")
+c.execute("DELETE FROM meta WHERE key = 'index_root'")
+c.commit()
+c.close()
+"#,
+    )
+    .unwrap();
+    let drop = Command::new("python3")
+        .args([py.to_str().unwrap(), db.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        drop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drop.stderr)
+    );
+    let _ = std::fs::remove_file(py);
+}
+
+fn output_text(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn map_outside_git_does_not_print_a_foreign_leftover_map() {
+    let root = folder_outside_git();
+    let (_repo, planted) = plant_indexed_repo();
+    let state = root.path().join(".mastermind");
+    std::fs::create_dir(&state).unwrap();
+    let db = state.join("mmcg.db");
+    copy_index(&planted, &db);
+
+    let output = mmcg().arg("map").current_dir(root.path()).output().unwrap();
+    assert_not_a_repository(&output, Some(&db));
+    let text = output_text(&output);
+    assert!(text.contains("outside a Git work tree"), "{text}");
+    assert!(
+        !text.contains("planted") && !text.contains("src/lib.rs"),
+        "foreign map data leaked:\n{text}"
+    );
+}
+
+#[test]
+fn doctor_outside_git_still_reports_and_does_not_print_a_foreign_map() {
+    let root = folder_outside_git();
+    let (_repo, planted) = plant_indexed_repo();
+    let state = root.path().join(".mastermind");
+    std::fs::create_dir(&state).unwrap();
+    let db = state.join("mmcg.db");
+    copy_index(&planted, &db);
+
+    let output = mmcg()
+        .args(["doctor", "--json"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(
+        !text.contains("not_a_repository") && !text.contains("outside a Git work tree"),
+        "doctor must not abort at the git gate:\n{text}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {text}"));
+    let checks = report["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing checks: {text}"));
+    assert!(!checks.is_empty(), "{text}");
+    assert!(
+        !text.contains("planted") && !text.contains("src/lib.rs"),
+        "foreign map data leaked:\n{text}"
+    );
+    assert!(db.is_file(), "the leftover index must stay as it is");
+}
+
+#[test]
+fn engram_outside_git_still_runs_and_does_not_print_a_foreign_map() {
+    let root = folder_outside_git();
+    let (_repo, planted) = plant_indexed_repo();
+    let state = root.path().join(".mastermind");
+    std::fs::create_dir(&state).unwrap();
+    let db = state.join("mmcg.db");
+    copy_index(&planted, &db);
+    std::fs::create_dir_all(state.join("tasks")).unwrap();
+    const ID: &str = "lesson-aaaaaaaaaaaaaaaa";
+    std::fs::write(
+        state.join("tasks/_lessons.md"),
+        format!(
+            "# Project lessons\n\n## {ID}\n\n- **Status:** candidate\n- **Kind:** `gotcha`\n- **Reusable lesson:** Keep the gate tight.\n"
+        ),
+    )
+    .unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+
+    let output = mmcg()
+        .args(["engram", "reject", ID, "--root"])
+        .arg(root.path())
+        .current_dir(root.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(
+        output.status.success(),
+        "engram must still run outside a work tree:\n{text}"
+    );
+    assert!(
+        !text.contains("not_a_repository") && !text.contains("outside a Git work tree"),
+        "engram must not abort at the git gate:\n{text}"
+    );
+    assert!(
+        !text.contains("planted") && !text.contains("src/lib.rs"),
+        "foreign map data leaked:\n{text}"
+    );
+    assert!(db.is_file(), "the leftover index must stay as it is");
+    let lessons = std::fs::read_to_string(state.join("tasks/_lessons.md")).unwrap();
+    assert!(lessons.contains("- **Status:** resolved"), "{lessons}");
+}
+
+#[test]
+fn git_unavailable_is_distinct_from_outside_a_work_tree() {
+    let root = folder_outside_git();
+    let empty_path = root.path().join("empty-bin");
+    std::fs::create_dir(&empty_path).unwrap();
+    let output = mmcg()
+        .args(["status", root.path().to_str().unwrap()])
+        .current_dir(root.path())
+        .env("PATH", &empty_path)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = output_text(&output);
+    assert!(
+        text.contains("git_unavailable") || text.contains("git unavailable"),
+        "{text}"
+    );
+    assert!(!text.contains("outside a Git work tree"), "{text}");
+    assert!(!root.path().join(".mastermind").exists());
+}
+
+#[test]
+fn unrooted_leftover_inside_git_uses_the_leftover_message() {
+    let root = tempfile::Builder::new()
+        .prefix("cli-unrooted-")
+        .tempdir()
+        .unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root.path())
+        .status()
+        .unwrap()
+        .success());
+    let (_repo, planted) = plant_indexed_repo();
+    let state = root.path().join(".mastermind");
+    std::fs::create_dir(&state).unwrap();
+    let db = state.join("mmcg.db");
+    copy_index(&planted, &db);
+    drop_index_root(&db);
+    let before = std::fs::read(&db).unwrap();
+
+    let output = mmcg()
+        .args(["status", root.path().to_str().unwrap()])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = output_text(&output);
+    assert!(
+        text.contains("leftover index has data but no root"),
+        "{text}"
+    );
+    assert!(!text.contains("outside a Git work tree"), "{text}");
+    assert!(!text.contains("planted"), "{text}");
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert!(!root.path().join(".mastermind/mmcg.db-wal").exists());
+    assert!(!root.path().join(".mastermind/mmcg.db-shm").exists());
+}
+
+#[test]
+fn other_root_leftover_inside_git_is_index_stale_without_foreign_data() {
+    let root = tempfile::Builder::new()
+        .prefix("cli-other-root-")
+        .tempdir()
+        .unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root.path())
+        .status()
+        .unwrap()
+        .success());
+    let (_repo, planted) = plant_indexed_repo();
+    let state = root.path().join(".mastermind");
+    std::fs::create_dir(&state).unwrap();
+    let db = state.join("mmcg.db");
+    copy_index(&planted, &db);
+    let before = std::fs::read(&db).unwrap();
+
+    for args in [
+        vec!["status".to_string(), root.path().display().to_string()],
+        vec!["query".into(), "search".into(), "planted".into()],
+        vec!["map".into()],
+    ] {
+        let output = mmcg()
+            .args(&args)
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "{args:?}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = output_text(&output);
+        assert!(text.contains("index_stale"), "{args:?}\n{text}");
+        assert!(
+            !text.contains("planted") && !text.contains("0 files") && !text.contains(" files"),
+            "foreign data leaked for {args:?}:\n{text}"
+        );
+    }
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert!(!root.path().join(".mastermind/mmcg.db-wal").exists());
+    assert!(!root.path().join(".mastermind/mmcg.db-shm").exists());
+}
+
+#[test]
+fn index_on_an_unrooted_leftover_does_not_create_wal_or_shm() {
+    let root = folder_outside_git();
+    let (_repo, planted) = plant_indexed_repo();
+    let state = root.path().join(".mastermind");
+    std::fs::create_dir(&state).unwrap();
+    let db = state.join("mmcg.db");
+    copy_index(&planted, &db);
+    drop_index_root(&db);
+    let before = std::fs::read(&db).unwrap();
+
+    let output = mmcg()
+        .args(["index", "."])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = output_text(&output);
+    assert!(
+        text.contains("leftover index has data but no root"),
+        "{text}"
+    );
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert!(!root.path().join(".mastermind/mmcg.db-wal").exists());
+    assert!(!root.path().join(".mastermind/mmcg.db-shm").exists());
 }

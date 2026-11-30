@@ -686,6 +686,11 @@ fn emit(report: &Value, as_json: bool) -> Result<(), Error> {
             "  Index {state}: {} files, {} symbols, {} stale files",
             index["file_count"], index["symbol_count"], index["stale_count"]
         );
+        if state == "stale_or_incomplete" && index["extractor_contract_current"] != true {
+            println!(
+                "  The extractor contract is outdated. Run `mastermind index .` to rebuild the index."
+            );
+        }
         if let Some(error) = observed["settings_error"].as_str() {
             println!("  Setup unavailable: {error}");
         }

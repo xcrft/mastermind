@@ -336,12 +336,17 @@ fn aws_access_key_like(value: &str) -> bool {
 }
 
 pub(crate) fn secret_like_documentation(value: &str) -> bool {
+    credential_material_like(value) || value.lines().any(assigned_secret_like)
+}
+
+/// Private keys, AWS access keys and bearer headers. Unlike
+/// `secret_like_documentation` it does not treat every `password:` line as
+/// a credential, so prose such as `password: at least 12 characters` passes.
+pub(crate) fn credential_material_like(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     (lower.contains("-----begin ") && lower.contains("private key-----"))
         || aws_access_key_like(value)
-        || value
-            .lines()
-            .any(|line| bearer_authorization_like(line) || assigned_secret_like(line))
+        || value.lines().any(bearer_authorization_like)
 }
 
 fn build_concept_documentation_corpus(

@@ -111,6 +111,7 @@ mastermind ui --since HEAD --role executor --context-path src/service.rs --profi
 | `project` | Root `CONTEXT.md` sections and candidate claims selected by `query` |
 | `documentation` | Relevant Markdown sections, or `not_requested` without a query |
 | `code` | Repository diff against `since`. Personal path filters do not narrow it |
+| `memory` | Active project [engrams](engram.md) for the requested paths and the changed paths and symbols, with anchors hashed again. Left out when the history index is not fresh. Personal lessons are not in the packet |
 | `work` | At most 20 task records, with `current_checkout: not_verified` |
 
 Every layer keeps its status, digest and omission reasons. A stale, missing or
@@ -124,7 +125,7 @@ ranks below the task, code, tooling contracts and product requirements.
 | `context_revision` | SHA-256 of the compact packet JSON with only that member removed. Hash the received bytes, because reserializing floats can change them |
 | `layer.revision` | Hash of the layer data before budget cuts |
 | `budget_tokens` | 1,024-16,000, default 8,000. The estimate is packet bytes divided by 4 |
-| Over budget | Whole layers are dropped in this order: documentation, person, project, code, work. Metadata alone over budget fails |
+| Over budget | Whole layers are dropped in this order: documentation, memory, person, project, code, work. Metadata alone over budget fails |
 | Index exists but does not open | `context_index_unavailable` |
 | Index kept changing while copied | `context_index_snapshot_unavailable`, after one retry |
 

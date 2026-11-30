@@ -1293,6 +1293,32 @@ pub fn run(_spec_path: &Path, _repo_root: &Path, _check_id: &str) -> Result<Rece
 
 #[cfg(unix)]
 pub fn run(spec_path: &Path, repo_root: &Path, check_id: &str) -> Result<Receipt, String> {
+    run_observing_fix(spec_path, repo_root, check_id).map(|(receipt, _)| receipt)
+}
+
+/// A check that passed right after a failed attempt of the same declaration,
+/// with a different worktree before each run. The path is the receipt file.
+pub type ObservedFix = (crate::lessons::FixedCheck, PathBuf);
+
+#[cfg(not(unix))]
+pub fn run_observing_fix(
+    _spec_path: &Path,
+    _repo_root: &Path,
+    _check_id: &str,
+) -> Result<(Receipt, Option<ObservedFix>), String> {
+    Err("verification_execution_unsupported_platform".into())
+}
+
+/// Run a declared check and report whether it moved from a genuine failure to
+/// a pass. Only a non-zero exit counts as the failure, and only a changed
+/// worktree snapshot counts as the fix, so a flaky rerun of the same tree or a
+/// timeout is never recorded as a lesson.
+#[cfg(unix)]
+pub fn run_observing_fix(
+    spec_path: &Path,
+    repo_root: &Path,
+    check_id: &str,
+) -> Result<(Receipt, Option<ObservedFix>), String> {
     static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _process_lock = RUNNING.try_lock().map_err(|_| "verification_busy")?;
     let _cancellation = Cancellation::install()?;
@@ -1303,8 +1329,9 @@ pub fn run(spec_path: &Path, repo_root: &Path, check_id: &str) -> Result<Receipt
         .find(|(_, run)| run.id == check_id)
         .ok_or("observed_verification_not_declared")?;
     let _lock = acquire_lock(&context, true)?;
-    let attempt = match read_receipt(&context, check_id, deadline)? {
-        Some((receipt, _)) => receipt
+    let previous = read_receipt(&context, check_id, deadline)?.map(|(receipt, _)| receipt);
+    let attempt = match &previous {
+        Some(receipt) => receipt
             .attempt
             .checked_add(1)
             .ok_or("verification_attempt_overflow")?,
@@ -1368,7 +1395,7 @@ pub fn run(spec_path: &Path, repo_root: &Path, check_id: &str) -> Result<Receipt
             receipt.status = failure.status;
             receipt.reason = Some(failure.reason);
             publish_receipt(&context, &mut receipt, &interrupted)?;
-            return Ok(receipt);
+            return Ok((receipt, None));
         }
     };
     receipt.snapshot_before = Some(before);
@@ -1419,7 +1446,30 @@ pub fn run(spec_path: &Path, repo_root: &Path, check_id: &str) -> Result<Receipt
         }
     }
     publish_receipt(&context, &mut receipt, &interrupted)?;
-    Ok(receipt)
+    let fixed = previous
+        .filter(|failed| fixed_after_failure(failed, &receipt))
+        .map(|failed| {
+            (
+                crate::lessons::FixedCheck {
+                    check_id: check_id.into(),
+                    failed_attempt: failed.attempt,
+                    failed_exit_code: failed.exit_code,
+                    passed_attempt: receipt.attempt,
+                },
+                context.directory.join(format!("{check_id}.json")),
+            )
+        });
+    Ok((receipt, fixed))
+}
+
+fn fixed_after_failure(failed: &Receipt, passed: &Receipt) -> bool {
+    passed.status == Status::Passed
+        && failed.status == Status::Failed
+        && failed.exit_code.is_some_and(|code| code != 0)
+        && failed.declaration_sha256 == passed.declaration_sha256
+        && failed.snapshot_before.is_some()
+        && passed.snapshot_before.is_some()
+        && failed.snapshot_before != passed.snapshot_before
 }
 
 #[cfg(unix)]
@@ -2101,6 +2151,14 @@ mod tests {
         }
     }
 
+    /// `run` refuses a second in-process run with `verification_busy`, so the
+    /// tests that execute checks take turns.
+    fn one_run_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static RUNS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        RUNS.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn repair_fixture() -> (tempfile::TempDir, ParsedSpec, Context, Receipt) {
         let (directory, _, mut receipt) = receipt_fixture();
         let root = directory.path();
@@ -2182,6 +2240,7 @@ mod tests {
     #[test]
     fn tracked_symlink_runner_distinguishes_stable_changed_and_unavailable_inputs() {
         use std::os::unix::fs::symlink;
+        let _turn = one_run_at_a_time();
         let (directory, spec, context, _) = repair_fixture();
         let root = directory.path();
         std::fs::write(root.join("other.txt"), "other\n").unwrap();
@@ -2255,6 +2314,55 @@ mod tests {
             unavailable.reason.as_deref(),
             Some("verification_snapshot_symlink_target_unsafe: `source-link`")
         );
+    }
+
+    #[test]
+    fn only_a_failure_fixed_by_a_worktree_change_is_reported_and_recorded_once() {
+        let _turn = one_run_at_a_time();
+        let (directory, _, context, _) = repair_fixture();
+        let root = directory.path();
+        let spec_path = root.join(&context.binding.spec_path);
+        let check = root.join(".mastermind/check.sh");
+
+        // Passing again on the same tree is a flaky rerun, not a fix.
+        crate::test_executable::write_executable(&check, "#!/bin/sh\nexit 0\n");
+        let (rerun, fixed) = run_observing_fix(&spec_path, root, "test").unwrap();
+        assert_eq!(rerun.status, Status::Passed);
+        assert_eq!(fixed, None);
+
+        crate::test_executable::write_executable(&check, "#!/bin/sh\nexit 3\n");
+        let (failed, fixed) = run_observing_fix(&spec_path, root, "test").unwrap();
+        assert_eq!(failed.status, Status::Failed);
+        assert_eq!(fixed, None);
+
+        std::fs::write(root.join("source.txt"), "repaired\n").unwrap();
+        crate::test_executable::write_executable(&check, "#!/bin/sh\nexit 0\n");
+        let (passed, fixed) = run_observing_fix(&spec_path, root, "test").unwrap();
+        assert_eq!(passed.status, Status::Passed);
+        let (fixed, receipt_path) = fixed.expect("a fail-then-pass across a change");
+        assert_eq!(
+            fixed,
+            crate::lessons::FixedCheck {
+                check_id: "test".into(),
+                failed_attempt: failed.attempt,
+                failed_exit_code: Some(3),
+                passed_attempt: passed.attempt,
+            }
+        );
+        assert!(receipt_path.is_file());
+
+        for _ in 0..2 {
+            crate::lessons::append_check_fixed_candidate(root, &spec_path, &receipt_path, &fixed)
+                .unwrap();
+        }
+        let body = std::fs::read_to_string(root.join(".mastermind/tasks/_lessons.md")).unwrap();
+        let parsed = crate::engram::parse(&body, crate::engram::Scope::Project);
+        assert_eq!(parsed.entries.len(), 1, "{body}");
+        let entry = &parsed.entries[0];
+        assert_eq!(entry.status, "candidate");
+        assert_eq!(entry.kind, "check_failed_then_passed");
+        assert_eq!(entry.triggers, vec!["check:test".to_owned()]);
+        assert!(body.contains("- **Occurrences:** 2"), "{body}");
     }
 
     #[test]

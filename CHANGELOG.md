@@ -26,6 +26,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Engram memory: reviewed lessons in `.mastermind/tasks/_lessons.md` and the
+  personal `~/.mastermind/lessons.md` can name `Anchors` (a line range or a
+  symbol with a 16-digit SHA-256 prefix, or a path selector), `Triggers`,
+  `Strength` and `Last verified`. `mastermind query engrams`, `mastermind query
+  engram-anchor` and the read-only MCP tool `mmcg_engrams` return active
+  lessons for the given paths, symbols and triggers. Each hashed anchor is
+  hashed again on read, and a `changed` or `missing` anchor sets
+  `needs_reverify` and lowers the score. The project file is indexed with
+  project history, so an existing index needs one `mastermind index .`. The
+  personal file is read live and never indexed. An entry with a secret-looking
+  value is left out whole. See [engram memory](docs/reference/engram.md).
+- Context packets have a `memory` layer with up to 8 active project engrams
+  for the requested paths and the paths and symbols changed since `since`. It
+  is left out when the history index is not fresh, and it is dropped for
+  budget right after documentation.
+- `mastermind verification run` records a `check_failed_then_passed` lesson
+  candidate with a `check:<id>` trigger when a declared check passes right
+  after a failed attempt and the worktree changed in between. Audit candidates
+  now carry a `check:audit` trigger and path selectors for the files the audit
+  named.
+- `mastermind engram accept`, `reject` and `confirm` review a project engram
+  by id. Accept needs a written lesson and current anchors, and confirm raises
+  `Strength` by one and refreshes `Last verified`.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

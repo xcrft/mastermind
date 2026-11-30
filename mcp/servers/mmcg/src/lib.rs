@@ -23,6 +23,7 @@ pub mod doctor;
 pub mod document_graph;
 mod document_sections;
 pub mod effort;
+pub mod engram;
 pub mod evidence;
 mod executor_claims;
 pub mod executor_report;

@@ -23,6 +23,8 @@ Run commands from the repository you inspect.
 | `repo-map` | Build a question-specific shortlist | [Question-specific shortlist](#question-specific-shortlist-repo-map) |
 | `concept`, `concept-review` | Find symbols by concept and review their relevance | [Concept search](concept-search.md) |
 | `brief`, `history`, `why`, `context` | Build role context and search project history | [Project history](#project-history-and-role-context) |
+| `query engrams`, `query engram-anchor` | Read reviewed lessons tied to code and write their anchors | [Engram memory](engram.md) |
+| `engram accept`, `engram reject`, `engram confirm` | Review a project engram by its `lesson-` id | [Engram memory](engram.md#review) |
 | `team` | Lock and query a graph across repositories | [Team graph](../team-graph.md) |
 | `policy` | Check architecture rules | [Policy as code](policy.md) |
 | `ui`, `review` | Review a change locally or export evidence | [Lens and review export](lens.md) |

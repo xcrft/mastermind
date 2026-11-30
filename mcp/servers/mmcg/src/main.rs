@@ -269,6 +269,10 @@ enum Cmd {
     /// Run explicitly declared verification commands and record bound results.
     #[command(subcommand)]
     Verification(VerificationCmd),
+    /// Review project engrams in `.mastermind/tasks/_lessons.md`. People run
+    /// these; no MCP tool can accept or confirm a lesson.
+    #[command(subcommand)]
+    Engram(EngramCmd),
     /// Internal native invocation mediation.
     #[command(subcommand, hide = true)]
     Invocation(InvocationCmd),
@@ -1034,6 +1038,30 @@ enum VerificationCmd {
         id: String,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum EngramCmd {
+    /// Make a candidate `active` once its lesson is written. Hashed anchors
+    /// must still match the code.
+    Accept {
+        id: String,
+        #[arg(long, default_value = ".", value_parser = absolute_path)]
+        root: PathBuf,
+    },
+    /// Retire a candidate as `resolved` when review finds nothing to keep.
+    Reject {
+        id: String,
+        #[arg(long, default_value = ".", value_parser = absolute_path)]
+        root: PathBuf,
+    },
+    /// Record that an active lesson still holds: `Strength` goes up by one and
+    /// `Last verified` becomes today. Hashed anchors must still match.
+    Confirm {
+        id: String,
+        #[arg(long, default_value = ".", value_parser = absolute_path)]
+        root: PathBuf,
     },
 }
 
@@ -1924,6 +1952,26 @@ enum QueryCmd {
         #[arg(long, value_name = "PATH")]
         document_graph: Option<PathBuf>,
     },
+    /// Reviewed lessons tied to the given paths, symbols or triggers, with
+    /// every hashed anchor checked against the current files.
+    Engrams {
+        /// Repository-relative path or directory the work touches. Repeatable.
+        #[arg(long = "path", value_name = "PATH")]
+        paths: Vec<String>,
+        /// Indexed symbol name the work touches. Repeatable.
+        #[arg(long = "symbol", value_name = "NAME")]
+        symbols: Vec<String>,
+        /// `check:<id>`, `error:<code>`, `command:<text>` or `tool:<name>`. Repeatable.
+        #[arg(long = "trigger", value_name = "KIND:VALUE")]
+        triggers: Vec<String>,
+        #[arg(long, default_value = "all", value_parser = ["all", "project", "personal"])]
+        scope: String,
+        #[arg(long, default_value_t = mmcg::engram::DEFAULT_TOP, value_parser = clap::value_parser!(u32).range(1..=mmcg::engram::MAX_TOP as i64))]
+        top: u32,
+    },
+    /// Print an engram anchor with the current hash of its lines or symbol:
+    /// `src/a.rs#L10-L24`, `src/a.rs#L10` or `src/a.rs#symbol_name`.
+    EngramAnchor { target: String },
     /// List files whose top-level imports reference the given name or path.
     ImportedBy {
         /// Name or fully-qualified path to look up
@@ -2920,6 +2968,25 @@ fn run_cli_inner(
             if !commands::verification_run(&spec, root, &id, json)? {
                 std::process::exit(1);
             }
+        }
+        Cmd::Engram(command) => {
+            use mmcg::engram::review::Action;
+            let (id, root, action) = match command {
+                EngramCmd::Accept { id, root } => (id, root, Action::Accept),
+                EngramCmd::Reject { id, root } => (id, root, Action::Reject),
+                EngramCmd::Confirm { id, root } => (id, root, Action::Confirm),
+            };
+            // Symbol anchors need the index. Without one they read as
+            // unchecked, which a review does not treat as changed.
+            let index_path = index_path_for_root(index_override.as_deref(), &root);
+            let store = Store::open_read_only_for_root(&index_path, &root).ok();
+            let today = mmcg::lessons::ymd_from_unix(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs(),
+            );
+            let outcome = mmcg::engram::review::review(&root, store.as_ref(), &id, action, &today)?;
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
         }
         Cmd::Acceptance(AcceptanceCmd::Status { spec, root, json }) => {
             if !commands::acceptance::status(&spec, root, json)? {

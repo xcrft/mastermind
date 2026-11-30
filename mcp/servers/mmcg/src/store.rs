@@ -52,6 +52,9 @@ const TOOL_TABLES: [&str; 8] = [
     "project_evidence",
     "project_claim",
 ];
+/// Parser version that wrote the `engram_*` rows. Missing means the history
+/// corpus predates engram memory and needs one more `mastermind index`.
+const ENGRAM_INDEX_VERSION_META_KEY: &str = "engram_index_version";
 const PRODUCTION_CLASSIFICATION_META_KEY: &str = "production_classification_version";
 const PRODUCTION_CLASSIFICATION_VERSION: &str = "production-paths-v2";
 pub const CONCEPT_NORMALIZATION_META_KEY: &str = "concept_normalization_version";
@@ -327,6 +330,35 @@ const GRAPH_SCHEMA_DDL: &str = r#"
                 body,
                 tokenize = 'porter unicode61 remove_diacritics 2'
             );
+            -- Rebuildable engram rows from `.mastermind/tasks/_lessons.md`.
+            -- Anchors and triggers keep their Markdown form and are parsed
+            -- again on read, so the Markdown stays the only contract.
+            CREATE TABLE IF NOT EXISTS engram_entries (
+                id             TEXT PRIMARY KEY,
+                source_line    INTEGER NOT NULL CHECK (source_line > 0),
+                status         TEXT NOT NULL,
+                kind           TEXT NOT NULL,
+                lesson         TEXT NOT NULL,
+                task           TEXT,
+                strength       INTEGER NOT NULL CHECK (strength BETWEEN 1 AND 100),
+                created        TEXT,
+                last_seen      TEXT,
+                last_verified  TEXT
+            );
+            CREATE TABLE IF NOT EXISTS engram_anchors (
+                entry_id  TEXT NOT NULL REFERENCES engram_entries(id) ON DELETE CASCADE,
+                ordinal   INTEGER NOT NULL,
+                kind      TEXT NOT NULL,
+                anchor    TEXT NOT NULL,
+                PRIMARY KEY (entry_id, ordinal)
+            );
+            CREATE TABLE IF NOT EXISTS engram_triggers (
+                entry_id  TEXT NOT NULL REFERENCES engram_entries(id) ON DELETE CASCADE,
+                ordinal   INTEGER NOT NULL,
+                trigger   TEXT NOT NULL,
+                PRIMARY KEY (entry_id, ordinal)
+            );
+            CREATE INDEX IF NOT EXISTS engram_triggers_value ON engram_triggers(trigger);
             -- Rebuildable candidate decisions from explicit CONTEXT.md fields.
             -- Source-declared status never grants review authority.
             CREATE TABLE IF NOT EXISTS project_evidence (
@@ -7946,6 +7978,98 @@ impl Store {
         Ok((pairs, raw_truncated || pair_truncated))
     }
 
+    /// The indexed project engrams, or `None` when the index predates engram
+    /// memory. Rows are parsed back through the Markdown anchor grammar, so a
+    /// row the current parser does not accept is counted as invalid.
+    pub(crate) fn engram_index(&self) -> SqlResult<Option<crate::engram::Parsed>> {
+        if self.meta_value(ENGRAM_INDEX_VERSION_META_KEY)?.as_deref()
+            != Some(crate::engram::ENGRAM_INDEX_VERSION)
+        {
+            return Ok(None);
+        }
+        let tables: i64 = self.conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' \
+             AND name IN ('engram_entries', 'engram_anchors', 'engram_triggers')",
+            [],
+            |row| row.get(0),
+        )?;
+        if tables != 3 {
+            return Ok(None);
+        }
+        let count = |key: &str| -> SqlResult<u32> {
+            Ok(self
+                .meta_value(key)?
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0))
+        };
+        let mut parsed = crate::engram::Parsed {
+            omitted_secret: count("engram_omitted_secret")?,
+            invalid_entries: count("engram_invalid_entries")?,
+            invalid_anchors: count("engram_invalid_anchors")?,
+            truncated: self.meta_value("engram_truncated")?.as_deref() == Some("true"),
+            ..Default::default()
+        };
+        let mut anchors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT entry_id, anchor FROM engram_anchors ORDER BY entry_id, ordinal",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, anchor) = row?;
+                anchors.entry(id).or_default().push(anchor);
+            }
+        }
+        let mut triggers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT entry_id, trigger FROM engram_triggers ORDER BY entry_id, ordinal",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, trigger) = row?;
+                triggers.entry(id).or_default().push(trigger);
+            }
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, source_line, status, kind, lesson, task, strength, created, last_seen, \
+             last_verified FROM engram_entries ORDER BY source_line, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(crate::engram::Entry {
+                id: row.get(0)?,
+                scope: crate::engram::Scope::Project,
+                source_line: row.get(1)?,
+                status: row.get(2)?,
+                kind: row.get(3)?,
+                lesson: row.get(4)?,
+                task: row.get(5)?,
+                anchors: Vec::new(),
+                triggers: Vec::new(),
+                strength: row.get(6)?,
+                created: row.get(7)?,
+                last_seen: row.get(8)?,
+                last_verified: row.get(9)?,
+            })
+        })?;
+        for row in rows {
+            let mut entry = row?;
+            for raw in anchors.remove(&entry.id).unwrap_or_default() {
+                match crate::engram::parse_anchor(&raw) {
+                    Ok(anchor) => entry.anchors.push(anchor),
+                    Err(_) => parsed.invalid_anchors += 1,
+                }
+            }
+            entry.triggers = triggers.remove(&entry.id).unwrap_or_default();
+            parsed.entries.push(entry);
+        }
+        Ok(Some(parsed))
+    }
+
     #[cfg(test)]
     pub(crate) fn replace_project_history(
         &mut self,
@@ -8049,7 +8173,72 @@ impl Store {
                 ])?;
             }
         }
+        let engrams = entries
+            .iter()
+            .find(|entry| entry.path == crate::engram::PROJECT_LESSONS_PATH)
+            .map(|entry| crate::engram::parse(&entry.body, crate::engram::Scope::Project))
+            .unwrap_or_default();
+        tx.execute("DELETE FROM engram_triggers", [])?;
+        tx.execute("DELETE FROM engram_anchors", [])?;
+        tx.execute("DELETE FROM engram_entries", [])?;
+        {
+            let mut entry_stmt = tx.prepare(
+                "INSERT INTO engram_entries \
+                 (id, source_line, status, kind, lesson, task, strength, created, last_seen, \
+                  last_verified) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            let mut anchor_stmt = tx.prepare(
+                "INSERT INTO engram_anchors (entry_id, ordinal, kind, anchor) \
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut trigger_stmt = tx.prepare(
+                "INSERT INTO engram_triggers (entry_id, ordinal, trigger) VALUES (?1, ?2, ?3)",
+            )?;
+            for entry in &engrams.entries {
+                entry_stmt.execute(params![
+                    entry.id,
+                    entry.source_line,
+                    entry.status,
+                    entry.kind,
+                    entry.lesson,
+                    entry.task,
+                    entry.strength,
+                    entry.created,
+                    entry.last_seen,
+                    entry.last_verified,
+                ])?;
+                for (ordinal, anchor) in entry.anchors.iter().enumerate() {
+                    anchor_stmt.execute(params![
+                        entry.id,
+                        ordinal as i64,
+                        anchor.kind(),
+                        anchor.render()
+                    ])?;
+                }
+                for (ordinal, trigger) in entry.triggers.iter().enumerate() {
+                    trigger_stmt.execute(params![entry.id, ordinal as i64, trigger])?;
+                }
+            }
+        }
         for (key, value) in [
+            (
+                ENGRAM_INDEX_VERSION_META_KEY,
+                crate::engram::ENGRAM_INDEX_VERSION.to_string(),
+            ),
+            ("engram_omitted_secret", engrams.omitted_secret.to_string()),
+            (
+                "engram_invalid_entries",
+                engrams.invalid_entries.to_string(),
+            ),
+            (
+                "engram_invalid_anchors",
+                engrams.invalid_anchors.to_string(),
+            ),
+            (
+                "engram_truncated",
+                if engrams.truncated { "true" } else { "false" }.to_string(),
+            ),
             ("project_history_skipped", skipped.to_string()),
             (
                 "project_history_truncated",

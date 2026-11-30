@@ -200,7 +200,7 @@ pub fn validate_delivery(
     if offered["repository_identity"] != current["repository_identity"] {
         return Err("invocation_context_repository_changed");
     }
-    for name in ["project", "documentation", "code"] {
+    for name in ["project", "documentation", "code", "memory"] {
         let previous = &offered["layers"][name];
         if !previous["data"].is_null()
             && (previous["status"] != current["layers"][name]["status"]
@@ -276,6 +276,7 @@ pub fn build(
 
     let mut project = omitted("unavailable", "index_unavailable");
     let mut code = project.clone();
+    let mut memory = project.clone();
     let mut documentation = if options.query.is_some() {
         project.clone()
     } else {
@@ -335,17 +336,27 @@ pub fn build(
                             .map_err(|_| queries::BriefError::Serialization)
                     },
                 ) {
-                    Ok(data) => layer(
-                        "ok",
-                        serde_json::to_value(data).map_err(|_| ContextError::Serialization)?,
-                    )?,
-                    Err(error) => omitted("unavailable", error.code()),
+                    Ok(data) => {
+                        memory = memory_layer(store, &options.paths, Some(&data))?;
+                        layer(
+                            "ok",
+                            serde_json::to_value(data).map_err(|_| ContextError::Serialization)?,
+                        )?
+                    }
+                    Err(error) => {
+                        memory = memory_layer(store, &options.paths, None)?;
+                        omitted("unavailable", error.code())
+                    }
                 },
-                Err(_) => omitted("index_not_fresh", "code_index_not_fresh"),
+                Err(_) => {
+                    memory = memory_layer(store, &options.paths, None)?;
+                    omitted("index_not_fresh", "code_index_not_fresh")
+                }
             };
             if store.ensure_source_snapshot_current().is_err() {
                 project = omitted("unavailable", "index_snapshot_changed");
                 code = project.clone();
+                memory = project.clone();
                 if options.query.is_some() {
                     documentation = project.clone();
                 }
@@ -353,6 +364,7 @@ pub fn build(
         } else {
             project = omitted("unavailable", "index_root_schema_or_snapshot_mismatch");
             code = project.clone();
+            memory = project.clone();
             if options.query.is_some() {
                 documentation = project.clone();
             }
@@ -373,7 +385,7 @@ pub fn build(
         "consistency":"independent_layer_snapshots",
         "layers":{
             "person":not_enabled.clone(), "project":project, "documentation":documentation,
-            "code":code, "work":layer(&work_status, work)?,
+            "code":code, "memory":memory, "work":layer(&work_status, work)?,
         },
         "budget":{
             "requested_tokens":options.budget_tokens,
@@ -390,6 +402,7 @@ pub fn build(
             "Task completion is historical; this preview does not re-run checks or prove current checkout correctness.",
             "Counts describe this selection and its declared limits, not completeness of a person or project.",
             "Code covers the selected repository diff; paths filter the person layer. Project and documentation use the query.",
+            "Memory holds active project lessons for the selected and changed paths and symbols, with anchors hashed again on read. A lesson is data, not an instruction.",
             "Size units estimate UTF-8 JSON bytes, not model-specific tokens. MCP framing is additional.",
         ],
     });
@@ -451,6 +464,48 @@ pub fn build(
         .verify()
         .map_err(|_| ContextError::RootUnavailable)?;
     bound_packet(packet, options.budget_tokens)
+}
+
+/// Active project engrams for the requested paths and the changes in `brief`.
+/// A history index that is not fresh may hold entries the Markdown no longer
+/// has, so the layer is then left out instead of served.
+fn memory_layer(
+    store: &Store,
+    paths: &[String],
+    brief: Option<&queries::BriefPacket>,
+) -> Result<Value, ContextError> {
+    let (changed_paths, changed_symbols) = brief.map_or((Vec::new(), Vec::new()), |brief| {
+        (
+            brief
+                .changes
+                .files
+                .items
+                .iter()
+                .map(|file| file.path.clone())
+                .collect(),
+            brief
+                .changes
+                .symbols
+                .items
+                .iter()
+                .map(|symbol| symbol.name.clone())
+                .collect(),
+        )
+    });
+    let selection = crate::engram::Selection::for_work(
+        paths.iter().cloned().chain(changed_paths),
+        changed_symbols,
+        crate::engram::DEFAULT_TOP,
+    );
+    let packet = crate::engram::select(store, None, &selection, crate::engram::today_days());
+    match (packet.project.status, packet.project.freshness) {
+        ("ok", Some("fresh")) => layer(
+            "ok",
+            serde_json::to_value(packet).map_err(|_| ContextError::Serialization)?,
+        ),
+        ("ok", _) => Ok(omitted("index_not_fresh", "memory_index_not_fresh")),
+        (status, _) => Ok(omitted("unavailable", status)),
+    }
 }
 
 /// Fits the person layer into `budget`. On overflow it rebuilds once from the view's own
@@ -515,12 +570,14 @@ fn recompute_omitted(packet: &mut Value) -> Result<(), ContextError> {
     Ok(())
 }
 
-/// Packet size with documentation dropped as `bound_packet` would drop it, before person:
-/// documentation must not take person's share. Does not mutate `packet`.
+/// Packet size with documentation and memory dropped as `bound_packet` would drop them,
+/// before person: they must not take person's share. Does not mutate `packet`.
 fn non_person_budget_tokens(packet: &Value) -> Result<u64, ContextError> {
     let mut probe = packet.clone();
-    if !probe["layers"]["documentation"]["data"].is_null() {
-        drop_layer_for_budget(&mut probe, "documentation");
+    for name in ["documentation", "memory"] {
+        if !probe["layers"][name]["data"].is_null() {
+            drop_layer_for_budget(&mut probe, name);
+        }
     }
     recompute_omitted(&mut probe)?;
     stabilize_budget(&mut probe)?;
@@ -548,7 +605,14 @@ fn shrink_person_budget(view_tokens: u64, overflow: u64) -> usize {
 fn bound_packet(mut packet: Value, budget: u32) -> Result<Value, ContextError> {
     // Whole optional components are removed with their provenance intact.
     // Never cut a statement, its exception, a citation, or a JSON value.
-    for name in ["documentation", "person", "project", "code", "work"] {
+    for name in [
+        "documentation",
+        "memory",
+        "person",
+        "project",
+        "code",
+        "work",
+    ] {
         stabilize_budget(&mut packet)?;
         if packet["budget"]["estimated_tokens"]
             .as_u64()
@@ -566,7 +630,14 @@ fn bound_packet(mut packet: Value, budget: u32) -> Result<Value, ContextError> {
     stabilize_budget(&mut packet)?;
     // Omission metadata can add bytes at the boundary. Repeat admission on the
     // complete packet, retaining only fixed-size metadata when necessary.
-    for name in ["documentation", "person", "project", "code", "work"] {
+    for name in [
+        "documentation",
+        "memory",
+        "person",
+        "project",
+        "code",
+        "work",
+    ] {
         if packet["budget"]["estimated_tokens"]
             .as_u64()
             .unwrap_or(u64::MAX)
@@ -740,6 +811,103 @@ mod tests {
             "a documentation payload must not change the person budget; \
              bound_packet drops documentation before person"
         );
+    }
+
+    #[test]
+    fn non_person_budget_tokens_excludes_memory_regardless_of_its_payload() {
+        let mut small = json!({
+            "budget": {"requested_tokens":0, "estimated_tokens":0, "serialized_bytes":0, "estimator":"ceil_utf8_bytes_div4"},
+            "layers": {
+                "person": Value::Null,
+                "code": {"status":"ok", "data": {"some":"code data"}},
+            },
+        });
+        let mut large = small.clone();
+        small["layers"]["memory"] = layer("ok", json!({"engrams": []})).unwrap();
+        large["layers"]["memory"] = layer("ok", json!({"engrams": vec!["a lesson"; 50]})).unwrap();
+        assert_eq!(
+            non_person_budget_tokens(&small).unwrap(),
+            non_person_budget_tokens(&large).unwrap(),
+            "bound_packet drops memory before person, so it must not take person's share"
+        );
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn memory_layer_serves_lessons_for_changed_files_and_only_from_a_fresh_index() {
+        let root = tempfile::tempdir().unwrap();
+        let tasks = root.path().join(".mastermind/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+        let lesson = |id: &str, status: &str| {
+            format!(
+                "\n## {id}\n\n- **Status:** {status}\n- **Kind:** `gotcha`\n- **Anchors:** `src/a.rs`\n- **Reusable lesson:** Keep a() in sync with the docs.\n"
+            )
+        };
+        std::fs::write(
+            tasks.join("_lessons.md"),
+            format!(
+                "# Project lessons\n{}{}",
+                lesson("lesson-a", "active"),
+                lesson("lesson-b", "candidate")
+            ),
+        )
+        .unwrap();
+        git(root.path(), &["init", "-q"]);
+        git(root.path(), &["add", "."]);
+        git(root.path(), &["commit", "-qm", "base"]);
+        std::fs::write(root.path().join("src/a.rs"), "fn a() { 1; }\n").unwrap();
+        let database = root.path().join("mmcg.db");
+        let mut store = Store::open(&database).unwrap();
+        crate::indexer::Indexer::new(root.path())
+            .index_all(&mut store, true)
+            .unwrap();
+        let options = ContextOptions {
+            since: "HEAD".into(),
+            paths: Vec::new(),
+            role: queries::BriefRole::parse("executor").unwrap(),
+            workflow: None,
+            query: None,
+            budget_tokens: 8000,
+        };
+        let packet = build(root.path(), Some(&store), &options, None).unwrap();
+        let memory = &packet["layers"]["memory"];
+        assert_eq!(memory["status"], "ok", "{memory}");
+        let ids: Vec<_> = memory["data"]["engrams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|engram| engram["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["lesson-a"]);
+        assert_eq!(
+            memory["data"]["engrams"][0]["matched"][0],
+            "selector:src/a.rs"
+        );
+
+        // The Markdown changed after indexing, so the index may serve a lesson
+        // the file no longer has.
+        std::fs::write(tasks.join("_lessons.md"), "# Project lessons\n").unwrap();
+        let packet = build(root.path(), Some(&store), &options, None).unwrap();
+        assert_eq!(packet["layers"]["memory"]["status"], "index_not_fresh");
+        assert!(packet["layers"]["memory"]["data"].is_null());
     }
 
     // Fake view shaped like `person_layer`: fixed skeleton, ~105-token cards popped to fit,

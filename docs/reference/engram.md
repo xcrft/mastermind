@@ -55,7 +55,7 @@ controller and reviewers already write. Engram memory reads these fields:
 - **Triggers:** `check:api-version`, `error:E0502`
 - **Strength:** 4
 - **Last verified:** 2026-11-27
-- **Accepted hash:** 5d0c…64 hex digits…a91e
+- **Accepted hash:** 7b8b167949249e2677462fcaa0aa60be279e03b49c4d5770ac0905b559cd21e0
 - **Accepted by:** `Alina Glumova`
 - **Provenance:** planner review of the audit candidate
 - **Evidence:** `.mastermind/tasks/042-rate-limiter/audit.json`

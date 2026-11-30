@@ -1055,8 +1055,24 @@ enum EngramCmd {
         by: Option<String>,
         /// Skip the question when there is no terminal, after a person has
         /// read the entry.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "auto")]
         assume_reviewed: bool,
+        /// Accept with no person: only if the deterministic gate passes and
+        /// `--verdict` holds an `accept` verdict from the lesson reviewer for
+        /// this exact lesson. Writes `Accepted by: auto-review <gate>`.
+        #[arg(long, requires = "verdict", conflicts_with = "by")]
+        auto: bool,
+        /// The reviewer verdict file for `--auto`.
+        #[arg(long, requires = "auto")]
+        verdict: Option<PathBuf>,
+    },
+    /// Print the review packet the lesson reviewer judges for `--auto`: the
+    /// fenced lesson, its anchors, the review hash its verdict must quote and
+    /// gate checks that already fail.
+    ReviewPacket {
+        id: String,
+        #[arg(long, default_value = ".", value_parser = absolute_path)]
+        root: PathBuf,
     },
     /// Hash a line range or symbol in the current files and add it to the
     /// entry's `Anchors`: `src/a.rs#L10-L24`, `src/a.rs#L10` or
@@ -2992,15 +3008,34 @@ fn run_cli_inner(
             let index_path = index_path_for_root(index_override.as_deref(), &root);
             commands::engram::anchor(&root, &id, &target, &index_path)?;
         }
+        Cmd::Engram(EngramCmd::ReviewPacket { id, root }) => {
+            let index_path = index_path_for_root(index_override.as_deref(), &root);
+            commands::engram::review_packet(&root, &id, &index_path)?;
+        }
+        Cmd::Engram(EngramCmd::Accept {
+            id,
+            root,
+            auto: true,
+            verdict: Some(verdict),
+            ..
+        }) => {
+            let index_path = index_path_for_root(index_override.as_deref(), &root);
+            if !commands::engram::auto_accept(&root, &id, &verdict, &index_path)? {
+                std::process::exit(1);
+            }
+        }
         Cmd::Engram(command) => {
             use mmcg::engram::review::Action;
             let request = match command {
-                EngramCmd::Anchor { .. } => unreachable!("handled above"),
+                EngramCmd::Anchor { .. } | EngramCmd::ReviewPacket { .. } => {
+                    unreachable!("handled above")
+                }
                 EngramCmd::Accept {
                     id,
                     root,
                     by,
                     assume_reviewed,
+                    ..
                 } => commands::engram::Request {
                     id,
                     root,

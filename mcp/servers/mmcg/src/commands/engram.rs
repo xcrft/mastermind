@@ -1,4 +1,4 @@
-//! `mastermind engram accept|reject|confirm|anchor`: review of one project
+//! `mastermind engram accept|reject|confirm|anchor|review-packet`: review of one project
 //! lesson. Accept and confirm make text reach agents, so they ask on a
 //! terminal and refuse to run without one unless `--assume-reviewed` is
 //! passed. That stops a script from accepting by accident. It does not prove
@@ -91,4 +91,57 @@ pub fn anchor(
     let outcome = review::add_anchor(root, store.as_ref(), id, target)?;
     println!("{}", serde_json::to_string_pretty(&outcome)?);
     Ok(())
+}
+
+fn today() -> Result<String, Box<dyn std::error::Error>> {
+    Ok(mmcg::lessons::ymd_from_unix(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs(),
+    ))
+}
+
+/// `mastermind engram review-packet <id>`.
+pub fn review_packet(
+    root: &Path,
+    id: &str,
+    index_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_read_only_for_root(index_path, root).ok();
+    let home = mmcg::engram::default_home();
+    let packet = review::auto::review_packet(root, store.as_ref(), home.as_deref(), id)?;
+    println!("{}", serde_json::to_string_pretty(&packet)?);
+    Ok(())
+}
+
+/// `mastermind engram accept <id> --auto --verdict <file>`. Prints the
+/// outcome and returns whether the lesson was accepted. No terminal is
+/// needed: the gate and the verdict decide.
+pub fn auto_accept(
+    root: &Path,
+    id: &str,
+    verdict: &Path,
+    index_path: &Path,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    // One byte past the limit is enough for the gate to refuse it.
+    let mut verdict_text = String::new();
+    std::fs::File::open(verdict)
+        .and_then(|file| {
+            use std::io::Read;
+            file.take(review::auto::VERDICT_MAX_BYTES as u64 + 1)
+                .read_to_string(&mut verdict_text)
+        })
+        .map_err(|error| format!("engram_verdict_unreadable: {error}"))?;
+    let store = Store::open_read_only_for_root(index_path, root).ok();
+    let home = mmcg::engram::default_home();
+    let outcome = review::auto::auto_accept(
+        root,
+        store.as_ref(),
+        home.as_deref(),
+        id,
+        &verdict_text,
+        &today()?,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&outcome)?);
+    Ok(outcome.accepted)
 }

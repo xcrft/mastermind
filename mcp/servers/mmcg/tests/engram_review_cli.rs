@@ -146,3 +146,101 @@ fn reject_needs_no_terminal_because_it_serves_nothing() {
     );
     assert!(lessons_file(&root).contains("- **Status:** resolved\n"));
 }
+
+#[test]
+fn auto_accept_needs_no_terminal_but_a_verdict_for_this_lesson() {
+    let (temp, root, home) = fixture();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lint.rs"), "fn lint() {}\n").unwrap();
+    let added = mmcg(&root, &home, &["engram", "anchor", ID, "src/lint.rs#L1"]);
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+
+    for args in [
+        &["engram", "accept", ID, "--auto"][..],
+        &[
+            "engram",
+            "accept",
+            ID,
+            "--auto",
+            "--verdict",
+            "v.json",
+            "--by",
+            "X",
+        ][..],
+        &[
+            "engram",
+            "accept",
+            ID,
+            "--auto",
+            "--verdict",
+            "v.json",
+            "--assume-reviewed",
+        ][..],
+    ] {
+        assert!(!mmcg(&root, &home, args).status.success(), "{args:?}");
+    }
+
+    let packet = mmcg(&root, &home, &["engram", "review-packet", ID]);
+    assert!(
+        packet.status.success(),
+        "{}",
+        String::from_utf8_lossy(&packet.stderr)
+    );
+    let packet: serde_json::Value = serde_json::from_slice(&packet.stdout).unwrap();
+    assert_eq!(packet["gate_failures"], serde_json::json!([]));
+    let verdict = |answer: &str| {
+        serde_json::json!({
+            "schema": packet["schema"],
+            "gate": packet["gate"],
+            "id": packet["id"],
+            "review_hash": packet["review_hash"],
+            "verdict": answer,
+            "reason": "The formatter rule matches the lint step in the file.",
+        })
+        .to_string()
+    };
+    let path = temp.path().join("verdict.json");
+    let path_arg = path.to_str().unwrap();
+
+    fs::write(&path, verdict("reject")).unwrap();
+    let before = lessons_file(&root);
+    let refused = mmcg(
+        &root,
+        &home,
+        &["engram", "accept", ID, "--auto", "--verdict", path_arg],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    let outcome: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(outcome["accepted"], false);
+    assert_eq!(
+        outcome["gate_failures"],
+        serde_json::json!(["reviewer_rejected"])
+    );
+    assert_eq!(lessons_file(&root), before);
+
+    fs::write(&path, verdict("accept")).unwrap();
+    let accepted = mmcg(
+        &root,
+        &home,
+        &["engram", "accept", ID, "--auto", "--verdict", path_arg],
+    );
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert_eq!(outcome["accepted"], true);
+    assert_eq!(outcome["served"], true);
+    assert!(lessons_file(&root).contains("- **Accepted by:** `auto-review engram-auto-v1`\n"));
+    assert_eq!(
+        fs::read_dir(home.join(".mastermind/engram-accepted"))
+            .unwrap()
+            .count(),
+        1
+    );
+}

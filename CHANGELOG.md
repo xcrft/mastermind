@@ -147,6 +147,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extractor or concept contract prints the sentence `query` prints, which names
   the contract, instead of `schema_incompatible`.
 
+### Security
+
+- `curve25519-dalek` is updated to 5.1.0 for RUSTSEC-2026-0620. It comes
+  in through `ed25519-dalek` 3.0.0. The bug is in the AVX-512 backend
+  only, and 5.0.0 does not enable that backend unless the crate is built
+  with `--cfg curve25519_dalek_backend="avx512"` or AVX-512 target
+  features.
+
 ## [5.0.0] - 2026-11-27
 
 ### Breaking

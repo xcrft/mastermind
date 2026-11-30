@@ -1,4 +1,5 @@
-//! CLI index commands outside a Git work tree answer `not_a_repository`.
+//! Default-index CLI commands outside a Git work tree answer `not_a_repository`.
+//! `doctor` still writes a report in that folder.
 
 use std::process::Command;
 
@@ -236,6 +237,38 @@ fn map_outside_git_does_not_print_a_foreign_leftover_map() {
         !text.contains("planted") && !text.contains("src/lib.rs"),
         "foreign map data leaked:\n{text}"
     );
+}
+
+#[test]
+fn doctor_outside_git_still_reports_and_does_not_print_a_foreign_map() {
+    let root = folder_outside_git();
+    let (_repo, planted) = plant_indexed_repo();
+    let state = root.path().join(".mastermind");
+    std::fs::create_dir(&state).unwrap();
+    let db = state.join("mmcg.db");
+    copy_index(&planted, &db);
+
+    let output = mmcg()
+        .args(["doctor", "--json"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(
+        !text.contains("not_a_repository") && !text.contains("outside a Git work tree"),
+        "doctor must not abort at the git gate:\n{text}"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {text}"));
+    let checks = report["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing checks: {text}"));
+    assert!(!checks.is_empty(), "{text}");
+    assert!(
+        !text.contains("planted") && !text.contains("src/lib.rs"),
+        "foreign map data leaked:\n{text}"
+    );
+    assert!(db.is_file(), "the leftover index must stay as it is");
 }
 
 #[test]

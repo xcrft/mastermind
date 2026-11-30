@@ -69,8 +69,10 @@ opens read-only and is never written. Structural tools then answer
 still holds graph rows is not claimed and not served. The answer is
 `leftover_unrooted`. Outside a Git work tree, `serve` does not create the
 file. A leftover index there is left as it is, even when it records this
-folder or another root, and index tools and the CLI answer `not_a_repository`
-(outside a Git work tree), including when that leftover has an older schema.
+folder or another root, and index tools and default-index CLI commands
+answer `not_a_repository` (outside a Git work tree), including when that
+leftover has an older schema.
+`doctor` still runs and reports leftover or index problems in its checks.
 If Git is missing or the probe times out, the answer is `git_unavailable`.
 `mmcg_effort_route` and `mmcg_profile` still run.
 

@@ -2180,6 +2180,7 @@ fn command_default_index_root(cmd: &Cmd) -> Result<Option<PathBuf>, Box<dyn std:
         | Cmd::Verification(_)
         | Cmd::Miner(_)
         | Cmd::Context(ContextCmd::Doctor { .. })
+        | Cmd::Doctor(_)
         | Cmd::Facts(FactCmd::Keygen { .. } | FactCmd::Sign { .. } | FactCmd::Verify { .. }) => {
             None
         }
@@ -2205,7 +2206,6 @@ fn command_default_index_root(cmd: &Cmd) -> Result<Option<PathBuf>, Box<dyn std:
         | Cmd::Facts(FactCmd::Adapt { root, .. })
         | Cmd::VerifySpec(VerifySpecArgs { root, .. })
         | Cmd::AuditSpec(AuditSpecArgs { root, .. })
-        | Cmd::Doctor(DoctorArgs { root, .. })
         | Cmd::Ci(CiArgs { root, .. })
         | Cmd::RunTask(RunTaskArgs { root, .. }) => Some(root.clone()),
         Cmd::Engram(

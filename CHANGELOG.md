@@ -158,6 +158,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now derives FTS5 shadow tables from real virtual tables, and a planted
   table, trigger or view counts as data. `index .` refuses an unrooted leftover
   before a writable open, so it does not create `-wal` or `-shm` beside it.
+  `doctor` is not in that gate: it still runs outside a Git work tree and
+  reports leftover or index problems in its checks, rather than aborting with
+  `not_a_repository` before writing a report.
 - `mastermind doctor` treats the `mmcg` entry `init` writes, with
   `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical when that
   id is the client that owns the config file (`.mcp.json` and the Claude user

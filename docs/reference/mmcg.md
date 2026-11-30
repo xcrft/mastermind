@@ -180,9 +180,10 @@ records another root stays unread. CLI index commands (`status`, `query`,
 and do not print that foreign data, as MCP already does. Outside a Git work
 tree, `serve` does not create `.mastermind/mmcg.db`. A leftover file there is
 left as it is, even when it records this folder or another root, and index
-tools and the CLI answer `not_a_repository` (outside a Git work tree) instead
-of opening it. If Git is missing or the probe times out, the answer is
-`git_unavailable`. `mmcg_effort_route` and `mmcg_profile` still run.
+tools and default-index CLI commands answer `not_a_repository` (outside a Git
+work tree) instead of opening it. `doctor` still runs and reports leftover or
+index problems in its checks. If Git is missing or the probe times out, the
+answer is `git_unavailable`. `mmcg_effort_route` and `mmcg_profile` still run.
 `mastermind index .` still indexes a folder that is not a Git work tree, but
 it refuses an unrooted leftover before a writable open, so it does not create
 `-wal` or `-shm` beside that file. `serve --root` through a symlink to a work

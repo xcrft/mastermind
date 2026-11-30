@@ -23,8 +23,9 @@ Run commands from the repository you inspect.
 | `repo-map` | Build a question-specific shortlist | [Question-specific shortlist](#question-specific-shortlist-repo-map) |
 | `concept`, `concept-review` | Find symbols by concept and review their relevance | [Concept search](concept-search.md) |
 | `brief`, `history`, `why`, `context` | Build role context and search project history | [Project history](#project-history-and-role-context) |
-| `query engrams`, `query engram-anchor` | Read reviewed lessons tied to code and write their anchors | [Engram memory](engram.md) |
-| `engram accept`, `engram reject`, `engram confirm` | Review a project engram by its `lesson-` id. Accept and confirm ask on a terminal, or need `--assume-reviewed` | [Engram memory](engram.md#review) |
+| `query engrams` | Read reviewed lessons tied to code | [Engram memory](engram.md) |
+| `engram anchor <id> <path#fragment>` | Hash a code span and add it to an engram's `Anchors`. Prints no hash, and refuses secret files | [Engram memory](engram.md#anchors) |
+| `engram accept`, `engram reject`, `engram confirm` | Review a project engram by its `lesson-` id. Accept and confirm record the entry in the local acceptance store, and ask on a terminal or need `--assume-reviewed` | [Engram memory](engram.md#review) |
 | `team` | Lock and query a graph across repositories | [Team graph](../team-graph.md) |
 | `policy` | Check architecture rules | [Policy as code](policy.md) |
 | `ui`, `review` | Review a change locally or export evidence | [Lens and review export](lens.md) |

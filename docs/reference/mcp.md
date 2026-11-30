@@ -226,7 +226,7 @@ and the Markdown file stays the source of truth.
 | `mmcg_history` | `query`, optional `kind`, `top` (default 10, max 50), `document_graph` | Ranked project history. See [history search](#history-search) |
 | `mmcg_docs` | `query`, optional `top` (default 10, max 50) | Markdown sections from the history corpus, root `README.md` and `docs/**/*.md`, with heading chains and line ranges. An older section parser reports `section_extractor_current: false` and withholds excerpts. Docs with detected secrets are skipped |
 | `mmcg_project_profile` | Optional `query` (max 256 characters), `top` (default 12, max 32) | Sections and claim candidates from the root `CONTEXT.md`. See [project profile](#project-profile) |
-| `mmcg_engrams` | Optional `paths`, `symbols`, `triggers` (32 selectors in total), `scope` (`project` by default, `all` or `personal`), `top` (default 8, max 32) | Accepted active lessons, read live from the lessons files, with the chosen entries' hashed anchors checked against the current files. Personal lessons only when `scope` asks for them. See [engram memory](engram.md) |
+| `mmcg_engrams` | Optional `paths`, `symbols`, `triggers` (32 selectors in total), `scope` (`project` by default, `all` or `personal`), `top` (default 8, max 32) | Active lessons accepted on this machine, read live from the lessons files, escaped and fenced, with the chosen entries' hashed anchors checked against the current files. Personal lessons only when `scope` asks for them. See [engram memory](engram.md) |
 | `mmcg_context` | `since`, `role`, optional `paths`, `workflow`, `query`, `budget_tokens` (1,024-16,000, default 8,000) | A read-only context packet. See [context packets](persona.md#context-packets) |
 | `mmcg_profile` | Optional `paths` (max 64), `role`, `workflow`, `budget_tokens` (256-8,000, default from `init --profile-budget`, else 4,000) | The reviewed personal profile. See [profile access](persona.md#profile-access) |
 | `mmcg_mining_submit` | `ticket_id` from the prompt hook, `candidates` (0-2 objects with `when`, `behavior`, `exception`, `evidence_kind`, `quote`) | Stages candidates that cite exact user prose. See [mining in the current task](persona.md#mining-in-the-current-task) |
@@ -244,6 +244,7 @@ under `docs/adr`, `docs/adrs`, `docs/decisions`, `adr`, `adrs` and
 | `kind: architecture_decision` | Exact filter for ADRs |
 | `candidate` lessons | Unresolved signals, not active guidance |
 | `indexed_total` | Exact for the admitted corpus. `skipped_artifacts` and `corpus_truncated` say what was left out |
+| `secret_lines_redacted` | Title and excerpt lines replaced with `[secret-like text redacted]` by the [secret-looking text](engram.md#secret-looking-text) test |
 | `freshness` | `fresh`, `stale`, `incomplete` (work cap), `snapshot_changed` or `unknown` |
 | Limits | 1 MiB per artifact, 5,000 artifacts, 32 MiB in total |
 | `document_graph` | A packet under `.mastermind/research`, checked live and reported apart from index freshness. It never changes `verification: unverified`. CLI form `--document-graph <path>` |

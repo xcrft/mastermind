@@ -111,7 +111,7 @@ mastermind ui --since HEAD --role executor --context-path src/service.rs --profi
 | `project` | Root `CONTEXT.md` sections and candidate claims selected by `query` |
 | `documentation` | Relevant Markdown sections, or `not_requested` without a query |
 | `code` | Repository diff against `since`. Personal path filters do not narrow it |
-| `memory` | Accepted active project [engrams](engram.md) for the requested paths and the changed paths and symbols, read live from the lessons file, with anchors hashed again and each lesson in its own fence. Personal lessons are not in the packet |
+| `memory` | Active project [engrams](engram.md) accepted on this machine for the requested paths and the changed paths and symbols, read live from the lessons file, with anchors hashed again. Each lesson's text fields are only in its own fence. Personal lessons are not in the packet |
 | `work` | At most 20 task records, with `current_checkout: not_verified` |
 
 Every layer keeps its status, digest and omission reasons. A stale, missing or

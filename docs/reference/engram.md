@@ -15,6 +15,12 @@ read and holds the symbols that symbol anchors are checked against.
 | Project | `.mastermind/tasks/_lessons.md`, at most 1 MiB | Hashed anchors and path selectors | Yes |
 | Personal | `~/.mastermind/lessons.md`, at most 256 KiB | Path selectors only | CLI yes, MCP only when asked |
 
+The personal file is trusted local state. It lives in the user's home, only
+its owner writes it, and an `active` personal entry is served with no
+acceptance step. A project entry comes from the repository, which anyone with
+push access can change, so it is served only after a local
+[acceptance](#acceptance).
+
 The lessons writer keeps a lock file, `.mastermind/tasks/_lessons.md.lock`,
 beside the project file. It is local state like the rest of `.mastermind/`,
 which `mastermind init` keeps out of git, and it is never read as a task or a
@@ -32,8 +38,7 @@ controller and reviewers already write. Engram memory reads these fields:
 | Field | Required | Meaning |
 |---|---|---|
 | `Status` | Yes | Only `active` entries are served as guidance. `candidate`, `resolved` and `superseded` are counted, not served |
-| `Accepted hash` | Project entries | Written by `engram accept`. A project entry is served only while this matches its current text. See [acceptance](#acceptance) |
-| `Accepted by` | No | The reviewer's name, written by `engram accept` |
+| `Accepted by` | No | The reviewer's name, written by `engram accept`. It is a name, not proof of who ran the command |
 | `Kind` | Yes | What the lesson is about, for example `failure`, `fix`, `gotcha`, `sync_rule` or `decision` |
 | `Reusable lesson` | Yes | The guidance text, at most 1,000 characters |
 | `Anchors` | No | Code spans, separated by commas. See [anchors](#anchors) |
@@ -55,7 +60,6 @@ controller and reviewers already write. Engram memory reads these fields:
 - **Triggers:** `check:api-version`, `error:E0502`
 - **Strength:** 4
 - **Last verified:** 2026-11-27
-- **Accepted hash:** 7b8b167949249e2677462fcaa0aa60be279e03b49c4d5770ac0905b559cd21e0
 - **Accepted by:** `Alina Glumova`
 - **Provenance:** planner review of the audit candidate
 - **Evidence:** `.mastermind/tasks/042-rate-limiter/audit.json`
@@ -73,21 +77,32 @@ controller and reviewers already write. Engram memory reads these fields:
 | Path selector | `src/limits.rs`, `docs/api/**` | Not hashed. Only used to select the lesson |
 
 `<hash>` is the first 16 hex digits of SHA-256 over the anchored lines, with
-line endings normalised to LF and no trailing newline. `mastermind query
-engram-anchor <path#fragment>` prints an anchor with its current hash, so
-nobody computes it by hand. A symbol fragment that looks like `L<number>` is
-read as a line range.
+line endings normalised to LF and no trailing newline. `mastermind engram
+anchor <id> <path#fragment>` hashes the target and writes the anchor into the
+entry, so nobody computes the hash by hand. It prints the target and the
+status, never the hash. An `active` entry needs `engram accept` again after a
+new anchor. A symbol fragment that looks like `L<number>` is read as a line
+range.
 
 Each hashed anchor gets one status on read. Only the status leaves mmcg. The
-current hash of a file is never part of an answer, so an anchor cannot be used
-to learn the hash of a file such as `.env`.
+current hash of a file is never part of an answer.
+
+A hashed anchor may not point at a secret file: any path segment `.git`, a
+`.env` file in any spelling (`.env`, `.envrc`, `.env.production`,
+`prod.env`), a `.pem`, `.key`, `.p12`, `.pfx`, `.jks`, `.keystore` or `.kdbx`
+file, an SSH key such as `id_rsa` or `id_ed25519`, the secret files the
+permission lint knows (such as `.npmrc` and `.ssh`), or a path that itself
+looks like a secret. Otherwise the anchor status would confirm or refute a
+guess at one line of the file. `engram anchor` refuses such a target with
+`engram_anchor_path_secret`, an entry that carries one is invalid as a whole
+and never served or accepted, and the anchor checker never opens such a file.
 
 | Status | Meaning | Effect on the entry |
 |---|---|---|
 | `verified` | Hash matches the current file | Served normally |
 | `changed` | File or symbol exists, hash differs | `needs_reverify`, score times 0.25 |
 | `missing` | File, lines or symbol are gone | `needs_reverify`, score times 0.1 |
-| `unchecked` | File could not be read within limits, or the request used up its check budget | Score times 0.75 |
+| `unchecked` | File could not be read within limits, or the request used up its check budget | `needs_reverify`, score times 0.75 |
 
 Personal entries cannot carry hashed anchors, because a hash binds one
 repository revision. They are counted as invalid and the entry keeps only its
@@ -95,18 +110,35 @@ selectors and triggers.
 
 ## Acceptance
 
-`engram accept` binds a project entry to its text. It writes `Accepted hash`,
-the SHA-256 of the entry's id, `Kind`, `Reusable lesson` (with whitespace
-collapsed), `Anchors` and `Triggers`. `Status`, `Strength` and the dates are
-not part of it, so `engram confirm` keeps the acceptance.
+`engram accept` and `engram confirm` record a project entry as accepted on
+this machine. The record is an empty file named after the entry's acceptance
+hash in `~/.mastermind/engram-accepted/`, a directory only the user can read
+(mode 0700 on Unix). Nothing else writes there.
 
-A project entry is served only when it is `active` and its `Accepted hash`
-matches. An entry typed as `active` by hand, or an accepted entry whose
-lesson, anchors or triggers were edited later, is counted in `unaccepted` and
-not served until a person runs `engram accept` on it again. The hash is not a
-signature. It stops edits that skip review, and anyone who can write the file
-and run mmcg can still accept an entry. Personal entries are the owner's own
-file and need no hash.
+The store is in the home directory and not in the repository on purpose. A
+repository author controls every byte of the lessons file, so any proof of
+review kept in the file can be committed with the lesson. A file in the
+reviewer's home cannot. The store is keyed by hash alone, so an acceptance
+holds when the repository is cloned again or moved, and it holds for the
+same text in any repository on this machine. A second machine needs its own
+`engram accept`.
+
+The acceptance hash is SHA-256 over the entry's id, `Status`, `Kind`,
+`Reusable lesson`, `Task`, `Anchors` and `Triggers` (each list sorted),
+`Strength`, `Created`, `Last seen`, `Last verified` and `Accepted by`.
+
+A project entry is served only when it is `active` and its current hash is in
+the local store. An entry typed as `active` by hand, an entry committed as
+`active` by someone else, and an accepted entry with any of those fields
+edited later are all counted in `unaccepted` and not served until a person on
+this machine runs `engram accept` on it. `engram confirm` changes `Strength`
+and `Last verified`, so it records the new hash and forgets the old one.
+Fields the hash does not name, such as `Provenance` and `Evidence`, can change
+without breaking the acceptance. Personal entries need no acceptance.
+
+The store says that `engram accept` ran as this user. It does not prove that
+a person read the entry. See [review](#review) for what the terminal question
+does and does not stop.
 
 ## Retrieval
 
@@ -119,11 +151,11 @@ returns the strongest active lessons.
 | Symbol anchor named by a requested symbol | 3 |
 | Hashed anchor in a requested path | 2 |
 | Path selector covering a requested path | 1 |
-| Only a broad selector such as `**` or `*.rs` | 0.25, once per entry |
+| Only a broad selector such as `**`, `src/**` or `src/f?.rs` | 0.25, once per entry |
 
-A selector is broad when its first path segment has a glob character. A broad
-match counts once however many paths were asked about, so a weak lesson about
-the exact file ranks above a strong lesson that matches everything.
+A selector is broad when it has any glob character (`*`, `?`, `[` or `{`). A
+broad match counts once however many paths were asked about, so a weak lesson
+about the exact file ranks above a strong lesson that matches a whole tree.
 
 Ranking runs in this order:
 
@@ -132,8 +164,16 @@ Ranking runs in this order:
    since `Last verified`, or `Last seen` and `Created` when it is missing. The
    logarithm keeps `Strength: 100` at about three times `Strength: 1`.
 2. Entries are taken by base score until `top` are chosen. At most 2 chosen
-   entries share one `Task`, and at most 2 share one path selector. The rest
-   are counted in `capped`.
+   entries share a cap group, and an entry is skipped when any of its groups
+   is full. The rest are counted in `capped`. An entry's groups are:
+   - its `Task`, or for an entry with no `Task`, its whole set of anchors and
+     triggers, with selectors normalised as below and order ignored
+   - each trigger and symbol it matched
+   - each file of a hashed anchor it matched
+   - each selector it matched, normalised. A literal selector is its own
+     group. A glob is grouped by the literal directories in front of its first
+     glob segment, so `src/f?.rs`, `src/f[1].rs`, `src/f1.r?` and `src/**`
+     share the group `src/**`, and `**` or `*.md` share `**`
 3. Hashed anchors are checked only for the chosen entries, at most 64 per
    request. Anchors past the budget are `unchecked` and counted in
    `anchor_checks_skipped`.
@@ -146,7 +186,6 @@ The read path is the CLI and MCP:
 
 ```bash
 mastermind query engrams --path src/limits.rs --trigger check:api-version
-mastermind query engram-anchor 'src/limits.rs#L10-L24'
 ```
 
 The MCP tool is `mmcg_engrams`, with the same `paths`, `symbols`, `triggers`,
@@ -158,19 +197,32 @@ The `memory` layer of a [context packet](persona.md#context-packets) carries
 up to 8 accepted project lessons for the requested paths and the paths and
 symbols changed since `since`. It is dropped for budget right after
 documentation. Personal lessons stay out of context packets, because a packet
-can be handed to a native executor or reviewer. In the packet each lesson is
-`lesson_fenced` instead of `lesson`:
+can be handed to a native executor or reviewer. Every answer carries each
+lesson's free text once more inside a fence, in `fenced`. In the packet the
+loose `lesson`, `kind`, `task` and `triggers` fields are dropped, so the
+fenced copy is the only one:
 
 ```text
 <engram-lesson id="lesson-3f2a9c01d4e5b6a7" fence="9b1e0c7d2a4f6e83">
-Bump the API version in `limits.rs`, `api.rs` and the docs together.
+kind: sync_rule
+task: 042-rate-limiter
+triggers: check:api-version, error:E0502
+anchors: src/limits.rs#L10-L24@0f1e2d3c4b5a6978, src/api.rs#rate_limit@8a7b6c5d4e3f2a10, docs/api/**
+lesson: Bump the API version in `limits.rs`, `api.rs` and the docs together.
 </engram-lesson fence="9b1e0c7d2a4f6e83">
 ```
 
-`&`, `<`, `>` and `"` in the lesson are escaped and control characters become
-spaces, so the text cannot close its fence or open markup of its own. The
-fence value is derived from the id and the text, so one lesson's closing tag
-never matches another's, and the same lesson gives the same packet.
+Every free-text field, inside the fence and in the loose fields of
+`query engrams` and `mmcg_engrams`, gets the same treatment. `&`, `<`, `>` and
+`"` are escaped and control characters become spaces. Characters that could
+fake a tag or hide text are removed: zero-width characters (U+200B to U+200F,
+U+2060 to U+2069, U+FEFF, U+00AD), bidirectional controls (U+202A to U+202E,
+U+061C), tag characters (U+E0000 to U+E007F) and angle brackets that look like
+`<` or `>` (U+FF1C, U+FF1E, U+FE64, U+FE65, U+2039, U+203A, U+2329, U+232A,
+U+27E8, U+27E9, U+3008, U+3009, U+276C to U+2771). The text cannot close its
+fence or open markup of its own. The fence value is derived from the id and
+the fenced text, so one lesson's closing tag never matches another's, and the
+same lesson gives the same packet.
 
 ## Trust
 
@@ -178,9 +230,27 @@ Lesson text comes from the repository, from the controller and from people.
 Engram memory treats all of it as untrusted data.
 
 - An answer has `repository_content_untrusted: true` and `permission_effect: "none"`. A lesson never grants a permission or changes an acceptance criterion.
-- An entry with a secret-looking value in any field is left out of the answer and counted in `omitted_secret`. The same check runs when the file is parsed and again on the text about to be served. It covers key and token patterns, `token:`, `password=` and similar assignments with a real value, `user:password@` in a URL, PEM blocks and long base64 runs. Nothing is redacted in place, because a partly redacted secret is still a leak.
+- An entry with a secret-looking value in any field is left out of the answer and counted in `omitted_secret`. The same check runs when the file is parsed and again on the text about to be served. Nothing is redacted in place, because a partly redacted secret is still a leak. The check is listed under [secret-looking text](#secret-looking-text).
 - Text fields are bounded and control characters are dropped.
-- Only `active` entries are served, and a project entry only while its `Accepted hash` matches. The controller writes `candidate` entries only.
+- Only `active` entries are served, and a project entry only while its hash is in the local acceptance store. The controller writes `candidate` entries only.
+
+### Secret-looking text
+
+The same test guards lesson text and the titles and excerpt lines of
+`query history`. It is a heuristic. It catches these shapes and misses others:
+
+- A known token prefix at the start of a word: `sk-`, `sk_live_`, `sk_test_`, `rk_live_`, `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_`, `github_pat_`, `glpat-`, `xoxa-`, `xoxb-`, `xoxp-`, `AKIA`, `AIza`, `eyJ`, and `npm_`, `pypi-`, `hf_` or `dop_v1_` followed by at least 16 more characters.
+- `password=` or `secret=` anywhere, an AWS access key, a bearer `Authorization` header, and a PEM private key block.
+- PEM armour in any spelling, `BEGIN` or `END` between runs of three or more dashes, as in `--- BEGIN RSA KEY ---`.
+- A key followed by `:`, `=` or `is` and a value. The keys are `token`, `secret`, `password`, `passwd`, `passphrase`, `apikey`, `api_key`, `api-key`, `api key`, `access key`, `secret key` and `private key`, also inside a longer name such as `SECRET_ACCESS_KEY` or `db_password`. The value counts when it looks generated (6 or more characters with letters and digits or symbols, or mixed case, or 16 or more hex digits), or when it is a plain word of 6 or more characters that ends the clause, as in `the password is swordfish.`. A placeholder such as `<token>` or `${DB_PASSWORD}` is not a value. A plain word followed by more prose is not one either, so `password: at least 12 characters` and `Never log the secret: always mask it` pass. A word that describes a state, such as `required`, `invalid`, `expired`, `stored` or `masked`, does not count when it ends the clause.
+- `user:password@` in a URL.
+- A run of 40 or more base64 characters with upper and lower case and either a digit or `+`, or letters whose case looks random. Hex digests and paths with a `/` every few characters do not count.
+- The same base64 split by spaces into 3 or more groups of 4 or more characters, most of them looking generated.
+
+`query history` replaces each matching title or excerpt line with
+`[secret-like text redacted]` and reports the number in
+`secret_lines_redacted`. Lesson entries are never redacted in place. They are
+left out whole.
 
 ## Writes
 
@@ -209,23 +279,31 @@ A person reviews project entries from the CLI. No MCP tool can make an entry
 agent produces lands as `candidate`, and only a person makes it `active`.
 
 ```bash
-mastermind query engram-anchor 'src/limits.rs#limit'
+mastermind engram anchor lesson-9c5e96a079fd6592 'src/limits.rs#limit'
 mastermind engram accept lesson-9c5e96a079fd6592
 mastermind engram confirm lesson-9c5e96a079fd6592
 ```
 
 | Command | Needs | Changes |
 |---|---|---|
-| `engram accept <id> [--by <name>]` | A `candidate` whose `Reusable lesson` has been written, or an `active` entry whose text no longer matches its `Accepted hash` | `Status: active`, `Last verified` today, `Accepted hash`, `Accepted by` |
+| `engram anchor <id> <path#fragment>` | A `candidate` or `active` entry with fewer than the maximum anchors, and a target that is not a secret file | Adds the hashed anchor to `Anchors`. Prints the target and status, not the hash |
+| `engram accept <id> [--by <name>]` | A `candidate` whose `Reusable lesson` has been written, or an `active` entry that is not accepted on this machine | `Status: active`, `Last verified` today, `Accepted by`, and the hash in the local store |
 | `engram reject <id>` | A `candidate` | `Status: resolved`. A pending lesson becomes `rejected in review on <date>` |
-| `engram confirm <id>` | An accepted `active` entry | `Strength` up by one, at most 100, and `Last verified` today |
+| `engram confirm <id>` | An `active` entry accepted on this machine | `Strength` up by one, at most 100, `Last verified` today, and the new hash in the local store |
 
 `accept` and `confirm` print the entry on a terminal and ask before they
 write. Without a terminal they refuse with `engram_review_needs_terminal`,
-unless `--assume-reviewed` says a person already read the entry. Use the flag
-only in a script a person runs after reading it. `--by` sets `Accepted by`,
-and it defaults to `git config user.name`. `reject` serves nothing, so it
-needs neither.
+unless `--assume-reviewed` is passed. Use the flag only in a script a person
+runs after reading the entry. `reject` serves nothing, so it needs neither.
+
+The terminal question is not a check that a person is there. It stops a
+script or a tool call that runs the command by accident. An agent with a
+shell can open a pseudo-terminal and answer the question, or pass
+`--assume-reviewed`, and nothing in mmcg can tell that apart from a person.
+Run agents that should not accept lessons without a shell, or in a sandbox
+whose home is not yours. `--by` sets `Accepted by`, and it defaults to
+`git config user.name`. Anyone can type any name there, so `Accepted by` is a
+note, not an authenticated identity.
 
 `accept` and `confirm` refuse an entry with a changed or missing hashed
 anchor, so the anchor has to be written again first. They also refuse an
@@ -242,8 +320,8 @@ commands of slice 4 are what this page describes above. The rest is planned.
 
 | Slice | Scope | Tests protect |
 |---|---|---|
-| 1. Format, anchors and read path | Entry parser, anchor hashing and verification, live reads of both files, `query engrams`, `query engram-anchor`, `mmcg_engrams` | Changed and missing anchors are flagged and ranked down, candidates, unaccepted entries and secrets are never served, personal hashed anchors are refused, a deleted lesson is gone on the next read |
+| 1. Format, anchors and read path | Entry parser, anchor hashing and verification, live reads of both files, `query engrams`, `engram anchor`, `mmcg_engrams` | Changed and missing anchors are flagged and ranked down, candidates, unaccepted entries and secrets are never served, personal hashed anchors are refused, a deleted lesson is gone on the next read |
 | 2. Delivery | A fenced `memory` layer in `mmcg_context` selected by the changed paths and symbols, then a bounded memory section in `mmcg_brief` | Lesson text cannot close its fence, and the layer does not take the person budget |
 | 3. Mechanical writes | A candidate when a declared check fails and then passes after a change, with a `check:<id>` trigger, plus a trigger and path selectors on audit candidates. Still planned: selectors for the files changed between the two check runs | One candidate per check and task, a rerun on the same tree records nothing, unsafe file names never become anchors |
-| 4. Proposals and review | CLI-only `engram accept`, `reject` and `confirm` for people, with a terminal question and an acceptance hash. Still planned: `mmcg_engram_propose` for agents (a verified anchor, a 20 to 600 character lesson, a daily budget), which also needs a decision on which agents may call a writing tool | Review refuses pending lessons, stale anchors and secret-bearing entries and keeps every other byte. Proposals will need a verified anchor and a budget |
+| 4. Proposals and review | CLI-only `engram accept`, `reject` and `confirm` for people, with a terminal question and a local acceptance store. Still planned: `mmcg_engram_propose` for agents (a verified anchor, a 20 to 600 character lesson, a daily budget), which also needs a decision on which agents may call a writing tool | Review refuses pending lessons, stale anchors and secret-bearing entries and keeps every other byte. Proposals will need a verified anchor and a budget |
 | 5. Evaluation | Replay fixtures for precision at k, stale-anchor mutation and a poisoned entry, then a model A/B on repeat failures and tokens per accepted task | The poisoned entry is never served as verified |

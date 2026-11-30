@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- Inside a Git work tree, an unrooted leftover that still holds data now
+  answers `leftover_unrooted` instead of `not_a_repository`. When Git is
+  missing or the work-tree probe times out, the answer is `git_unavailable`.
 - `impact` no longer reports every index it cannot use as `index_stale`. A
   missing or empty index, or one that never indexed a repository, is
   `index_missing`. An older or newer schema is `schema_incompatible`, the code
@@ -144,6 +147,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   index, `index_stale`, or a missing-parent error. A read-only or inspect
   open does not create `-wal` or `-shm` beside the leftover. `serve --root`
   through a symlink to a work tree follows that directory as `cd` would.
+- Default-index CLI commands (`map`, `repo-map`, `temporal`, `policy check`,
+  `context preview`, `ui`, `enrich`, `review export` and the other index
+  commands) now take the same Git work-tree gate in one place, so a new
+  command cannot skip it. A copied foreign `mmcg.db` in a folder that is not
+  a repository no longer makes `map` exit 0 and print that other project's
+  map. In a Git work tree, a leftover that records another root makes
+  `status`, `query`, `map` and the other default-index commands exit non-zero
+  with `index_stale` and without that foreign data. Claiming an empty leftover
+  now derives FTS5 shadow tables from real virtual tables, and a planted
+  table, trigger or view counts as data. `index .` refuses an unrooted leftover
+  before a writable open, so it does not create `-wal` or `-shm` beside it.
 - `mastermind doctor` treats the `mmcg` entry `init` writes, with
   `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical when that
   id is the client that owns the config file (`.mcp.json` and the Claude user

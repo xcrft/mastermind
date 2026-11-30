@@ -61,13 +61,18 @@ Without `--index`, `serve` uses `.mastermind/mmcg.db` in its working directory
 or `--root`. It creates that file only inside a Git work tree. `serve --root`
 through a symlink to a work tree follows that directory as `cd` would. In a
 Git work tree it migrates and refreshes the index when the index records the
-same root, or records no root and holds no graph rows. An index that records
-another root opens read-only and is never written. An unrooted leftover that
-still holds graph rows is not claimed and not served. Outside a Git work
-tree, `serve` does not create the file. A leftover index there is left as it
-is, even when it records this folder or another root, and index tools and the
-CLI answer `not_a_repository`, including when that leftover has an older
-schema. `mmcg_effort_route` and `mmcg_profile` still run.
+same root, or records no root and holds no graph rows. Emptiness ignores only
+`meta` and shadow tables of real FTS5 virtual tables. A planted table, trigger
+or view means the leftover is not empty. An index that records another root
+opens read-only and is never written. Structural tools then answer
+`index_stale` and do not return that foreign graph. An unrooted leftover that
+still holds graph rows is not claimed and not served. The answer is
+`leftover_unrooted`. Outside a Git work tree, `serve` does not create the
+file. A leftover index there is left as it is, even when it records this
+folder or another root, and index tools and the CLI answer `not_a_repository`
+(outside a Git work tree), including when that leftover has an older schema.
+If Git is missing or the probe times out, the answer is `git_unavailable`.
+`mmcg_effort_route` and `mmcg_profile` still run.
 
 A custom `--index` opens read-only, and the server never creates, migrates or
 writes it. Refresh it with `mastermind --index PATH index ROOT`. `serve` reads a

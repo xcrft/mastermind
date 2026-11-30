@@ -1,9 +1,10 @@
 //! Review edits a person makes to project engrams: accept, reject and confirm.
 //!
-//! These run from the CLI only. No MCP tool reaches them, so an agent can
-//! propose a lesson but never make one `active`. Every edit goes through the
-//! lessons lock and is parsed back before it is published, so a review can't
-//! leave an entry that the reader would drop.
+//! These run from the CLI only. No MCP tool reaches them. `accept` writes an
+//! acceptance hash of the lesson text, anchors and triggers, and only an entry
+//! whose current text still has that hash is served. Every edit goes through
+//! the lessons lock and is parsed back before it is published, so a review
+//! can't leave an entry that the reader would drop.
 
 use super::{parse, pending, Anchor, AnchorChecker, AnchorStatus, Entry, Scope, MAX_STRENGTH};
 use crate::store::Store;
@@ -12,7 +13,8 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// `candidate` to `active`, once the lesson has been written.
+    /// `candidate` to `active`, once the lesson has been written. Also binds
+    /// an `active` entry again after its text was edited.
     Accept,
     /// `candidate` to `resolved`, recording that review found nothing to keep.
     Reject,
@@ -38,25 +40,101 @@ pub struct Outcome {
     pub status: String,
     pub strength: u32,
     pub last_verified: Option<String>,
+    pub accepted_by: Option<String>,
+    pub served: bool,
 }
 
-/// Apply `action` to the project entry `id`. `today` is `YYYY-MM-DD`.
+/// Who is reviewing and when. `reviewer` is written as `Accepted by`.
+pub struct Reviewer<'a> {
+    pub name: &'a str,
+    /// `YYYY-MM-DD`.
+    pub today: &'a str,
+}
+
+/// Apply `action` to the project entry `id`.
 pub fn review(
     repo_root: &Path,
     store: Option<&Store>,
     id: &str,
     action: Action,
-    today: &str,
+    reviewer: &Reviewer<'_>,
 ) -> Result<Outcome, String> {
+    let name = if action == Action::Accept {
+        super::clean_word(reviewer.name)
+            .filter(|name| !crate::secrets::secret_like(name) && !name.contains('`'))
+            .ok_or("engram_reviewer_name_invalid")?
+    } else {
+        String::new()
+    };
+    let today = reviewer.today;
     let mut outcome = None;
     crate::lessons::update_project_lessons(repo_root, |body| {
-        let (edited, result) = edit(body, repo_root, store, id, action, today)
+        let (edited, result) = edit(body, repo_root, store, id, action, today, &name)
             .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
         outcome = Some(result);
         Ok(Some(edited))
     })
     .map_err(|error| error.to_string())?;
     outcome.ok_or_else(|| "engram_review_not_applied".to_owned())
+}
+
+/// The entry `id` as terminal-safe text for a person to read before they
+/// accept or confirm it.
+pub fn describe(repo_root: &Path, id: &str) -> Result<String, String> {
+    let body = super::read_lessons(
+        repo_root,
+        Path::new(super::PROJECT_LESSONS_PATH),
+        super::PROJECT_MAX_BYTES,
+    )
+    .map_err(|status| format!("engram_lessons_{status}"))?;
+    let parsed = parse(&body, Scope::Project);
+    let entry = parsed
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or("engram_not_found_or_invalid")?;
+    let escape = crate::terminal::escape;
+    let anchors: Vec<String> = entry
+        .anchors
+        .iter()
+        .map(|anchor| escape(&anchor.render()))
+        .collect();
+    let triggers: Vec<String> = entry
+        .triggers
+        .iter()
+        .map(|trigger| escape(trigger))
+        .collect();
+    Ok(format!(
+        "{}  {}  {}\n  lesson:   {}\n  anchors:  {}\n  triggers: {}\n",
+        escape(&entry.id),
+        escape(&entry.status),
+        escape(&entry.kind),
+        escape(&entry.lesson),
+        if anchors.is_empty() {
+            "none".into()
+        } else {
+            anchors.join(", ")
+        },
+        if triggers.is_empty() {
+            "none".into()
+        } else {
+            triggers.join(", ")
+        },
+    ))
+}
+
+/// `git config user.name` in `repo_root`, the default `Accepted by`.
+pub fn default_reviewer(repo_root: &Path) -> Option<String> {
+    let output = crate::git::repository_git_command()
+        .current_dir(repo_root)
+        .args(["config", "user.name"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let name = String::from_utf8(output.stdout).ok()?;
+    let name = name.trim();
+    (output.status.success() && !name.is_empty()).then(|| name.to_owned())
 }
 
 fn edit(
@@ -66,6 +144,7 @@ fn edit(
     id: &str,
     action: Action,
     today: &str,
+    reviewer: &str,
 ) -> Result<(String, Outcome), &'static str> {
     let parsed = parse(body, Scope::Project);
     let entry = parsed
@@ -73,16 +152,23 @@ fn edit(
         .iter()
         .find(|entry| entry.id == id)
         .ok_or("engram_not_found_or_invalid")?;
-    let mut updates: Vec<(&str, String)> = Vec::new();
+    let mut updates: Vec<(&'static str, String)> = Vec::new();
     match action {
         Action::Accept => {
-            require_status(entry, "candidate")?;
+            if entry.servable() {
+                return Err("engram_already_accepted");
+            }
+            if !matches!(entry.status.as_str(), "candidate" | "active") {
+                return Err("engram_not_a_candidate");
+            }
             if pending(&entry.lesson) {
                 return Err("engram_lesson_pending");
             }
             require_current_anchors(entry, repo_root, store)?;
             updates.push(("Status", "active".into()));
             updates.push(("Last verified", today.into()));
+            updates.push(("Accepted hash", entry.acceptance_hash()));
+            updates.push(("Accepted by", format!("`{reviewer}`")));
         }
         Action::Reject => {
             require_status(entry, "candidate")?;
@@ -92,21 +178,36 @@ fn edit(
             }
         }
         Action::Confirm => {
-            require_status(entry, "active")?;
+            if !entry.servable() {
+                return Err("engram_not_accepted");
+            }
             require_current_anchors(entry, repo_root, store)?;
             let strength = entry.strength.saturating_add(1).min(MAX_STRENGTH);
             updates.push(("Strength", strength.to_string()));
             updates.push(("Last verified", today.into()));
         }
     }
-    let edited = set_fields(body, entry.source_line, &updates).ok_or("engram_entry_unreadable")?;
+    let edited = crate::lessons::set_fields(
+        body,
+        &crate::lessons::FieldEdit {
+            start: (entry.source_line as usize)
+                .checked_sub(1)
+                .ok_or("engram_entry_unreadable")?,
+            heading: None,
+            updates: &updates,
+            insert_before: Some("Reusable lesson"),
+        },
+    )
+    .ok_or("engram_entry_unreadable")?;
     let reparsed = parse(&edited, Scope::Project);
     let after = reparsed
         .entries
         .iter()
         .find(|entry| entry.id == id)
         .ok_or("engram_review_would_invalidate_entry")?;
-    if reparsed.entries.len() != parsed.entries.len() {
+    if reparsed.entries.len() != parsed.entries.len()
+        || (action != Action::Reject && !after.servable())
+    {
         return Err("engram_review_would_invalidate_entry");
     }
     Ok((
@@ -117,15 +218,17 @@ fn edit(
             status: after.status.clone(),
             strength: after.strength,
             last_verified: after.last_verified.clone(),
+            accepted_by: after.accepted_by.clone(),
+            served: after.servable(),
         },
     ))
 }
 
 fn require_status(entry: &Entry, expected: &str) -> Result<(), &'static str> {
-    match (entry.status == expected, expected) {
-        (true, _) => Ok(()),
-        (false, "candidate") => Err("engram_not_a_candidate"),
-        (false, _) => Err("engram_not_active"),
+    if entry.status == expected {
+        Ok(())
+    } else {
+        Err("engram_not_a_candidate")
     }
 }
 
@@ -141,80 +244,15 @@ fn require_current_anchors(
         if matches!(anchor, Anchor::Selector { .. }) {
             continue;
         }
-        if matches!(
-            checker.check(anchor).0,
-            AnchorStatus::Changed | AnchorStatus::Missing
-        ) {
-            return Err("engram_anchor_not_current");
+        // Only a match counts. An anchor that could not be checked, such as a
+        // symbol with no index, is not evidence that the lesson still holds.
+        match checker.check(anchor) {
+            AnchorStatus::Verified => {}
+            AnchorStatus::Unchecked => return Err("engram_anchor_unchecked"),
+            _ => return Err("engram_anchor_not_current"),
         }
     }
     Ok(())
-}
-
-/// Replace or add metadata fields of the entry whose heading is on
-/// `source_line` (1-based). A new field goes right before `Reusable lesson`.
-/// Line endings and every other line are kept byte for byte.
-fn set_fields(body: &str, source_line: u32, updates: &[(&str, String)]) -> Option<String> {
-    let lines: Vec<&str> = body.split_inclusive('\n').collect();
-    let start = (source_line as usize).checked_sub(1)?;
-    let visible = crate::document_sections::prose_lines(body);
-    let end = visible
-        .iter()
-        .find(|line| line.index > start && line.text.starts_with("## "))
-        .map_or(lines.len(), |line| line.index);
-    let metadata: Vec<_> = visible
-        .iter()
-        .filter(|line| line.index > start && line.index < end)
-        .take_while(|line| !line.text.starts_with("### "))
-        .collect();
-    let newline = if lines.get(start)?.ends_with("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let position = |name: &str| {
-        let prefix = format!("- **{name}:**");
-        metadata
-            .iter()
-            .find(|line| line.text.starts_with(&prefix))
-            .map(|line| line.index)
-    };
-    let insert_at = position("Reusable lesson")?;
-    let mut replaced = std::collections::BTreeMap::new();
-    let mut inserted = String::new();
-    for (name, value) in updates {
-        let line = format!("- **{name}:** {value}");
-        match position(name) {
-            Some(index) => {
-                replaced.insert(index, line);
-            }
-            None => {
-                inserted.push_str(&line);
-                inserted.push_str(newline);
-            }
-        }
-    }
-    let mut edited = String::with_capacity(body.len() + inserted.len());
-    for (index, line) in lines.iter().enumerate() {
-        if index == insert_at {
-            edited.push_str(&inserted);
-        }
-        match replaced.get(&index) {
-            Some(replacement) => {
-                let ending = if line.ends_with("\r\n") {
-                    "\r\n"
-                } else if line.ends_with('\n') {
-                    "\n"
-                } else {
-                    ""
-                };
-                edited.push_str(replacement);
-                edited.push_str(ending);
-            }
-            None => edited.push_str(line),
-        }
-    }
-    Some(edited)
 }
 
 #[cfg(test)]

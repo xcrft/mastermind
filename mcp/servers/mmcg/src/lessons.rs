@@ -361,7 +361,6 @@ fn merge_candidate(body: &str, candidate: &Candidate) -> Option<String> {
         .iter()
         .find(|line| line.index > start && line.text.starts_with("## "))
         .map_or(lines.len(), |line| line.index);
-    let section = &lines[start..end];
     let metadata_lines: Vec<_> = visible
         .iter()
         .filter(|line| line.index >= start && line.index < end)
@@ -385,61 +384,107 @@ fn merge_candidate(body: &str, candidate: &Candidate) -> Option<String> {
         ("Observed", candidate.observed.clone()),
         ("Latest event evidence", candidate.evidence.clone()),
     ];
-    let positions: Vec<Option<usize>> = updates
+    set_fields(
+        body,
+        &FieldEdit {
+            start,
+            heading: migrate_legacy_heading.then_some(heading.as_str()),
+            updates: &updates,
+            insert_before: None,
+        },
+    )
+}
+
+/// An edit of the metadata fields of the entry whose heading is line `start`
+/// (0-based).
+pub(crate) struct FieldEdit<'a> {
+    pub start: usize,
+    /// A replacement for the heading line, without its line ending.
+    pub heading: Option<&'a str>,
+    pub updates: &'a [(&'a str, String)],
+    /// A missing field goes right before this field. `None` puts it right
+    /// after the heading.
+    pub insert_before: Option<&'a str>,
+}
+
+/// Replace or add metadata fields of one entry. Line endings and every other
+/// line stay byte for byte. `None` when the entry or the `insert_before` field
+/// is not there.
+pub(crate) fn set_fields(body: &str, edit: &FieldEdit<'_>) -> Option<String> {
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let start = edit.start;
+    let visible = crate::document_sections::prose_lines(body);
+    let end = visible
         .iter()
-        .map(|(name, _)| {
-            let prefix = format!("- **{name}:**");
-            metadata_lines
-                .iter()
-                .find(|line| line.text.starts_with(&prefix))
-                .map(|line| line.index - start)
-        })
+        .find(|line| line.index > start && line.text.starts_with("## "))
+        .map_or(lines.len(), |line| line.index);
+    let metadata: Vec<_> = visible
+        .iter()
+        .filter(|line| line.index > start && line.index < end)
+        .take_while(|line| !line.text.starts_with("### "))
         .collect();
-    let newline = if section[0].ends_with("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let mut merged = lines[..start].concat();
-    for (index, line) in section.iter().enumerate() {
-        if index == 0 && migrate_legacy_heading {
-            let ending = if line.ends_with("\r\n") {
-                "\r\n"
-            } else if line.ends_with('\n') {
-                "\n"
-            } else {
-                ""
-            };
-            merged.push_str(&heading);
-            merged.push_str(ending);
-            continue;
+    let ending = |line: &str| {
+        if line.ends_with("\r\n") {
+            "\r\n"
+        } else if line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
         }
-        if index == 1 {
-            for ((name, value), position) in updates.iter().zip(&positions) {
-                if position.is_none() {
-                    merged.push_str(&format!("- **{name}:** {value}{newline}"));
-                }
+    };
+    let newline = match ending(lines.get(start)?) {
+        "" => "\n",
+        ending => ending,
+    };
+    let position = |name: &str| {
+        let prefix = format!("- **{name}:**");
+        metadata
+            .iter()
+            .find(|line| line.text.starts_with(&prefix))
+            .map(|line| line.index)
+    };
+    let insert_at = match edit.insert_before {
+        Some(name) => position(name)?,
+        None => start + 1,
+    };
+    let mut replaced = std::collections::BTreeMap::new();
+    let mut inserted = String::new();
+    for (name, value) in edit.updates {
+        let line = format!("- **{name}:** {value}");
+        match position(name) {
+            Some(index) => {
+                replaced.insert(index, line);
+            }
+            None => {
+                inserted.push_str(&line);
+                inserted.push_str(newline);
             }
         }
-        if let Some(update) = positions
-            .iter()
-            .position(|position| *position == Some(index))
-        {
-            let (name, value) = &updates[update];
-            let ending = if line.ends_with("\r\n") {
-                "\r\n"
-            } else if line.ends_with('\n') {
-                "\n"
-            } else {
-                ""
-            };
-            merged.push_str(&format!("- **{name}:** {value}{ending}"));
-        } else {
-            merged.push_str(line);
+    }
+    let mut edited = String::with_capacity(body.len() + inserted.len());
+    for (index, line) in lines.iter().enumerate() {
+        if index == insert_at {
+            edited.push_str(&inserted);
+        }
+        if index == start {
+            if let Some(heading) = edit.heading {
+                edited.push_str(heading);
+                edited.push_str(ending(line));
+                continue;
+            }
+        }
+        match replaced.get(&index) {
+            Some(replacement) => {
+                edited.push_str(replacement);
+                edited.push_str(ending(line));
+            }
+            None => edited.push_str(line),
         }
     }
-    merged.push_str(&lines[end..].concat());
-    Some(merged)
+    if insert_at >= lines.len() {
+        edited.push_str(&inserted);
+    }
+    Some(edited)
 }
 
 fn render_entry(candidate: &Candidate, created: &str, occurrences: u32) -> String {
@@ -1056,6 +1101,62 @@ mod tests {
         assert_eq!(body.matches("# Project lessons").count(), 1);
         assert_eq!(body.matches("## lesson-").count(), 1);
         assert!(body.contains("**Occurrences:** 4"));
+    }
+
+    #[test]
+    fn set_fields_replaces_or_inserts_fields_of_one_entry_only() {
+        let body = "# Lessons\r\n\r\n## lesson-a\r\n\r\n- **Status:** candidate\r\n- **Reusable lesson:** A.\r\n\r\n## lesson-b\r\n\r\n- **Status:** candidate\r\n- **Reusable lesson:** B.\r\n";
+        let start = body
+            .split_inclusive('\n')
+            .position(|line| line.starts_with("## lesson-a"))
+            .unwrap();
+        let updates = [
+            ("Status", "active".to_owned()),
+            ("Accepted by", "`Alina`".to_owned()),
+        ];
+        let before_lesson = set_fields(
+            body,
+            &FieldEdit {
+                start,
+                heading: None,
+                updates: &updates,
+                insert_before: Some("Reusable lesson"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            before_lesson,
+            body.replacen(
+                "- **Status:** candidate\r\n- **Reusable lesson:** A.",
+                "- **Status:** active\r\n- **Accepted by:** `Alina`\r\n- **Reusable lesson:** A.",
+                1
+            )
+        );
+        let after_heading = set_fields(
+            body,
+            &FieldEdit {
+                start,
+                heading: Some("## lesson-a renamed"),
+                updates: &updates[1..],
+                insert_before: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            after_heading,
+            body.replacen(
+                "## lesson-a\r\n",
+                "## lesson-a renamed\r\n- **Accepted by:** `Alina`\r\n",
+                1
+            )
+        );
+        let missing = FieldEdit {
+            start,
+            heading: None,
+            updates: &updates,
+            insert_before: Some("Evidence"),
+        };
+        assert_eq!(set_fields(body, &missing), None);
     }
 
     #[test]

@@ -96,18 +96,63 @@ pub fn run_with_profile_client(
 /// The only automatic migration is the exact default entry lacking the new
 /// audience. In particular an empty/custom environment is not discarded.
 fn profile_base_entry(entry: &Value) -> Option<Value> {
-    let env = entry.get("env")?.as_object()?;
-    if env.len() != 1
-        || !env
-            .get("MMCG_PROFILE_CLIENT")?
-            .as_str()
-            .is_some_and(crate::miner::access::valid_client_id)
-    {
-        return None;
-    }
+    registration_profile_client(entry).ok().flatten()?;
     let mut base = entry.clone();
     base.as_object_mut()?.remove("env");
     Some(base)
+}
+
+/// Whether the saved entry already is the one setup would write. Without
+/// `--profile-client`, an entry that also names a profile audience counts as
+/// current, so plain `setup` keeps what `init` wrote.
+fn json_entry_is_current(existing: &Value, entry: &Value) -> bool {
+    existing == entry
+        || (entry.get("env").is_none() && profile_base_entry(existing).as_ref() == Some(entry))
+}
+
+fn continue_entry_is_current(existing: &Value, entry: &Value) -> bool {
+    existing == &continue_entry(entry)
+        || (entry.get("env").is_none() && continue_matches(existing, entry))
+}
+
+/// The environment `setup` may write into an `mmcg` entry: none, or exactly
+/// one valid `MMCG_PROFILE_CLIENT`. Returns `Ok(None)` for no `env` or an
+/// empty one, `Ok(Some(client))` for a profile audience and `Err(())` for any
+/// other environment. `setup`, `doctor` and the workflow audit share this rule.
+pub(crate) fn registration_profile_client(entry: &Value) -> Result<Option<&str>, ()> {
+    let Some(env) = entry.get("env") else {
+        return Ok(None);
+    };
+    let env = env.as_object().ok_or(())?;
+    match env.len() {
+        0 => Ok(None),
+        1 => env
+            .get("MMCG_PROFILE_CLIENT")
+            .and_then(Value::as_str)
+            .filter(|client| crate::miner::access::valid_client_id(client))
+            .map(Some)
+            .ok_or(()),
+        _ => Err(()),
+    }
+}
+
+/// Whether a saved entry is one `setup` writes for `canonical`, with or
+/// without a profile audience. Claude's CLI also saves `type = "stdio"` and an
+/// empty `env`, which mean the same as leaving them out. Any other command,
+/// argument, environment, transport or unknown field is a customized entry.
+pub(crate) fn registration_matches(observed: &Value, canonical: &Value) -> bool {
+    if registration_profile_client(observed).is_err() {
+        return false;
+    }
+    let mut observed = observed.clone();
+    let Some(fields) = observed.as_object_mut() else {
+        return false;
+    };
+    if fields.get("type").and_then(Value::as_str) == Some("stdio") {
+        fields.remove("type");
+    }
+    fields.remove("env");
+    observed == *canonical
 }
 
 /// MCP config file location on disk + a short label for diff headers.
@@ -655,7 +700,7 @@ fn run_json(request: &Request, target: &Target, entry: &Value) -> Outcome {
         let Some(current) = existing else {
             return finish_outcome(request, &target.label, "remove", entry, Outcome::NoChange);
         };
-        let customized = current != *entry;
+        let customized = !json_entry_is_current(&current, entry);
         if customized && !request.force {
             return finish_outcome(
                 request,
@@ -679,7 +724,10 @@ fn run_json(request: &Request, target: &Target, entry: &Value) -> Outcome {
             servers.remove("mmcg");
         }
     } else {
-        if existing.as_ref() == Some(entry) {
+        if existing
+            .as_ref()
+            .is_some_and(|current| json_entry_is_current(current, entry))
+        {
             return finish_outcome(request, &target.label, "install", entry, Outcome::NoChange);
         }
         let profile_upgrade = existing
@@ -736,6 +784,19 @@ fn run_json(request: &Request, target: &Target, entry: &Value) -> Outcome {
     }
 }
 
+/// [`registration_matches`] for a Continue file, which holds the entry under
+/// `mcpServers[0]` with its own name and schema fields.
+pub(crate) fn continue_matches(observed: &Value, canonical: &Value) -> bool {
+    let audience = observed
+        .pointer("/mcpServers/0")
+        .and_then(|server| registration_profile_client(server).ok().flatten());
+    let mut expected = canonical.clone();
+    if let Some(client) = audience {
+        expected["env"] = json!({"MMCG_PROFILE_CLIENT": client});
+    }
+    *observed == continue_entry(&expected)
+}
+
 pub(crate) fn continue_entry(entry: &Value) -> Value {
     let mut result = json!({
         "name": "Mastermind MCP",
@@ -780,7 +841,7 @@ fn run_continue(request: &Request, target: &Target, entry: &Value) -> Outcome {
         let Some(current) = existing.as_ref() else {
             return finish_outcome(request, &target.label, "remove", entry, Outcome::NoChange);
         };
-        let customized = current != &canonical;
+        let customized = !continue_entry_is_current(current, entry);
         if customized && !request.force {
             return finish_outcome(
                 request,
@@ -806,7 +867,10 @@ fn run_continue(request: &Request, target: &Target, entry: &Value) -> Outcome {
         };
     }
 
-    if existing.as_ref() == Some(&canonical) {
+    if existing
+        .as_ref()
+        .is_some_and(|current| continue_entry_is_current(current, entry))
+    {
         return finish_outcome(request, &target.label, "install", entry, Outcome::NoChange);
     }
     let profile_upgrade = existing.as_ref().is_some_and(|current| {
@@ -2266,7 +2330,29 @@ fn finish_outcome(
     outcome: Outcome,
 ) -> Outcome {
     print_plan_summary(request, target, action, entry, outcome);
+    if outcome == Outcome::RefusedOverwrite {
+        eprintln!("setup error: existing_entry_differs");
+        eprintln!("  {}", refused_overwrite_hint(request));
+    }
     outcome
+}
+
+/// Why setup left a saved entry alone and the command that replaces it.
+fn refused_overwrite_hint(request: &Request) -> String {
+    let mut command = format!(
+        "mastermind setup {} --scope {}",
+        client_label(request.client),
+        scope_label(request.scope)
+    );
+    if request.remove {
+        command.push_str(" --remove");
+    }
+    format!(
+        "The saved mmcg entry is not one this mastermind writes: its command, arguments, \
+         environment or settings differ, for example a launcher pinned to an older version. \
+         Setup does not replace it without --force. Run `{command}` to see the entry it \
+         would write, then `{command} --write --force` to replace it."
+    )
 }
 
 fn finish_error(
@@ -3105,6 +3191,61 @@ mod tests {
             Outcome::Error
         );
         fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn setup_keeps_a_profile_audience_written_by_init() {
+        let root = tmp("init-audience");
+        let path = root.join(".cursor/mcp.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let base = json!({"command": "/bin/mmcg", "args": ["serve"]});
+        let _entry = TestCanonicalEntryGuard::new(base.clone());
+        let mut written = json!({"mcpServers": {"mmcg": base.clone()}});
+        written["mcpServers"]["mmcg"]["env"] = json!({"MMCG_PROFILE_CLIENT": "claude"});
+        fs::write(&path, serde_json::to_vec_pretty(&written).unwrap()).unwrap();
+        let request = Request {
+            client: Client::Cursor,
+            scope: Scope::Project,
+            root: root.clone(),
+            config: None,
+            write: true,
+            remove: false,
+            force: false,
+        };
+        // Cursor project uses JSON. Without --profile-client the proposed
+        // entry has no env. The saved init-shaped entry must stay.
+        assert_eq!(
+            run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+            Outcome::NoChange
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap(),
+            written
+        );
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn refused_overwrite_names_force_and_the_setup_command() {
+        let request = Request {
+            client: Client::Claude,
+            scope: Scope::User,
+            root: PathBuf::from("."),
+            config: None,
+            write: false,
+            remove: false,
+            force: false,
+        };
+        let hint = super::refused_overwrite_hint(&request);
+        assert!(hint.contains("--force"), "{hint}");
+        assert!(
+            hint.contains("mastermind setup claude --scope user"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("mastermind setup claude --scope user --write --force"),
+            "{hint}"
+        );
     }
 
     #[test]

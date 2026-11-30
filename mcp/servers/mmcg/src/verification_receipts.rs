@@ -1462,6 +1462,7 @@ pub fn run_observing_fix(
     Ok((receipt, fixed))
 }
 
+#[cfg(unix)]
 fn fixed_after_failure(failed: &Receipt, passed: &Receipt) -> bool {
     passed.status == Status::Passed
         && failed.status == Status::Failed

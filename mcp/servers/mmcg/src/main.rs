@@ -2155,7 +2155,8 @@ fn require_git_work_tree_for_index(
 /// command has to choose here and cannot skip the git and leftover checks
 /// by accident. `index` and `serve` stay out of this gate: `index .` can
 /// still walk a folder that is not a work tree, and `serve` starts and
-/// answers with a refusal.
+/// answers with a refusal. `doctor` and `engram` also stay out, because
+/// they must still run in a folder that is not a work tree.
 fn command_default_index_root(cmd: &Cmd) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
     let cwd =
         || std::env::current_dir().map_err(|error| -> Box<dyn std::error::Error> { error.into() });
@@ -2181,6 +2182,7 @@ fn command_default_index_root(cmd: &Cmd) -> Result<Option<PathBuf>, Box<dyn std:
         | Cmd::Miner(_)
         | Cmd::Context(ContextCmd::Doctor { .. })
         | Cmd::Doctor(_)
+        | Cmd::Engram(_)
         | Cmd::Facts(FactCmd::Keygen { .. } | FactCmd::Sign { .. } | FactCmd::Verify { .. }) => {
             None
         }
@@ -2208,13 +2210,6 @@ fn command_default_index_root(cmd: &Cmd) -> Result<Option<PathBuf>, Box<dyn std:
         | Cmd::AuditSpec(AuditSpecArgs { root, .. })
         | Cmd::Ci(CiArgs { root, .. })
         | Cmd::RunTask(RunTaskArgs { root, .. }) => Some(root.clone()),
-        Cmd::Engram(
-            EngramCmd::Accept { root, .. }
-            | EngramCmd::ReviewPacket { root, .. }
-            | EngramCmd::Anchor { root, .. }
-            | EngramCmd::Reject { root, .. }
-            | EngramCmd::Confirm { root, .. },
-        ) => Some(root.clone()),
     })
 }
 

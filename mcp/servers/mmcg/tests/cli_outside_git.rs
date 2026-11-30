@@ -1,5 +1,5 @@
 //! Default-index CLI commands outside a Git work tree answer `not_a_repository`.
-//! `doctor` still writes a report in that folder.
+//! `doctor` and `engram` still run in that folder.
 
 use std::process::Command;
 
@@ -269,6 +269,52 @@ fn doctor_outside_git_still_reports_and_does_not_print_a_foreign_map() {
         "foreign map data leaked:\n{text}"
     );
     assert!(db.is_file(), "the leftover index must stay as it is");
+}
+
+#[test]
+fn engram_outside_git_still_runs_and_does_not_print_a_foreign_map() {
+    let root = folder_outside_git();
+    let (_repo, planted) = plant_indexed_repo();
+    let state = root.path().join(".mastermind");
+    std::fs::create_dir(&state).unwrap();
+    let db = state.join("mmcg.db");
+    copy_index(&planted, &db);
+    std::fs::create_dir_all(state.join("tasks")).unwrap();
+    const ID: &str = "lesson-aaaaaaaaaaaaaaaa";
+    std::fs::write(
+        state.join("tasks/_lessons.md"),
+        format!(
+            "# Project lessons\n\n## {ID}\n\n- **Status:** candidate\n- **Kind:** `gotcha`\n- **Reusable lesson:** Keep the gate tight.\n"
+        ),
+    )
+    .unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+
+    let output = mmcg()
+        .args(["engram", "reject", ID, "--root"])
+        .arg(root.path())
+        .current_dir(root.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap();
+    let text = output_text(&output);
+    assert!(
+        output.status.success(),
+        "engram must still run outside a work tree:\n{text}"
+    );
+    assert!(
+        !text.contains("not_a_repository") && !text.contains("outside a Git work tree"),
+        "engram must not abort at the git gate:\n{text}"
+    );
+    assert!(
+        !text.contains("planted") && !text.contains("src/lib.rs"),
+        "foreign map data leaked:\n{text}"
+    );
+    assert!(db.is_file(), "the leftover index must stay as it is");
+    let lessons = std::fs::read_to_string(state.join("tasks/_lessons.md")).unwrap();
+    assert!(lessons.contains("- **Status:** resolved"), "{lessons}");
 }
 
 #[test]

@@ -72,8 +72,9 @@ file. A leftover index there is left as it is, even when it records this
 folder or another root, and index tools and default-index CLI commands
 answer `not_a_repository` (outside a Git work tree), including when that
 leftover has an older schema.
-`doctor` still runs and reports leftover or index problems in its checks.
-If Git is missing or the probe times out, the answer is `git_unavailable`.
+`doctor` and `engram` still run: `doctor` reports leftover or index problems
+in its checks, and `engram` still reviews lessons. If Git is missing or the
+probe times out, the answer is `git_unavailable`.
 `mmcg_effort_route` and `mmcg_profile` still run.
 
 A custom `--index` opens read-only, and the server never creates, migrates or

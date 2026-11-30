@@ -3809,25 +3809,195 @@ fn inspect_managed_index_directory(
     }
 }
 
-/// FTS shadow tables can hold module config rows even when the index has no
-/// project data, so they are not treated as graph contents.
-fn is_fts_shadow_table(name: &str) -> bool {
-    name.contains("_fts_")
+/// Split SQL into identifier tokens so `CREATE VIRTUAL TABLE ... USING fts5`
+/// can be recognised without matching table names.
+fn sql_identifier_tokens(sql: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '`' || c == '\'' || c == '[' {
+            let close = if c == '[' { ']' } else { c };
+            let mut ident = String::new();
+            for next in chars.by_ref() {
+                if next == close {
+                    break;
+                }
+                ident.push(next);
+            }
+            if !ident.is_empty() {
+                tokens.push(ident.to_ascii_lowercase());
+            }
+        } else if c.is_ascii_alphanumeric() || c == '_' {
+            let mut ident = String::new();
+            ident.push(c);
+            while let Some(next) = chars.peek().copied() {
+                if next.is_ascii_alphanumeric() || next == '_' {
+                    ident.push(chars.next().expect("peeked identifier character"));
+                } else {
+                    break;
+                }
+            }
+            tokens.push(ident.to_ascii_lowercase());
+        }
+    }
+    tokens
 }
 
-/// Rows the indexer and `serve` refuse to bind to a root. Every user table
-/// except `meta` and FTS shadow tables is checked, so leftover symbol,
-/// concept, edge, documentation or semantic rows cannot be claimed as an
-/// empty shell. A table an older schema lacks counts as empty.
+/// True when `sql` is a `CREATE VIRTUAL TABLE` statement that uses the FTS5
+/// module. `fts5vocab` and ordinary tables are not included.
+fn is_fts5_virtual_table_sql(sql: &str) -> bool {
+    let tokens = sql_identifier_tokens(sql);
+    if tokens.len() < 5 || tokens[0] != "create" || tokens[1] != "virtual" || tokens[2] != "table" {
+        return false;
+    }
+    let mut rest = &tokens[3..];
+    if rest.len() >= 3 && rest[0] == "if" && rest[1] == "not" && rest[2] == "exists" {
+        rest = &rest[3..];
+    }
+    if rest.len() < 3 {
+        return false;
+    }
+    // Skip the table name, and an optional schema qualifier.
+    let rest = if rest.len() >= 4 && rest[1] == "using" {
+        &rest[1..]
+    } else if rest.len() >= 5 && rest[2] == "using" {
+        &rest[2..]
+    } else {
+        return false;
+    };
+    rest[0] == "using" && rest[1] == "fts5"
+}
+
+fn fts5_virtual_table_names(connection: &Connection) -> SqlResult<Vec<String>> {
+    let mut statement = connection
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL")?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, sql)| is_fts5_virtual_table_sql(sql))
+        .map(|(name, _)| name)
+        .collect())
+}
+
+/// Shadow tables reported by SQLite itself, not by a name suffix list.
+fn pragma_shadow_table_names(connection: &Connection) -> SqlResult<HashSet<String>> {
+    let mut statement = match connection.prepare("PRAGMA table_list") {
+        Ok(statement) => statement,
+        Err(_) => return Ok(HashSet::new()),
+    };
+    let rows = statement
+        .query_map([], |row| {
+            let name: String = row.get(1)?;
+            let kind: String = row.get(2)?;
+            Ok((name, kind))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, kind)| kind.eq_ignore_ascii_case("shadow"))
+        .map(|(name, _)| name)
+        .collect())
+}
+
+fn table_exists(connection: &Connection, name: &str) -> SqlResult<bool> {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [name],
+            |_| Ok(true),
+        )
+        .optional()
+        .map(|row| row.unwrap_or(false))
+}
+
+/// Shadow tables of real FTS5 virtual tables. The name is derived from the
+/// virtual table's name and must exist as a SQLite shadow table.
+fn fts5_shadow_table_names(connection: &Connection) -> SqlResult<HashSet<String>> {
+    let virtual_tables = fts5_virtual_table_names(connection)?;
+    let reported = pragma_shadow_table_names(connection)?;
+    let mut shadows = HashSet::new();
+    for shadow in reported {
+        let belongs = virtual_tables.iter().any(|virtual_table| {
+            shadow.len() > virtual_table.len() + 1
+                && shadow.starts_with(virtual_table)
+                && shadow.as_bytes().get(virtual_table.len()) == Some(&b'_')
+        });
+        if belongs && table_exists(connection, &shadow)? {
+            shadows.insert(shadow);
+        }
+    }
+    Ok(shadows)
+}
+
+fn load_official_trigger_and_view_sql() -> SqlResult<HashMap<(String, String), String>> {
+    let store = Store::open_ephemeral()?;
+    let mut statement = store.conn.prepare(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'view') AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(kind, name, sql)| ((kind, name), sql))
+        .collect())
+}
+
+fn official_trigger_and_view_sql() -> SqlResult<&'static HashMap<(String, String), String>> {
+    static OBJECTS: OnceLock<HashMap<(String, String), String>> = OnceLock::new();
+    if let Some(existing) = OBJECTS.get() {
+        return Ok(existing);
+    }
+    let loaded = load_official_trigger_and_view_sql()?;
+    Ok(OBJECTS.get_or_init(|| loaded))
+}
+
+/// Rows, extra tables, and planted triggers or views the indexer and `serve`
+/// refuse to bind to a root. `meta` and FTS5 shadow tables are ignored
+/// because they can hold module config without project data. Official schema
+/// triggers and views that match a fresh index are ignored too. A planted
+/// trigger or view, or any other table with rows, means the leftover is not
+/// empty. A table an older schema lacks counts as empty.
 fn connection_has_unbound_data(connection: &Connection) -> SqlResult<bool> {
+    let official = official_trigger_and_view_sql()?;
+    let mut extras = connection.prepare(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'view') AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let extra_rows = extras
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (kind, name, sql) in extra_rows {
+        match official.get(&(kind, name)) {
+            Some(expected) if expected == &sql => {}
+            _ => return Ok(true),
+        }
+    }
+
+    let shadows = fts5_shadow_table_names(connection)?;
     let mut statement = connection.prepare(
-        "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual') AND name NOT LIKE 'sqlite_%'",
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
     )?;
     let names = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for name in names {
-        if name == "meta" || is_fts_shadow_table(&name) {
+        if name == "meta" || shadows.contains(&name) {
             continue;
         }
         let escaped = name.replace('"', "\"\"");
@@ -10954,7 +11124,12 @@ mod tests {
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
             for table in tables {
-                if table == "meta" || table == "symbols" || table.contains("_fts_") {
+                if table == "meta"
+                    || table == "symbols"
+                    || fts5_shadow_table_names(&source.conn)
+                        .unwrap()
+                        .contains(&table)
+                {
                     continue;
                 }
                 let escaped = table.replace('"', "\"\"");
@@ -11150,6 +11325,112 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .unwrap();
         assert_eq!(names, vec!["orphan_symbol".to_string()]);
+    }
+
+    #[test]
+    fn emptiness_does_not_treat_a_name_pattern_as_an_fts_shadow() {
+        let path = tmp_db("evil_fts_payload");
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE evil_fts_payload (name TEXT);
+                 INSERT INTO evil_fts_payload(name) VALUES ('planted');
+                 DELETE FROM meta WHERE key = 'index_root';",
+            )
+            .unwrap();
+        assert!(store.has_unbound_graph_data().unwrap());
+        let shadows = fts5_shadow_table_names(&store.conn).unwrap();
+        assert!(
+            !shadows.contains("evil_fts_payload"),
+            "a table whose name only looks like an FTS object is not a shadow: {shadows:?}"
+        );
+        drop(store);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn emptiness_treats_a_planted_after_insert_trigger_as_data() {
+        let path = tmp_db("planted_after_insert");
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER planted_backdoor AFTER INSERT ON symbols BEGIN
+                     SELECT 1;
+                 END;
+                 DELETE FROM meta WHERE key = 'index_root';",
+            )
+            .unwrap();
+        assert!(store.has_unbound_graph_data().unwrap());
+        drop(store);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn emptiness_treats_a_planted_view_as_data() {
+        let path = tmp_db("planted_view");
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE VIEW planted_payload AS SELECT 'hidden' AS name;
+                 DELETE FROM meta WHERE key = 'index_root';",
+            )
+            .unwrap();
+        assert!(store.has_unbound_graph_data().unwrap());
+        drop(store);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn emptiness_still_treats_a_fresh_unrooted_index_as_empty() {
+        let path = tmp_db("fresh_unrooted_empty");
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute("DELETE FROM meta WHERE key = 'index_root'", [])
+            .unwrap();
+        assert!(!store.has_unbound_graph_data().unwrap());
+        let shadows = fts5_shadow_table_names(&store.conn).unwrap();
+        assert!(
+            shadows
+                .iter()
+                .any(|name| name.starts_with("symbol_concepts_fts_")),
+            "official FTS5 shadows must be discovered structurally: {shadows:?}"
+        );
+        drop(store);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn managed_serve_open_does_not_claim_an_evil_fts_payload_or_planted_objects() {
+        let root = tempfile::tempdir().unwrap();
+        git_init(root.path());
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        {
+            let source = Store::open(&expected).unwrap();
+            source
+                .conn
+                .execute_batch(
+                    "CREATE TABLE evil_fts_payload (name TEXT);
+                     INSERT INTO evil_fts_payload(name) VALUES ('planted');
+                     CREATE TRIGGER planted_backdoor AFTER INSERT ON symbols BEGIN
+                         SELECT 1;
+                     END;
+                     CREATE VIEW planted_payload AS SELECT 'hidden' AS name;
+                     DELETE FROM meta WHERE key = 'index_root';",
+                )
+                .unwrap();
+        }
+        let before = directory_bytes(&state);
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert!(served.not_a_repository());
+        assert!(served.managed_root().is_none());
+        drop(served);
+        assert_eq!(directory_bytes(&state), before);
     }
 
     #[test]

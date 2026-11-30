@@ -1109,16 +1109,18 @@ mod tests {
             "third
 "
         );
+        // Compare against the backup paths init kept, not a test path joined
+        // with a slash, because Path::display on Windows uses a backslash.
         assert_eq!(
             first.preserved_message("CONTEXT.md"),
-            format!("preserved existing CONTEXT.md → {}", oldest.display())
+            format!("preserved existing CONTEXT.md → {}", first.oldest.display())
         );
         assert_eq!(
             second.preserved_message("CONTEXT.md"),
             format!(
                 "preserved existing CONTEXT.md → {} (oldest) and {} (latest)",
-                oldest.display(),
-                latest.display()
+                second.oldest.display(),
+                second.latest.as_ref().unwrap().display()
             )
         );
         assert!(!dir.path().join("CONTEXT.md.mastermind-backup").exists());

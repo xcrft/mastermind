@@ -1269,7 +1269,7 @@ fn handle_tools_call_inner(
         .ok_or_else(|| ToolCallError::InvalidParams("Unknown tool".into()))?;
 
     if store.not_a_repository() && !tool_runs_without_a_repository(tool.name) {
-        return tool_result(version, not_a_repository_payload(), true);
+        return tool_result(version, serve_refusal_payload(store), true);
     }
 
     // One outer guard owns the full request lifetime. First dispatch, managed
@@ -1506,10 +1506,13 @@ fn tool_runs_without_a_repository(name: &str) -> bool {
     matches!(name, "mmcg_effort_route" | "mmcg_profile")
 }
 
-fn not_a_repository_payload() -> Value {
+fn serve_refusal_payload(store: &Store) -> Value {
+    let reason = store
+        .serve_refusal()
+        .unwrap_or(crate::store::ServeRefusal::OutsideGitWorkTree);
     json!({
-        "code": "not_a_repository",
-        "guidance": "mastermind serve does not create or refresh an index outside a Git work tree. Start it from a repository, or pass --root PATH to one. A leftover .mastermind/mmcg.db in this folder is left as it is."
+        "code": reason.code(),
+        "guidance": reason.guidance()
     })
 }
 
@@ -8310,14 +8313,20 @@ mod checks {
         );
         assert_eq!(search["isError"], true, "{search}");
         let payload = unwrap_content(&search);
-        assert_eq!(payload["code"], "not_a_repository", "{payload}");
+        assert_eq!(payload["code"], "leftover_unrooted", "{payload}");
+        assert!(
+            payload["guidance"]
+                .as_str()
+                .is_some_and(|guidance| guidance.contains("leftover index has data but no root")),
+            "{payload}"
+        );
         assert!(payload.get("results").is_none(), "{payload}");
         let text = payload.to_string();
         assert!(!text.contains("evil_backdoor"), "{payload}");
 
         let status = served_named_tool(&db, root.path(), "mmcg_status", json!({}));
         assert_eq!(status["isError"], true, "{status}");
-        assert_eq!(unwrap_content(&status)["code"], "not_a_repository");
+        assert_eq!(unwrap_content(&status)["code"], "leftover_unrooted");
         assert_eq!(leftover_directory_bytes(db.parent().unwrap()), before);
         assert!(Store::open_read_only(&db)
             .unwrap()

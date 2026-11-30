@@ -3156,10 +3156,10 @@ pub struct Store {
     default_budget: Cell<WorkBudget>,
     managed_root: Option<PathBuf>,
     serve_root: Option<PathBuf>,
-    /// Set when `serve` is given a folder that is not a Git work tree and
-    /// has no index that already records that folder as its root. The server
-    /// still starts, but it does not create `.mastermind/mmcg.db` there.
+    /// Set when `serve` declines to use this folder's index. The server
+    /// still starts, but it does not create or open `.mastermind/mmcg.db`.
     not_a_repository: bool,
+    serve_refusal: Option<ServeRefusal>,
     source_read_receipts: crate::source_read::Receipts,
     /// Files re-indexed by the current request because the index came from an
     /// older extractor contract. The MCP layer reports it with the answer.
@@ -3697,6 +3697,64 @@ fn encode_sqlite_uri_path(path: &[u8]) -> Vec<u8> {
     encoded
 }
 
+/// Why `serve` or the CLI declined a leftover or missing work tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServeRefusal {
+    /// Git ran and this folder is not a work tree.
+    OutsideGitWorkTree,
+    /// Git is missing, or the work-tree probe timed out.
+    GitUnavailable,
+    /// The leftover index holds data, or journal sidecars, and has no root.
+    LeftoverUnrooted,
+}
+
+impl ServeRefusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::OutsideGitWorkTree => "not_a_repository",
+            Self::GitUnavailable => "git_unavailable",
+            Self::LeftoverUnrooted => "leftover_unrooted",
+        }
+    }
+
+    pub fn guidance(self) -> &'static str {
+        match self {
+            Self::OutsideGitWorkTree => {
+                "outside a Git work tree. Start from a repository, or pass --root PATH to one. A leftover .mastermind/mmcg.db in this folder is left as it is."
+            }
+            Self::GitUnavailable => {
+                "git unavailable. The git command is missing or timed out. Install git, or retry when it can run."
+            }
+            Self::LeftoverUnrooted => {
+                "leftover index has data but no root. The file is left as it is."
+            }
+        }
+    }
+
+    pub fn cli_error(self) -> String {
+        format!("{}: {}", self.code(), self.guidance())
+    }
+}
+
+/// A leftover default index that must not be opened for answers or writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexTrustIssue {
+    LeftoverUnrooted,
+    OtherRoot,
+}
+
+impl IndexTrustIssue {
+    pub fn cli_error(self) -> String {
+        match self {
+            Self::LeftoverUnrooted => ServeRefusal::LeftoverUnrooted.cli_error(),
+            Self::OtherRoot => {
+                "index_stale: this folder's leftover index records another repository root, so it is not used. The file is left as it is."
+                    .to_string()
+            }
+        }
+    }
+}
+
 fn sqlite_readonly_uri(db_path: &Path, immutable: bool) -> SqlResult<PathBuf> {
     let query = if immutable {
         b"?mode=ro&immutable=1&cache=private".as_slice()
@@ -4025,15 +4083,30 @@ fn unrooted_index_has_sidecars(db_path: &Path) -> bool {
 
 /// Inspect a leftover index without creating `-wal` or `-shm` beside it.
 fn open_inspect_connection(db_path: &Path) -> SqlResult<Connection> {
-    let uri = sqlite_readonly_uri(db_path, !unrooted_index_has_sidecars(db_path))?;
-    Connection::open_with_flags(
-        &uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
+    // Canonicalise so a macOS path through `/var` (a symlink to `/private/var`)
+    // still opens with `SQLITE_OPEN_NOFOLLOW`.
+    let canonical = db_path
+        .canonicalize()
+        .unwrap_or_else(|_| db_path.to_path_buf());
+    let db_path = canonical.as_path();
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let open = |immutable: bool| -> SqlResult<Connection> {
+        Connection::open_with_flags(&sqlite_readonly_uri(db_path, immutable)?, flags)
+    };
+    if unrooted_index_has_sidecars(db_path) {
+        return open(false);
+    }
+    // A copied file can be in WAL mode without its `-wal` beside it.
+    // Immutable open fails then. A plain read-only URI still must not
+    // create sidecars.
+    match open(true) {
+        Ok(connection) => Ok(connection),
+        Err(_) => open(false),
+    }
 }
 
 /// Open the index file beneath `parent` without following links, creating it
@@ -4153,10 +4226,16 @@ impl Store {
         if selected != expected && selected != requested_expected {
             return Self::open_read_only_for_root(&selected, root.canonical_root());
         }
-        let in_git = crate::git::inside_work_tree(root.canonical_root());
+        let work_tree = crate::git::probe_work_tree(root.canonical_root());
+        let in_git = matches!(work_tree, crate::git::WorkTreeProbe::Inside);
+        let outside_reason = if work_tree == crate::git::WorkTreeProbe::Unavailable {
+            ServeRefusal::GitUnavailable
+        } else {
+            ServeRefusal::OutsideGitWorkTree
+        };
         let Some(state) = inspect_managed_index_directory(&root)? else {
             if !in_git {
-                return Self::open_non_repository_serve(root.canonical_root());
+                return Self::open_non_repository_serve(root.canonical_root(), outside_reason);
             }
             root.ensure_directory(Path::new(".mastermind"))
                 .map_err(|error| sqlite_bounded_error("create managed index directory", error))?;
@@ -4173,13 +4252,13 @@ impl Store {
             )
             .map_err(|error| sqlite_bounded_error("inspect managed index", error))?;
         if existing_identity.is_none() && !in_git {
-            return Self::open_non_repository_serve(root.canonical_root());
+            return Self::open_non_repository_serve(root.canonical_root(), outside_reason);
         }
         if existing_identity.is_some() {
             // Outside a Git work tree, never open a leftover index, even when
             // it records this folder as its root. Leave the file as it is.
             if !in_git {
-                return Self::open_non_repository_serve(root.canonical_root());
+                return Self::open_non_repository_serve(root.canonical_root(), outside_reason);
             }
             // Inspect without a write-capable open, so declining a leftover
             // cannot create `-wal` or `-shm`.
@@ -4201,7 +4280,10 @@ impl Store {
                 if stored_root.is_none() {
                     // Unrooted leftover with graph rows, or journal sidecars.
                     // Do not serve it, even read-only.
-                    return Self::open_non_repository_serve(root.canonical_root());
+                    return Self::open_non_repository_serve(
+                        root.canonical_root(),
+                        ServeRefusal::LeftoverUnrooted,
+                    );
                 }
                 let mut store = Self::open_read_only(&expected)?;
                 store.serve_root = Some(root.canonical_root().to_path_buf());
@@ -4256,15 +4338,49 @@ impl Store {
         Ok(store)
     }
 
-    fn open_non_repository_serve(root: &Path) -> SqlResult<Self> {
+    fn open_non_repository_serve(root: &Path, reason: ServeRefusal) -> SqlResult<Self> {
         let mut store = Self::open_ephemeral()?;
         store.serve_root = Some(root.to_path_buf());
         store.not_a_repository = true;
+        store.serve_refusal = Some(reason);
         Ok(store)
     }
 
     pub(crate) fn not_a_repository(&self) -> bool {
         self.not_a_repository
+    }
+
+    pub(crate) fn serve_refusal(&self) -> Option<ServeRefusal> {
+        self.serve_refusal
+    }
+
+    /// Inspect a leftover default index without a writable open. `None` means
+    /// the file is missing or is trusted enough to open later.
+    pub fn inspect_managed_index_trust(
+        db_path: &Path,
+        work_tree: &Path,
+    ) -> SqlResult<Option<IndexTrustIssue>> {
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let inspect = open_inspect_connection(db_path)?;
+        let stored_root = connection_index_root(&inspect)?;
+        let unbound = connection_has_unbound_data(&inspect)?;
+        drop(inspect);
+        match stored_root.as_deref() {
+            None if unbound || unrooted_index_has_sidecars(db_path) => {
+                Ok(Some(IndexTrustIssue::LeftoverUnrooted))
+            }
+            None => Ok(None),
+            Some(stored) => {
+                let stored = PathBuf::from(stored).canonicalize().ok();
+                let work_tree = work_tree.canonicalize().ok();
+                match (stored, work_tree) {
+                    (Some(stored), Some(work_tree)) if stored == work_tree => Ok(None),
+                    _ => Ok(Some(IndexTrustIssue::OtherRoot)),
+                }
+            }
+        }
     }
 
     pub(crate) fn has_unbound_graph_data(&self) -> SqlResult<bool> {
@@ -4628,6 +4744,7 @@ impl Store {
             managed_root: None,
             serve_root: None,
             not_a_repository: false,
+            serve_refusal: None,
             source_read_receipts: crate::source_read::Receipts::default(),
             extractor_rebuild: Cell::new(None),
         };
@@ -11231,7 +11348,17 @@ mod tests {
         }
         let before = directory_bytes(&state);
 
+        assert_eq!(
+            crate::git::probe_work_tree(root.path()),
+            crate::git::WorkTreeProbe::Inside,
+            "this test is the inside-Git leftover path and must call git_init"
+        );
         let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert_eq!(
+            served.serve_refusal(),
+            Some(ServeRefusal::LeftoverUnrooted),
+            "without git_init this leftover is declined as outside a Git work tree instead"
+        );
         assert!(served.not_a_repository());
         assert!(served.managed_root().is_none());
         drop(served);

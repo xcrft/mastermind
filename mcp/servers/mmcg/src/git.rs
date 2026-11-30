@@ -2445,6 +2445,13 @@ pub(crate) mod tests {
         let _guard = override_git("/no-such-mastermind-git", &[], Duration::from_millis(200));
         assert_eq!(probe_work_tree(root.path()), WorkTreeProbe::Unavailable);
         assert!(!inside_work_tree(root.path()));
+        let db = root.path().join(".mastermind/mmcg.db");
+        let served = crate::store::Store::open_for_serve(&db, Some(root.path())).unwrap();
+        assert_eq!(
+            served.serve_refusal(),
+            Some(crate::store::ServeRefusal::GitUnavailable)
+        );
+        assert!(!root.path().join(".mastermind").exists());
     }
 
     #[cfg(unix)]

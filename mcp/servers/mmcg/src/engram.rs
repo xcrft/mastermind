@@ -441,7 +441,7 @@ impl AnchorError {
     pub fn code(self) -> &'static str {
         match self {
             Self::Path => "engram_anchor_path_invalid",
-            Self::SecretPath => "engram_anchor_path_secret",
+            Self::SecretPath => "engram_anchor_path_refused",
             Self::Fragment => "engram_anchor_fragment_invalid",
             Self::Hash => "engram_anchor_hash_invalid",
             Self::Pattern => "engram_anchor_pattern_invalid",
@@ -470,11 +470,21 @@ pub(crate) fn parse_anchor(raw: &str) -> Result<Anchor, AnchorError> {
     })
 }
 
+/// Whether a hashed anchor may not point at `path`: a secret path as the
+/// engram reader defines it, or any file the indexer would not read as
+/// source. A hash is only ever taken of code mmcg already indexes, so a
+/// lesson cannot use an anchor to test guesses against a credentials file,
+/// whatever its name. Selectors are never hashed and are not affected.
+pub(crate) fn hashed_target_refused(path: &str) -> bool {
+    crate::secrets::secret_path(path)
+        || crate::indexer::extractor_for_path(Path::new(path)).is_none()
+}
+
 /// Parse `path#L10-L24`, `path#L10` or `path#name` without a hash.
 pub fn parse_target(raw: &str) -> Result<AnchorTarget, AnchorError> {
     let (path, fragment) = raw.trim().split_once('#').ok_or(AnchorError::Fragment)?;
     let path = repository_path(path).ok_or(AnchorError::Path)?;
-    if crate::secrets::secret_path(&path) {
+    if hashed_target_refused(&path) {
         return Err(AnchorError::SecretPath);
     }
     if let Some(lines) = line_range(fragment) {
@@ -666,7 +676,7 @@ impl<'a> AnchorChecker<'a> {
         target: &AnchorTarget,
     ) -> Result<Vec<String>, AnchorStatus> {
         let (AnchorTarget::Lines { path, .. } | AnchorTarget::Symbol { path, .. }) = target;
-        if crate::secrets::secret_path(path) {
+        if hashed_target_refused(path) {
             return Err(AnchorStatus::Unchecked);
         }
         match target {
@@ -945,8 +955,9 @@ fn selector_group(pattern: &str) -> String {
 }
 
 /// Match weight, the reasons in a stable order and the cap groups of what
-/// matched: each trigger, symbol, anchored file and selector group. A broad selector weighs a quarter of a specific one.
-fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<String>) {
+/// matched: each trigger, symbol, and requested path an anchor or selector
+/// reached. A broad selector weighs a quarter of a specific one.
+pub(crate) fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<String>) {
     if selection.is_empty() {
         return (1.0, Vec::new(), Vec::new());
     }
@@ -1017,11 +1028,10 @@ fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<Strin
                 broad = true;
             }
             reasons.push(format!("selector:{path}"));
-            groups.extend(
-                matched
-                    .into_iter()
-                    .map(|pattern| format!("selector:{}", selector_group(pattern))),
-            );
+            // Keyed on the path the request named, which a selection only
+            // accepts in normalised form, never on how a selector is spelled.
+            // Any number of spellings that reach one file share its cap.
+            groups.insert(format!("path:{path}"));
         }
     }
     // A broad selector such as `**` matches every path, so it counts once
@@ -1383,7 +1393,7 @@ fn served_text_secret_like(entry: &Entry) -> bool {
             crate::secrets::secret_like(&anchor.render())
                 || match anchor {
                     Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => {
-                        crate::secrets::secret_path(path)
+                        hashed_target_refused(path)
                     }
                     Anchor::Selector { .. } => false,
                 }

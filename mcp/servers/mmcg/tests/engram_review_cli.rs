@@ -125,7 +125,7 @@ fn engram_anchor_writes_the_anchor_without_printing_its_hash() {
         let refused = mmcg(&root, &home, &["engram", "anchor", ID, target]);
         assert!(!refused.status.success(), "{target}");
         assert!(
-            String::from_utf8_lossy(&refused.stderr).contains("engram_anchor_path_secret"),
+            String::from_utf8_lossy(&refused.stderr).contains("engram_anchor_path_refused"),
             "{target}"
         );
     }

@@ -390,7 +390,7 @@ fn add_anchor_writes_the_hash_into_the_entry_and_refuses_secret_files() {
     for target in [".env#L1", ".git/HEAD#L1", "certs/server.pem#L1"] {
         let refused = add_anchor(&root.path(), None, "lesson-6666666666666666", target);
         assert!(
-            refused.unwrap_err().contains("engram_anchor_path_secret"),
+            refused.unwrap_err().contains("engram_anchor_path_refused"),
             "{target}"
         );
     }

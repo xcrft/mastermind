@@ -4336,6 +4336,12 @@ mod tests {
     fn outdated_impact_repository() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
         std::fs::write(root.join("app.py"), "def value():\n    return 1\n").unwrap();
         let index = root.join(".mastermind/mmcg.db");
         let mut store = Store::open(&index).unwrap();

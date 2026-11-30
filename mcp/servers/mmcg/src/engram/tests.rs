@@ -1194,6 +1194,8 @@ fn hashed_anchors_only_reach_source_files_the_indexer_reads() {
         "deploy/id_ed25519_ci",
         "keys/id_deploy",
         ".env.local",
+        // Source files under a secret path are refused for the path alone.
+        ".git/hooks/check.rs",
     ] {
         for fragment in ["#L1", "#L1-L2", "#main"] {
             assert_eq!(

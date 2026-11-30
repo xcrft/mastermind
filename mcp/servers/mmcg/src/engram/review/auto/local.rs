@@ -275,3 +275,80 @@ fn decode(text: &str) -> Option<Vec<u8>> {
         .map(|index| u8::from_str_radix(text.get(index..index + 2)?, 16).ok())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding<'a>(nonce: &'a str, expires: u64) -> Binding<'a> {
+        Binding {
+            gate: "gate",
+            repo: "repo",
+            id: "lesson-a",
+            review_hash: "hash",
+            nonce,
+            expires,
+        }
+    }
+
+    #[test]
+    fn the_token_covers_every_bound_field() {
+        let home = tempfile::tempdir().unwrap();
+        let seal = Seal::under(Some(home.path()));
+        let token = |b: &Binding<'_>| seal.token(b).unwrap();
+        let base = token(&binding("n", 10));
+        let changed: [Binding<'_>; 6] = [
+            Binding {
+                gate: "other",
+                ..binding("n", 10)
+            },
+            Binding {
+                repo: "other",
+                ..binding("n", 10)
+            },
+            Binding {
+                id: "other",
+                ..binding("n", 10)
+            },
+            Binding {
+                review_hash: "other",
+                ..binding("n", 10)
+            },
+            binding("m", 10),
+            binding("n", 11),
+        ];
+        for other in &changed {
+            assert_ne!(token(other), base, "{}", other.message());
+        }
+        // Another machine's key gives another token for the same binding.
+        let elsewhere = tempfile::tempdir().unwrap();
+        assert_ne!(
+            Seal::under(Some(elsewhere.path()))
+                .token(&binding("n", 10))
+                .unwrap(),
+            base
+        );
+    }
+
+    #[test]
+    fn a_nonce_redeems_only_with_the_expiry_it_was_issued_with() {
+        let home = tempfile::tempdir().unwrap();
+        let seal = Seal::under(Some(home.path()));
+        let nonce = seal.issue_nonce(100, 200).unwrap();
+        // A token for a later expiry, as a key holder could mint, still
+        // fails while the stored expiry differs.
+        let later = binding(&nonce, 300);
+        let token = seal.token(&later).unwrap();
+        assert_eq!(
+            seal.redeem(&later, &token, 150),
+            Err("verdict_unauthenticated")
+        );
+        let issued = binding(&nonce, 200);
+        let token = seal.token(&issued).unwrap();
+        assert_eq!(seal.redeem(&issued, &token, 150), Ok(()));
+        assert_eq!(
+            seal.redeem(&issued, &token, 150),
+            Err("verdict_unauthenticated")
+        );
+    }
+}

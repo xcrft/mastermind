@@ -415,6 +415,8 @@ fn a_selector_on_a_secret_file_or_on_no_source_is_refused() {
         "**/id_*",
         "secrets.yml",
         "deploy/**/*.tfstate",
+        // The file exists, so only the source test refuses it.
+        "config/**",
     ] {
         let repo = Repo::new(&entry(
             ID,
@@ -426,6 +428,8 @@ fn a_selector_on_a_secret_file_or_on_no_source_is_refused() {
             ),
             "Keep the limit in step with the docs.",
         ));
+        fs::create_dir_all(repo.root().join("config")).unwrap();
+        fs::write(repo.root().join("config/secrets.yml"), "password: x\n").unwrap();
         let packet = repo.packet(ID);
         assert_eq!(packet.gate_failures, ["anchor_path_refused"], "{selector}");
         assert!(packet.anchors.is_empty(), "{selector}");

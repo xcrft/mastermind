@@ -3697,8 +3697,21 @@ fn encode_sqlite_uri_path(path: &[u8]) -> Vec<u8> {
     encoded
 }
 
-#[cfg(unix)]
+fn sqlite_readonly_uri(db_path: &Path, immutable: bool) -> SqlResult<PathBuf> {
+    let query = if immutable {
+        b"?mode=ro&immutable=1&cache=private".as_slice()
+    } else {
+        b"?mode=ro&cache=private".as_slice()
+    };
+    sqlite_file_uri(db_path, query)
+}
+
 fn immutable_sqlite_uri(db_path: &Path) -> SqlResult<PathBuf> {
+    sqlite_readonly_uri(db_path, true)
+}
+
+#[cfg(unix)]
+fn sqlite_file_uri(db_path: &Path, query: &[u8]) -> SqlResult<PathBuf> {
     use std::ffi::OsString;
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -3706,12 +3719,12 @@ fn immutable_sqlite_uri(db_path: &Path) -> SqlResult<PathBuf> {
         .map_err(|_| rusqlite::Error::InvalidPath(db_path.to_path_buf()))?;
     let mut uri = b"file:".to_vec();
     uri.extend(encode_sqlite_uri_path(absolute.as_os_str().as_bytes()));
-    uri.extend_from_slice(b"?mode=ro&immutable=1&cache=private");
+    uri.extend_from_slice(query);
     Ok(PathBuf::from(OsString::from_vec(uri)))
 }
 
 #[cfg(not(unix))]
-fn immutable_sqlite_uri(db_path: &Path) -> SqlResult<PathBuf> {
+fn sqlite_file_uri(db_path: &Path, query: &[u8]) -> SqlResult<PathBuf> {
     let absolute = std::path::absolute(db_path)
         .map_err(|_| rusqlite::Error::InvalidPath(db_path.to_path_buf()))?;
     let text = absolute
@@ -3721,7 +3734,7 @@ fn immutable_sqlite_uri(db_path: &Path) -> SqlResult<PathBuf> {
         .ok_or_else(|| rusqlite::Error::InvalidPath(absolute.clone()))?;
     let mut uri = b"file:".to_vec();
     uri.extend(path);
-    uri.extend_from_slice(b"?mode=ro&immutable=1&cache=private");
+    uri.extend_from_slice(query);
     let uri = String::from_utf8(uri).map_err(|_| rusqlite::Error::InvalidPath(absolute))?;
     Ok(PathBuf::from(uri))
 }
@@ -3796,31 +3809,61 @@ fn inspect_managed_index_directory(
     }
 }
 
-/// Rows the indexer refuses to bind to a root. The same rule as
-/// `Indexer::bind_or_validate_index_root`, read before any migration, so a
-/// table an older schema lacks counts as empty.
+/// FTS shadow tables can hold module config rows even when the index has no
+/// project data, so they are not treated as graph contents.
+fn is_fts_shadow_table(name: &str) -> bool {
+    name.contains("_fts_")
+}
+
+/// Rows the indexer and `serve` refuse to bind to a root. Every user table
+/// except `meta` and FTS shadow tables is checked, so leftover symbol,
+/// concept, edge, documentation or semantic rows cannot be claimed as an
+/// empty shell. A table an older schema lacks counts as empty.
 fn connection_has_unbound_data(connection: &Connection) -> SqlResult<bool> {
-    for table in ["files", "project_history_fts", "fact_sources"] {
-        let exists = connection
-            .query_row(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
-                [table],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if exists {
-            let rows: i64 = connection.query_row(
-                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
-                [],
-                |row| row.get(0),
-            )?;
-            if rows != 0 {
-                return Ok(true);
-            }
+    let mut statement = connection.prepare(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual') AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for name in names {
+        if name == "meta" || is_fts_shadow_table(&name) {
+            continue;
+        }
+        let escaped = name.replace('"', "\"\"");
+        let rows: i64 = connection.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM \"{escaped}\")"),
+            [],
+            |row| row.get(0),
+        )?;
+        if rows != 0 {
+            return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn index_sidecar_exists(db_path: &Path, suffix: &str) -> bool {
+    let mut sidecar = db_path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar).exists()
+}
+
+fn unrooted_index_has_sidecars(db_path: &Path) -> bool {
+    index_sidecar_exists(db_path, "-wal") || index_sidecar_exists(db_path, "-shm")
+}
+
+/// Inspect a leftover index without creating `-wal` or `-shm` beside it.
+fn open_inspect_connection(db_path: &Path) -> SqlResult<Connection> {
+    let uri = sqlite_readonly_uri(db_path, !unrooted_index_has_sidecars(db_path))?;
+    Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
 }
 
 /// Open the index file beneath `parent` without following links, creating it
@@ -3937,29 +3980,32 @@ impl Store {
         if existing_identity.is_none() && !in_git {
             return Self::open_non_repository_serve(root.canonical_root());
         }
-        let (connection, expected_identity) =
-            open_verified_index(&state, &expected, existing_identity, "managed index")?;
-        root.verify()
-            .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
         if existing_identity.is_some() {
-            let stored_root = connection_index_root(&connection)?;
+            // Outside a Git work tree, never open a leftover index, even when
+            // it records this folder as its root. Leave the file as it is.
+            if !in_git {
+                return Self::open_non_repository_serve(root.canonical_root());
+            }
+            // Inspect without a write-capable open, so declining a leftover
+            // cannot create `-wal` or `-shm`.
+            let inspect = open_inspect_connection(&expected)?;
+            let stored_root = connection_index_root(&inspect)?;
+            let unbound = connection_has_unbound_data(&inspect)?;
+            drop(inspect);
             let authorized = match stored_root.as_deref() {
                 Some(stored) => PathBuf::from(stored)
                     .canonicalize()
                     .is_ok_and(|stored| stored == root.canonical_root()),
                 // A session that stopped before its first index finished
-                // leaves the file with no root. In a Git work tree, indexing
-                // would bind such an empty index to this root, so serving
-                // claims it too, or an older schema in it could never be
-                // migrated.
-                None => in_git && !connection_has_unbound_data(&connection)?,
+                // leaves the file with a schema and no root. Only a file
+                // with no graph rows and no journal sidecars is claimed,
+                // so leftover symbol or concept rows cannot be adopted.
+                None => !unbound && !unrooted_index_has_sidecars(&expected),
             };
             if !authorized {
-                drop(connection);
-                if !in_git && stored_root.is_none() {
-                    // A leftover from an earlier serve, possibly with an
-                    // older schema. Do not open it for queries: a read-only
-                    // open would answer schema_incompatible on every call.
+                if stored_root.is_none() {
+                    // Unrooted leftover with graph rows, or journal sidecars.
+                    // Do not serve it, even read-only.
                     return Self::open_non_repository_serve(root.canonical_root());
                 }
                 let mut store = Self::open_read_only(&expected)?;
@@ -3967,6 +4013,10 @@ impl Store {
                 return Ok(store);
             }
         }
+        let (connection, expected_identity) =
+            open_verified_index(&state, &expected, existing_identity, "managed index")?;
+        root.verify()
+            .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
         connection.execute_batch(WRITER_PRAGMAS)?;
         let mut store = Self::from_connection(
             connection,
@@ -4020,6 +4070,10 @@ impl Store {
 
     pub(crate) fn not_a_repository(&self) -> bool {
         self.not_a_repository
+    }
+
+    pub(crate) fn has_unbound_graph_data(&self) -> SqlResult<bool> {
+        connection_has_unbound_data(&self.conn)
     }
 
     pub fn open(db_path: impl AsRef<Path>) -> SqlResult<Self> {
@@ -5347,14 +5401,6 @@ impl Store {
             )
             .optional()
             .map(|value| value.unwrap_or(false))
-    }
-
-    pub(crate) fn fact_source_count(&self) -> SqlResult<u32> {
-        if !self.fact_tables_exist()? {
-            return Ok(0);
-        }
-        self.conn
-            .query_row("SELECT count(*) FROM fact_sources", [], |row| row.get(0))
     }
 
     pub(crate) fn fact_source_exists(&self, producer: &str, dataset: &str) -> SqlResult<bool> {
@@ -10844,9 +10890,67 @@ mod tests {
         assert!(expected.is_file());
     }
 
+    fn git_init(root: &Path) {
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    fn assert_outside_git(root: &Path) {
+        let outside_git = std::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            !outside_git.status.success(),
+            "the fixture must not be in Git"
+        );
+    }
+
+    fn plant_unrooted_symbols_only(db: &Path, name: &str) {
+        {
+            let source = Store::open(db).unwrap();
+            source
+                .insert_symbol(name, "function", "src/lib.rs", 1, 2, None, None)
+                .unwrap();
+            let tables: Vec<String> = source
+                .conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table', 'virtual') AND name NOT LIKE 'sqlite_%'",
+                )
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for table in tables {
+                if table == "meta" || table == "symbols" || table.contains("_fts_") {
+                    continue;
+                }
+                let escaped = table.replace('"', "\"\"");
+                source
+                    .conn
+                    .execute(&format!("DELETE FROM \"{escaped}\""), [])
+                    .unwrap();
+            }
+            source
+                .conn
+                .execute("DELETE FROM meta WHERE key = 'index_root'", [])
+                .unwrap();
+            assert!(source.schema_current().unwrap());
+            assert!(source.meta_value("index_root").unwrap().is_none());
+            assert_eq!(source.symbol_count().unwrap(), 1);
+        }
+    }
+
     #[test]
     fn managed_serve_open_preserves_mismatched_existing_database() {
         let root = tempfile::tempdir().unwrap();
+        assert_outside_git(root.path());
         let unrelated = tempfile::tempdir().unwrap();
         let state = root.path().join(".mastermind");
         std::fs::create_dir(&state).unwrap();
@@ -10867,6 +10971,40 @@ mod tests {
 
         let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
         let canonical_root = root.path().canonicalize().unwrap();
+        assert!(served.not_a_repository());
+        assert!(served.managed_root().is_none());
+        assert_eq!(served.serve_root(), Some(canonical_root.as_path()));
+        assert_eq!(served.symbol_count().unwrap(), 0);
+        drop(served);
+
+        assert_eq!(directory_bytes(&state), before);
+    }
+
+    #[test]
+    fn managed_serve_open_preserves_mismatched_existing_database_in_a_git_work_tree() {
+        let root = tempfile::tempdir().unwrap();
+        git_init(root.path());
+        let unrelated = tempfile::tempdir().unwrap();
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        {
+            let source = Store::open(&expected).unwrap();
+            source
+                .set_meta(
+                    "index_root",
+                    unrelated.path().canonicalize().unwrap().to_str().unwrap(),
+                )
+                .unwrap();
+            source
+                .insert_symbol("preserved", "function", "src/lib.rs", 1, 2, None, None)
+                .unwrap();
+        }
+        let before = directory_bytes(&state);
+
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        let canonical_root = root.path().canonicalize().unwrap();
+        assert!(!served.not_a_repository());
         assert!(served.managed_root().is_none());
         assert_eq!(served.serve_root(), Some(canonical_root.as_path()));
         assert_eq!(served.symbol_count().unwrap(), 1);
@@ -10881,6 +11019,7 @@ mod tests {
     #[test]
     fn managed_serve_open_preserves_an_unbound_database_that_holds_rows() {
         let root = tempfile::tempdir().unwrap();
+        git_init(root.path());
         let state = root.path().join(".mastermind");
         std::fs::create_dir(&state).unwrap();
         let expected = state.join("mmcg.db");
@@ -10892,10 +11031,150 @@ mod tests {
         let before = directory_bytes(&state);
 
         let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert!(served.not_a_repository());
         assert!(served.managed_root().is_none());
         drop(served);
 
         assert_eq!(directory_bytes(&state), before);
+    }
+
+    #[test]
+    fn managed_serve_open_does_not_claim_unrooted_symbol_rows() {
+        let root = tempfile::tempdir().unwrap();
+        git_init(root.path());
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        plant_unrooted_symbols_only(&expected, "evil_backdoor");
+        let before = directory_bytes(&state);
+
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert!(served.not_a_repository());
+        assert!(served.managed_root().is_none());
+        assert_eq!(served.symbol_count().unwrap(), 0);
+        drop(served);
+
+        assert_eq!(directory_bytes(&state), before);
+        let leftover = Store::open_existing_without_migration(&expected).unwrap();
+        assert!(leftover.meta_value("index_root").unwrap().is_none());
+        assert_eq!(leftover.symbol_count().unwrap(), 1);
+        let names: Vec<String> = leftover
+            .conn
+            .prepare("SELECT name FROM symbols")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(names, vec!["evil_backdoor".to_string()]);
+    }
+
+    #[test]
+    fn indexer_does_not_bind_unrooted_symbols_without_concepts() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(
+            root.path().join("src/lib.rs"),
+            "pub fn orphan_symbol() {}\n",
+        )
+        .unwrap();
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        plant_unrooted_symbols_only(&expected, "orphan_symbol");
+        let mut store = Store::open(&expected).unwrap();
+        let err = crate::indexer::Indexer::new(root.path())
+            .index_all(&mut store, true)
+            .expect_err("an unrooted index with symbol rows must not be bound");
+        let message = err.to_string();
+        assert!(
+            message.contains("graph data") && message.contains("no repository identity"),
+            "{message}"
+        );
+        drop(store);
+        let leftover = Store::open_existing_without_migration(&expected).unwrap();
+        assert!(leftover.meta_value("index_root").unwrap().is_none());
+        assert_eq!(leftover.symbol_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn managed_serve_open_does_not_claim_unrooted_symbols_without_concepts() {
+        let root = tempfile::tempdir().unwrap();
+        git_init(root.path());
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        plant_unrooted_symbols_only(&expected, "orphan_symbol");
+        let before = directory_bytes(&state);
+
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert!(served.not_a_repository());
+        assert!(served.managed_root().is_none());
+        drop(served);
+
+        assert_eq!(directory_bytes(&state), before);
+        let leftover = Store::open_existing_without_migration(&expected).unwrap();
+        assert!(leftover.meta_value("index_root").unwrap().is_none());
+        let names: Vec<String> = leftover
+            .conn
+            .prepare("SELECT name FROM symbols ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(names, vec!["orphan_symbol".to_string()]);
+    }
+
+    #[test]
+    fn managed_serve_open_does_not_serve_a_leftover_that_records_this_folder_outside_git() {
+        let root = tempfile::tempdir().unwrap();
+        assert_outside_git(root.path());
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        {
+            let source = Store::open(&expected).unwrap();
+            source
+                .set_meta(
+                    "index_root",
+                    root.path().canonicalize().unwrap().to_str().unwrap(),
+                )
+                .unwrap();
+            source
+                .insert_symbol("local", "function", "src/lib.rs", 1, 2, None, None)
+                .unwrap();
+        }
+        let before = directory_bytes(&state);
+
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert!(served.not_a_repository());
+        assert!(served.managed_root().is_none());
+        assert_eq!(served.symbol_count().unwrap(), 0);
+        drop(served);
+
+        assert_eq!(directory_bytes(&state), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_serve_open_follows_a_symlink_root_to_a_git_work_tree() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        git_init(root.path());
+        let alias_dir = tempfile::tempdir().unwrap();
+        let alias = alias_dir.path().join("work");
+        symlink(root.path(), &alias).unwrap();
+        let expected = alias.join(".mastermind/mmcg.db");
+
+        let managed = Store::open_for_serve(&expected, Some(&alias)).unwrap();
+        let canonical_root = root.path().canonicalize().unwrap();
+        assert!(!managed.not_a_repository());
+        assert_eq!(managed.managed_root(), Some(canonical_root.as_path()));
+        assert_eq!(managed.serve_root(), Some(canonical_root.as_path()));
+        drop(managed);
+        assert!(root.path().join(".mastermind/mmcg.db").is_file());
     }
 
     #[cfg(unix)]

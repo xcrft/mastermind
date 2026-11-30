@@ -340,12 +340,19 @@ impl RootCapability {
     pub(crate) fn open(root: &Path) -> Result<Self, BoundedReadError> {
         let requested_root = std::path::absolute(root).map_err(BoundedReadError::Io)?;
         let metadata = std::fs::symlink_metadata(&requested_root).map_err(BoundedReadError::Io)?;
-        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        // A root may be a symlink to a work tree, as `cd` would follow. Files
+        // under that resolved root, including `.mastermind`, stay nofollow.
+        if !metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
             return Err(BoundedReadError::NotRegular);
         }
         let canonical_root = requested_root
             .canonicalize()
             .map_err(BoundedReadError::Io)?;
+        let canonical_metadata =
+            std::fs::symlink_metadata(&canonical_root).map_err(BoundedReadError::Io)?;
+        if canonical_metadata.file_type().is_symlink() || !canonical_metadata.file_type().is_dir() {
+            return Err(BoundedReadError::NotRegular);
+        }
         let directory = open_absolute_directory_nofollow(&canonical_root)?;
         let identity = directory_identity(&directory)?;
         let capability = Self {
@@ -389,7 +396,7 @@ impl RootCapability {
     pub(crate) fn verify(&self) -> Result<(), BoundedReadError> {
         let metadata = std::fs::symlink_metadata(&self.requested_root)
             .map_err(|_| BoundedReadError::SnapshotChanged)?;
-        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        if !metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
             return Err(BoundedReadError::SnapshotChanged);
         }
         let current_canonical = self
@@ -397,6 +404,11 @@ impl RootCapability {
             .canonicalize()
             .map_err(|_| BoundedReadError::SnapshotChanged)?;
         if current_canonical != self.canonical_root {
+            return Err(BoundedReadError::SnapshotChanged);
+        }
+        let canonical_metadata = std::fs::symlink_metadata(&self.canonical_root)
+            .map_err(|_| BoundedReadError::SnapshotChanged)?;
+        if canonical_metadata.file_type().is_symlink() || !canonical_metadata.file_type().is_dir() {
             return Err(BoundedReadError::SnapshotChanged);
         }
         let current = open_absolute_directory_nofollow(&self.canonical_root)

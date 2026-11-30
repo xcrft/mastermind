@@ -14,8 +14,31 @@ fn entry(id: &str, status: &str, extra: &str, lesson: &str) -> String {
     )
 }
 
-fn repository(lessons: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
-    let root = tempfile::tempdir().unwrap();
+/// A repository and, beside it, the reviewer's home with the local
+/// acceptance store.
+struct Repo {
+    dir: tempfile::TempDir,
+}
+
+impl Repo {
+    fn path(&self) -> std::path::PathBuf {
+        self.dir.path().join("repo")
+    }
+
+    fn home(&self) -> std::path::PathBuf {
+        self.dir.path().join("home")
+    }
+
+    fn accepted(&self, id: &str) -> bool {
+        only(self, id).servable(&Acceptances::under(Some(&self.home())))
+    }
+}
+
+fn repository(lessons: &str, files: &[(&str, &str)]) -> Repo {
+    let root = Repo {
+        dir: tempfile::tempdir().unwrap(),
+    };
+    fs::create_dir_all(root.home()).unwrap();
     for (path, body) in files.iter().chain([&(LESSONS, lessons)]) {
         let path = root.path().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -24,11 +47,11 @@ fn repository(lessons: &str, files: &[(&str, &str)]) -> tempfile::TempDir {
     root
 }
 
-fn lessons(root: &tempfile::TempDir) -> String {
+fn lessons(root: &Repo) -> String {
     fs::read_to_string(root.path().join(LESSONS)).unwrap()
 }
 
-fn only(root: &tempfile::TempDir, id: &str) -> Entry {
+fn only(root: &Repo, id: &str) -> Entry {
     parse(&lessons(root), Scope::Project)
         .entries
         .into_iter()
@@ -36,13 +59,13 @@ fn only(root: &tempfile::TempDir, id: &str) -> Entry {
         .unwrap()
 }
 
-fn run(root: &tempfile::TempDir, id: &str, action: Action) -> Result<Outcome, String> {
-    review(root.path(), None, id, action, &BY)
+fn run(root: &Repo, id: &str, action: Action) -> Result<Outcome, String> {
+    review(&root.path(), None, Some(&root.home()), id, action, &BY)
 }
 
 /// One anchored lesson about `src/limits.rs` as a candidate, with the lesson
 /// already written.
-fn anchored(status: &str) -> (tempfile::TempDir, &'static str) {
+fn anchored(status: &str) -> (Repo, &'static str) {
     let code = "fn limit() -> u32 {\n    10\n}\n";
     let hash = super::super::hash_lines(&["fn limit() -> u32 {", "    10", "}"]);
     let anchors = format!("- **Anchors:** `src/limits.rs#L1-L3@{hash}`, `docs/*.md`\n");
@@ -102,13 +125,17 @@ fn accept_needs_a_written_lesson_and_keeps_every_other_byte() {
             .replace("- **Status:** candidate\r\n", "- **Status:** active\r\n")
             .replace(
                 "- **Reusable lesson:** Bump",
-                &format!(
-                    "- **Last verified:** 2026-11-28\r\n- **Accepted hash:** {}\r\n- **Accepted by:** `Alina Glumova`\r\n- **Reusable lesson:** Bump",
-                    entry.acceptance_hash()
-                ),
+                "- **Last verified:** 2026-11-28\r\n- **Accepted by:** `Alina Glumova`\r\n- **Reusable lesson:** Bump",
             ),
         "only the reviewed fields change, with the file's own line endings"
     );
+    // The acceptance is in the home store, never in the repository.
+    assert!(root
+        .home()
+        .join(".mastermind/engram-accepted")
+        .join(entry.acceptance_hash())
+        .is_file());
+    assert!(!after.contains(&entry.acceptance_hash()));
     assert!(after.ends_with(&crlf(&other)));
 
     let again = run(&root, "lesson-aaaaaaaaaaaaaaaa", Action::Accept);
@@ -159,30 +186,33 @@ fn an_edited_active_lesson_is_bound_again_only_by_accept() {
     run(&root, id, Action::Accept).unwrap();
     let edited = lessons(&root).replace("in step with the docs", "at 10 forever");
     fs::write(root.path().join(LESSONS), &edited).unwrap();
-    assert!(!only(&root, id).servable());
+    assert!(!root.accepted(id));
 
     let confirm = run(&root, id, Action::Confirm);
     assert!(confirm.unwrap_err().contains("engram_not_accepted"));
     let outcome = run(&root, id, Action::Accept).unwrap();
     assert!(outcome.served);
-    assert!(only(&root, id).servable());
-    assert_eq!(
-        lessons(&root).matches("- **Accepted hash:**").count(),
-        1,
-        "the hash is replaced, not added twice"
-    );
+    assert!(root.accepted(id));
 }
 
 #[test]
 fn confirm_strengthens_an_accepted_lesson_and_refuses_one_whose_code_changed() {
     let (root, id) = anchored("candidate");
     run(&root, id, Action::Accept).unwrap();
+    let accepted = only(&root, id).acceptance_hash();
+    let store = root.home().join(".mastermind/engram-accepted");
+    assert!(store.join(&accepted).is_file());
 
     let outcome = run(&root, id, Action::Confirm).unwrap();
+    assert!(
+        !store.join(&accepted).exists(),
+        "the hash before the confirm is forgotten"
+    );
     assert_eq!(
         (outcome.strength, outcome.last_verified.as_deref()),
         (100, Some(TODAY))
     );
+    assert!(root.accepted(id), "confirm records the new hash");
     let capped = run(&root, id, Action::Confirm).unwrap();
     assert_eq!(
         capped.strength, 100,
@@ -197,7 +227,8 @@ fn confirm_strengthens_an_accepted_lesson_and_refuses_one_whose_code_changed() {
     .unwrap();
     let before = lessons(&root);
     let refused = run(&root, id, Action::Confirm);
-    assert!(refused.unwrap_err().contains("engram_anchor_not_current"));
+    let err = refused.unwrap_err();
+    assert!(err.contains("engram_anchor_not_current"), "{err}");
     assert_eq!(lessons(&root), before);
 
     fs::remove_file(root.path().join("src/limits.rs")).unwrap();
@@ -257,8 +288,9 @@ fn a_reviewer_name_that_could_break_the_field_is_refused() {
     let (root, id) = anchored("candidate");
     for name in ["", "a`b", "token: abcdefgh"] {
         let refused = review(
-            root.path(),
+            &root.path(),
             None,
+            Some(&root.home()),
             id,
             Action::Accept,
             &Reviewer { name, today: TODAY },
@@ -270,4 +302,97 @@ fn a_reviewer_name_that_could_break_the_field_is_refused() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn an_accept_in_another_home_does_not_serve_the_lesson_here() {
+    let (root, id) = anchored("candidate");
+    let elsewhere = tempfile::tempdir().unwrap();
+    review(
+        &root.path(),
+        None,
+        Some(elsewhere.path()),
+        id,
+        Action::Accept,
+        &BY,
+    )
+    .unwrap();
+    assert!(
+        !root.accepted(id),
+        "the store is per home, not per repository"
+    );
+    let outcome = run(&root, id, Action::Accept).unwrap();
+    assert!(outcome.served);
+}
+
+#[test]
+fn accept_refuses_a_lesson_anchored_to_a_secret_file() {
+    let hash = super::super::hash_lines(&["API_KEY=x"]);
+    for path in [".env", "config/.env.local", ".git/config", "deploy/id_rsa"] {
+        let body = format!(
+            "# Project lessons\n{}",
+            entry(
+                "lesson-7777777777777777",
+                "candidate",
+                &format!("- **Anchors:** `{path}#L1@{hash}`\n"),
+                "Keep the key in step."
+            )
+        );
+        let root = repository(&body, &[(path, "API_KEY=x\n")]);
+        let refused = run(&root, "lesson-7777777777777777", Action::Accept);
+        assert!(
+            refused.unwrap_err().contains("engram_not_found_or_invalid"),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn add_anchor_writes_the_hash_into_the_entry_and_refuses_secret_files() {
+    let body = format!(
+        "# Project lessons\n{}",
+        entry(
+            "lesson-6666666666666666",
+            "candidate",
+            "",
+            "Keep the limit in step with the docs."
+        )
+    );
+    let root = repository(
+        &body,
+        &[
+            ("src/limits.rs", "fn limit() -> u32 {\n    10\n}\n"),
+            (".env", "TOKEN=x\n"),
+        ],
+    );
+    let outcome = add_anchor(
+        &root.path(),
+        None,
+        "lesson-6666666666666666",
+        "src/limits.rs#L1-L3",
+    )
+    .unwrap();
+    let printed = serde_json::to_string(&outcome).unwrap();
+    let hash = super::super::hash_lines(&["fn limit() -> u32 {", "    10", "}"]);
+    assert!(
+        !printed.contains(&hash),
+        "the hash is not printed: {printed}"
+    );
+    assert_eq!(outcome.target, "src/limits.rs#L1-L3");
+    assert!(lessons(&root).contains(&format!("- **Anchors:** `src/limits.rs#L1-L3@{hash}`\n")));
+    assert!(
+        run(&root, "lesson-6666666666666666", Action::Accept)
+            .unwrap()
+            .served
+    );
+
+    let before = lessons(&root);
+    for target in [".env#L1", ".git/HEAD#L1", "certs/server.pem#L1"] {
+        let refused = add_anchor(&root.path(), None, "lesson-6666666666666666", target);
+        assert!(
+            refused.unwrap_err().contains("engram_anchor_path_secret"),
+            "{target}"
+        );
+    }
+    assert_eq!(lessons(&root), before);
 }

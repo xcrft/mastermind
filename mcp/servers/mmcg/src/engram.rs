@@ -6,7 +6,10 @@
 //! repository index. Every anchor hash is checked again on read, so a lesson
 //! about code that changed is flagged before an agent follows it.
 
+mod acceptances;
 pub mod review;
+
+pub(crate) use acceptances::Acceptances;
 
 use crate::bounded_fs::{self, BoundedReadError, ReadControl, RootCapability};
 use crate::store::Store;
@@ -34,8 +37,7 @@ const PROJECT_MAX_BYTES: u64 = crate::indexer::MAX_HISTORY_ARTIFACT_SIZE;
 const ANCHOR_FILE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const HASH_HEX_LEN: usize = 16;
 const TRIGGER_KINDS: [&str; 4] = ["check", "error", "command", "tool"];
-const ACCEPTANCE_VERSION: &str = "engram-accept-v1";
-const ACCEPTED_HASH_HEX_LEN: usize = 64;
+const ACCEPTANCE_VERSION: &str = "engram-accept-v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,7 +109,7 @@ impl Anchor {
 }
 
 /// Where an anchor points before a hash is attached: the input to
-/// `mastermind query engram-anchor`.
+/// `mastermind engram anchor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnchorTarget {
     Lines { path: String, start: u32, end: u32 },
@@ -129,43 +131,50 @@ pub(crate) struct Entry {
     pub created: Option<String>,
     pub last_seen: Option<String>,
     pub last_verified: Option<String>,
-    /// The acceptance hash a person's `engram accept` wrote, if any.
-    pub accepted_hash: Option<String>,
+    /// The name `engram accept` wrote. Anyone who can edit the file can
+    /// change it, so it is a note, not an identity.
     pub accepted_by: Option<String>,
 }
 
 impl Entry {
-    /// SHA-256 over what an agent would act on: the id, kind, lesson text,
-    /// anchors and triggers. Status, strength and dates are left out, so
-    /// `confirm` and repeat events do not undo an acceptance, but any edit to
-    /// the text, an anchor or a trigger does.
+    /// SHA-256 over every field that is served: id, status, kind, lesson,
+    /// task, anchors, triggers, strength, every date and `Accepted by`. Any
+    /// edit to any of them means the entry has to be accepted again.
     pub(crate) fn acceptance_hash(&self) -> String {
         let mut anchors: Vec<String> = self.anchors.iter().map(Anchor::render).collect();
         anchors.sort();
         let mut triggers = self.triggers.clone();
         triggers.sort();
+        let optional = |value: &Option<String>| value.clone().unwrap_or_default();
         let mut input = String::from(ACCEPTANCE_VERSION);
         for part in [
-            self.id.as_str(),
-            self.kind.as_str(),
-            self.lesson.as_str(),
-            &anchors.join("\n"),
-            &triggers.join("\n"),
+            self.id.clone(),
+            self.status.clone(),
+            self.kind.clone(),
+            self.lesson.clone(),
+            optional(&self.task),
+            anchors.join("\n"),
+            triggers.join("\n"),
+            self.strength.to_string(),
+            optional(&self.created),
+            optional(&self.last_seen),
+            optional(&self.last_verified),
+            optional(&self.accepted_by),
         ] {
             input.push('\0');
-            input.push_str(part);
+            input.push_str(&part);
         }
         crate::hex::sha256(input)
     }
 
-    /// Served to agents. A project entry needs `Status: active` and an
-    /// acceptance hash that matches its current text, so a hand-edited status
-    /// or an edited lesson is not served. Personal entries are the owner's own
-    /// file and only need `active`.
-    pub(crate) fn servable(&self) -> bool {
+    /// Served to agents. A project entry needs `Status: active` and its
+    /// current hash in this user's local acceptance store, which only
+    /// `engram accept` and `engram confirm` write. Nothing in the repository
+    /// can make a project entry servable. Personal entries are the owner's
+    /// own local file and only need `active`.
+    pub(crate) fn servable(&self, acceptances: &Acceptances) -> bool {
         self.status == "active"
-            && (self.scope == Scope::Personal
-                || self.accepted_hash.as_deref() == Some(self.acceptance_hash().as_str()))
+            && (self.scope == Scope::Personal || acceptances.contains(&self.acceptance_hash()))
     }
 }
 
@@ -258,6 +267,9 @@ fn parse_entry(
                     anchors.push(anchor)
                 }
                 Ok(_) => {}
+                // A hashed anchor on `.env` or a key file would let the
+                // anchor status confirm a guess at its content.
+                Err(AnchorError::SecretPath) => return None,
                 Err(_) => invalid_anchors += 1,
             }
         }
@@ -293,16 +305,6 @@ fn parse_entry(
     let task = optional_field(metadata, "Task")?
         .and_then(clean_word)
         .filter(|task| task != "none");
-    let accepted_hash = match optional_field(metadata, "Accepted hash")? {
-        None => None,
-        Some(value) => {
-            let value = value.trim_matches('`');
-            if !crate::hex::is_lower(value, ACCEPTED_HASH_HEX_LEN) {
-                return None;
-            }
-            Some(value.to_owned())
-        }
-    };
     let accepted_by = match optional_field(metadata, "Accepted by")? {
         None => None,
         Some(value) => Some(clean_word(value)?),
@@ -322,7 +324,6 @@ fn parse_entry(
             created: date("Created")?,
             last_seen: date("Last seen")?,
             last_verified: date("Last verified")?,
-            accepted_hash,
             accepted_by,
         },
         invalid_anchors,
@@ -430,6 +431,7 @@ fn normalize_trigger(raw: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnchorError {
     Path,
+    SecretPath,
     Fragment,
     Hash,
     Pattern,
@@ -439,6 +441,7 @@ impl AnchorError {
     pub fn code(self) -> &'static str {
         match self {
             Self::Path => "engram_anchor_path_invalid",
+            Self::SecretPath => "engram_anchor_path_secret",
             Self::Fragment => "engram_anchor_fragment_invalid",
             Self::Hash => "engram_anchor_hash_invalid",
             Self::Pattern => "engram_anchor_pattern_invalid",
@@ -471,6 +474,9 @@ pub(crate) fn parse_anchor(raw: &str) -> Result<Anchor, AnchorError> {
 pub fn parse_target(raw: &str) -> Result<AnchorTarget, AnchorError> {
     let (path, fragment) = raw.trim().split_once('#').ok_or(AnchorError::Fragment)?;
     let path = repository_path(path).ok_or(AnchorError::Path)?;
+    if crate::secrets::secret_path(&path) {
+        return Err(AnchorError::SecretPath);
+    }
     if let Some(lines) = line_range(fragment) {
         let (start, end) = lines.ok_or(AnchorError::Fragment)?;
         return Ok(AnchorTarget::Lines { path, start, end });
@@ -659,6 +665,10 @@ impl<'a> AnchorChecker<'a> {
         &mut self,
         target: &AnchorTarget,
     ) -> Result<Vec<String>, AnchorStatus> {
+        let (AnchorTarget::Lines { path, .. } | AnchorTarget::Symbol { path, .. }) = target;
+        if crate::secrets::secret_path(path) {
+            return Err(AnchorStatus::Unchecked);
+        }
         match target {
             AnchorTarget::Lines { path, start, end } => {
                 let FileState::Text(text) = self.file(path) else {
@@ -910,29 +920,45 @@ fn path_covers(anchor_path: &str, requested: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// A selector whose first path segment is already a wildcard, such as `**`
-/// or `*.rs`, says nothing about where the code is.
+/// Any glob, such as `**`, `src/**` or `src/f?.rs`, is broad. Only a literal
+/// file or directory says exactly where the code is.
 fn broad_selector(pattern: &str) -> bool {
-    pattern
-        .split('/')
-        .next()
-        .is_none_or(|first| first.contains(['*', '?', '[', '{']))
+    pattern.contains(['*', '?', '[', '{'])
 }
 
-/// Match weight, the reasons in a stable order and the selectors that
-/// matched. A broad selector weighs a quarter of a specific one.
+/// The cap group of a selector. A literal selector is its own group. A glob
+/// is grouped by the literal directories in front of its first glob segment,
+/// so `src/f?.rs`, `src/f[1].rs`, `src/f1.r?` and `src/**` share one cap.
+fn selector_group(pattern: &str) -> String {
+    if !broad_selector(pattern) {
+        return pattern.to_owned();
+    }
+    let literal: Vec<&str> = pattern
+        .split('/')
+        .take_while(|segment| !broad_selector(segment))
+        .collect();
+    if literal.is_empty() {
+        "**".to_owned()
+    } else {
+        format!("{}/**", literal.join("/"))
+    }
+}
+
+/// Match weight, the reasons in a stable order and the cap groups of what
+/// matched: each trigger, symbol, anchored file and selector group. A broad selector weighs a quarter of a specific one.
 fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<String>) {
     if selection.is_empty() {
         return (1.0, Vec::new(), Vec::new());
     }
     let mut weight = 0.0;
     let mut reasons = Vec::new();
-    let mut selectors = BTreeSet::new();
+    let mut groups = BTreeSet::new();
     let mut broad = false;
     for trigger in &selection.triggers {
         if entry.triggers.contains(trigger) {
             weight += 3.0;
             reasons.push(format!("trigger:{trigger}"));
+            groups.insert(format!("trigger:{trigger}"));
         }
     }
     for symbol in &selection.symbols {
@@ -943,16 +969,28 @@ fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<Strin
         {
             weight += 3.0;
             reasons.push(format!("symbol:{symbol}"));
+            groups.insert(format!("symbol:{symbol}"));
         }
     }
     for path in &selection.paths {
-        let hashed = entry.anchors.iter().any(|anchor| match anchor {
-            Anchor::Lines { path: anchored, .. } | Anchor::Symbol { path: anchored, .. } => {
-                path_covers(anchored, path)
-            }
-            Anchor::Selector { .. } => false,
-        });
-        if hashed {
+        let hashed: Vec<&str> = entry
+            .anchors
+            .iter()
+            .filter_map(|anchor| match anchor {
+                Anchor::Lines { path: anchored, .. } | Anchor::Symbol { path: anchored, .. }
+                    if path_covers(anchored, path) =>
+                {
+                    Some(anchored.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        if !hashed.is_empty() {
+            groups.extend(
+                hashed
+                    .into_iter()
+                    .map(|anchored| format!("path:{anchored}")),
+            );
             weight += 2.0;
             reasons.push(format!("anchor:{path}"));
             continue;
@@ -979,7 +1017,11 @@ fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<Strin
                 broad = true;
             }
             reasons.push(format!("selector:{path}"));
-            selectors.extend(matched.into_iter().map(str::to_owned));
+            groups.extend(
+                matched
+                    .into_iter()
+                    .map(|pattern| format!("selector:{}", selector_group(pattern))),
+            );
         }
     }
     // A broad selector such as `**` matches every path, so it counts once
@@ -987,7 +1029,7 @@ fn matches(entry: &Entry, selection: &Selection) -> (f64, Vec<String>, Vec<Strin
     if broad {
         weight += BROAD_SELECTOR_WEIGHT;
     }
-    (weight, reasons, selectors.into_iter().collect())
+    (weight, reasons, groups.into_iter().collect())
 }
 
 fn effective_strength(entry: &Entry, today: i64) -> f64 {
@@ -1021,6 +1063,8 @@ pub struct EngramSource {
 pub struct EngramView {
     pub id: String,
     pub scope: Scope,
+    /// Every free-text field in one fence. See [`fenced_entry`].
+    pub fenced: String,
     pub kind: String,
     pub lesson: String,
     pub task: Option<String>,
@@ -1126,9 +1170,47 @@ struct Pending<'a> {
     entry: &'a Entry,
     path: &'a str,
     matched: Vec<String>,
-    selectors: Vec<String>,
+    groups: Vec<String>,
     strength: f64,
     base: f64,
+}
+
+/// The cap groups of one match. An entry with a `Task` is grouped by it. One
+/// without is grouped by its own anchors and triggers, with selector
+/// spellings normalised, so copies of one lesson under new ids share a cap.
+/// Every matched selector group, trigger, anchored file and symbol is a group
+/// too, so a flood that varies its task still shares a cap on what it matched.
+fn cap_groups(entry: &Entry, matched: Vec<String>) -> Vec<String> {
+    let scope = entry.scope.as_str();
+    let mut groups = BTreeSet::new();
+    match &entry.task {
+        Some(task) => {
+            groups.insert(format!("task:{scope}:{task}"));
+        }
+        None => {
+            let mut own: Vec<String> = entry
+                .anchors
+                .iter()
+                .map(|anchor| match anchor {
+                    Anchor::Selector { pattern } => format!("selector:{}", selector_group(pattern)),
+                    Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => {
+                        format!("path:{path}")
+                    }
+                })
+                .chain(
+                    entry
+                        .triggers
+                        .iter()
+                        .map(|trigger| format!("trigger:{trigger}")),
+                )
+                .collect();
+            own.sort();
+            own.dedup();
+            groups.insert(format!("set:{scope}:{}", own.join("\n")));
+        }
+    }
+    groups.extend(matched);
+    groups.into_iter().collect()
 }
 
 /// Rank servable entries from the loaded sources. Entries are ordered and cut
@@ -1138,6 +1220,7 @@ pub(crate) fn rank(
     sources: Vec<Source>,
     selection: &Selection,
     checker: &mut AnchorChecker<'_>,
+    acceptances: &Acceptances,
     today: i64,
 ) -> (Vec<EngramView>, Counts) {
     let mut counts = Counts::default();
@@ -1157,7 +1240,7 @@ pub(crate) fn rank(
             if !selection.scope.includes(entry.scope) || entry.status != "active" {
                 continue;
             }
-            if !entry.servable() {
+            if !entry.servable(acceptances) {
                 counts.unaccepted += 1;
                 continue;
             }
@@ -1167,16 +1250,17 @@ pub(crate) fn rank(
                 counts.omitted_secret += 1;
                 continue;
             }
-            let (weight, matched, selectors) = matches(entry, selection);
+            let (weight, matched, matched_groups) = matches(entry, selection);
             if weight == 0.0 {
                 continue;
             }
             let strength = effective_strength(entry, today);
+            let groups = cap_groups(entry, matched_groups);
             pending.push(Pending {
                 entry,
                 path: &source.path,
                 matched,
-                selectors,
+                groups,
                 strength,
                 base: weight * strength_factor(strength),
             });
@@ -1196,28 +1280,16 @@ pub(crate) fn rank(
         if chosen.len() == selection.top as usize {
             break;
         }
-        // A lesson's task is where it came from, so one task cannot fill
-        // every slot. A lesson with no task is in no task group.
-        let mut groups: Vec<String> = item
-            .entry
-            .task
-            .iter()
-            .map(|task| format!("task:{}:{task}", item.entry.scope.as_str()))
-            .collect();
-        groups.extend(
-            item.selectors
-                .iter()
-                .map(|pattern| format!("selector:{pattern}")),
-        );
-        if groups
+        if item
+            .groups
             .iter()
             .any(|group| per_group.get(group).copied().unwrap_or(0) >= MAX_PER_GROUP)
         {
             counts.capped += 1;
             continue;
         }
-        for group in groups {
-            *per_group.entry(group).or_default() += 1;
+        for group in &item.groups {
+            *per_group.entry(group.clone()).or_default() += 1;
         }
         chosen.push(item);
     }
@@ -1240,7 +1312,7 @@ pub(crate) fn rank(
                         checker.check(anchor)
                     };
                     AnchorView {
-                        anchor: anchor.render(),
+                        anchor: inert_text(&anchor.render()),
                         kind: anchor.kind(),
                         status,
                     }
@@ -1255,18 +1327,32 @@ pub(crate) fn rank(
             EngramView {
                 id: entry.id.clone(),
                 scope: entry.scope,
-                kind: entry.kind.clone(),
-                lesson: entry.lesson.clone(),
-                task: entry.task.clone(),
+                fenced: fenced_entry(entry),
+                kind: inert_text(&entry.kind),
+                lesson: inert_text(&entry.lesson),
+                task: entry.task.as_deref().map(inert_text),
                 strength: entry.strength,
                 effective_strength: rounded(item.strength),
                 score: rounded(item.base * worst.factor()),
                 last_verified: entry.last_verified.clone(),
                 last_seen: entry.last_seen.clone(),
-                needs_reverify: matches!(worst, AnchorStatus::Changed | AnchorStatus::Missing),
-                matched: item.matched,
+                // An anchor nobody could check, including one past the check
+                // budget, is not known to hold.
+                needs_reverify: matches!(
+                    worst,
+                    AnchorStatus::Changed | AnchorStatus::Missing | AnchorStatus::Unchecked
+                ),
+                matched: item
+                    .matched
+                    .iter()
+                    .map(|reason| inert_text(reason))
+                    .collect(),
                 anchors,
-                triggers: entry.triggers.clone(),
+                triggers: entry
+                    .triggers
+                    .iter()
+                    .map(|trigger| inert_text(trigger))
+                    .collect(),
                 source: EngramSource {
                     path: item.path.to_owned(),
                     line: entry.source_line,
@@ -1293,10 +1379,15 @@ fn served_text_secret_like(entry: &Entry) -> bool {
         .chain(entry.accepted_by.as_ref())
         .chain(&entry.triggers)
         .any(|text| crate::secrets::secret_like(text))
-        || entry
-            .anchors
-            .iter()
-            .any(|anchor| crate::secrets::secret_like(&anchor.render()))
+        || entry.anchors.iter().any(|anchor| {
+            crate::secrets::secret_like(&anchor.render())
+                || match anchor {
+                    Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => {
+                        crate::secrets::secret_path(path)
+                    }
+                    Anchor::Selector { .. } => false,
+                }
+        })
 }
 
 /// Read the project lessons from the repository on every request. The index
@@ -1395,7 +1486,23 @@ pub(crate) fn personal_source(home: Option<&Path>) -> Source {
 }
 
 pub fn default_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = TEST_HOME.with(|home| home.borrow().clone()) {
+        return Some(home);
+    }
     std::env::home_dir()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Point `default_home` at `home` on this thread, for tests of callers that
+/// do not take a home.
+#[cfg(test)]
+pub(crate) fn set_test_home(home: Option<&Path>) {
+    TEST_HOME.with(|slot| *slot.borrow_mut() = home.map(Path::to_path_buf));
 }
 
 /// Answer one engram request from the index and the personal file.
@@ -1425,7 +1532,8 @@ pub fn select(
         ScopeReport::status("not_requested")
     };
     let mut checker = AnchorChecker::new(root.as_deref(), Some(store));
-    let (engrams, counts) = rank(sources, selection, &mut checker, today);
+    let acceptances = Acceptances::under(home);
+    let (engrams, counts) = rank(sources, selection, &mut checker, &acceptances, today);
     EngramPacket {
         schema_version: 1,
         kind: "engrams",
@@ -1440,50 +1548,83 @@ pub fn select(
     }
 }
 
-/// Add `engram accept`'s hash to every active project entry in `text`, as a
-/// reviewed file would carry it. Tests elsewhere in the crate use this.
+/// Record every active project entry in `text` as accepted in the local
+/// store under `home`, as `engram accept` would. Tests elsewhere in the crate
+/// use this.
 #[cfg(test)]
-pub(crate) fn accept_all_for_tests(text: &str) -> String {
-    let mut out = text.to_owned();
+pub(crate) fn accept_all_for_tests(text: &str, home: &Path) {
+    let acceptances = Acceptances::under(Some(home));
     for entry in parse(text, Scope::Project).entries {
-        if entry.status != "active" {
-            continue;
+        if entry.status == "active" {
+            acceptances.record(&entry.acceptance_hash()).unwrap();
         }
-        let heading = format!("## {}\n", entry.id);
-        let Some(start) = out.find(&heading) else {
-            continue;
-        };
-        let Some(offset) = out[start..].find("- **Reusable lesson:**") else {
-            continue;
-        };
-        out.insert_str(
-            start + offset,
-            &format!("- **Accepted hash:** {}\n", entry.acceptance_hash()),
-        );
+    }
+}
+
+/// Text made inert for a prompt. `&`, `<`, `>` and `"` are escaped, control
+/// characters become spaces, and characters that could hide or fake markup
+/// are dropped: zero-width characters, bidirectional controls, invisible tag
+/// characters and lookalike angle brackets such as `＜` and `〈`.
+pub(crate) fn inert_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{061C}'
+            | '\u{00AD}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{FF1C}'
+            | '\u{FF1E}'
+            | '\u{FE64}'
+            | '\u{FE65}'
+            | '\u{2039}'
+            | '\u{203A}'
+            | '\u{2329}'
+            | '\u{232A}'
+            | '\u{27E8}'
+            | '\u{27E9}'
+            | '\u{3008}'
+            | '\u{3009}'
+            | '\u{276C}'..='\u{2771}' => {}
+            ch if ch.is_control() => out.push(' '),
+            ch => out.push(ch),
+        }
     }
     out
 }
 
-/// A lesson as inert data for a prompt. `<`, `>` and `&` are escaped, so the
-/// text cannot close the fence or open markup of its own, and the fence tag
-/// carries a value derived from the id and text, so one lesson's closing tag
-/// never matches another's. The output is the same for the same input, which
-/// keeps delivery revalidation stable.
-pub(crate) fn fenced_lesson(id: &str, lesson: &str) -> String {
-    let fence = &crate::hex::sha256(format!("engram-fence-v1\0{id}\0{lesson}"))[..16];
-    let mut escaped = String::with_capacity(lesson.len());
-    for ch in lesson.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            ch if ch.is_control() => escaped.push(' '),
-            ch => escaped.push(ch),
+/// An entry as inert data for a prompt: kind, task, triggers, anchors and
+/// lesson, each through [`inert_text`], inside one fence. The fence value is
+/// derived from all of them, so one entry's closing tag never matches
+/// another's. The output is the same for the same entry, which keeps
+/// delivery revalidation stable.
+pub(crate) fn fenced_entry(entry: &Entry) -> String {
+    let list = |items: Vec<String>| {
+        if items.is_empty() {
+            "none".to_owned()
+        } else {
+            items.join(", ")
         }
-    }
+    };
+    let body = format!(
+        "kind: {}\ntask: {}\ntriggers: {}\nanchors: {}\nlesson: {}",
+        inert_text(&entry.kind),
+        inert_text(entry.task.as_deref().unwrap_or("none")),
+        inert_text(&list(entry.triggers.clone())),
+        inert_text(&list(entry.anchors.iter().map(Anchor::render).collect())),
+        inert_text(&entry.lesson),
+    );
+    let fence = &crate::hex::sha256(format!("engram-fence-v2\0{}\0{body}", entry.id))[..16];
     format!(
-        "<engram-lesson id=\"{id}\" fence=\"{fence}\">\n{escaped}\n</engram-lesson fence=\"{fence}\">"
+        "<engram-lesson id=\"{id}\" fence=\"{fence}\">\n{body}\n</engram-lesson fence=\"{fence}\">",
+        id = entry.id
     )
 }
 

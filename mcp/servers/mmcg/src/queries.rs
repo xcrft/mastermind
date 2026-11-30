@@ -871,6 +871,9 @@ pub struct HistorySearchResponse {
     pub result_truncated: bool,
     pub row_limit: u32,
     /// Direct FTS matches from the indexed Markdown artifacts.
+    /// Title and excerpt lines replaced because they looked like a secret,
+    /// by the same test engram memory uses.
+    pub secret_lines_redacted: u32,
     pub observed: Vec<ProjectHistoryHit>,
     /// Static epistemic contract: the query engine performs retrieval, not reasoning.
     pub inference: &'static str,
@@ -1384,6 +1387,38 @@ fn history_truncation_reason(
     }
 }
 
+const REDACTED_LINE: &str = "[secret-like text redacted]";
+
+/// Replace every title or excerpt line of `hits` that looks like a secret.
+/// The `«match»` highlights are taken out before the test, so a highlight
+/// cannot split a secret into harmless pieces.
+fn redact_secret_lines(hits: &mut [crate::store::ProjectHistoryHit]) -> u32 {
+    let mut redacted = 0;
+    let looks_secret = |line: &str| crate::secrets::secret_like(&line.replace(['«', '»'], ""));
+    for hit in hits {
+        if looks_secret(&hit.title) {
+            hit.title = REDACTED_LINE.to_owned();
+            redacted += 1;
+        }
+        if hit.excerpt.lines().any(looks_secret) {
+            hit.excerpt = hit
+                .excerpt
+                .lines()
+                .map(|line| {
+                    if looks_secret(line) {
+                        redacted += 1;
+                        REDACTED_LINE
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    redacted
+}
+
 pub fn history(
     store: &Store,
     query: &str,
@@ -1444,12 +1479,15 @@ pub fn history(
         freshness = "snapshot_changed";
         freshness_error = None;
     }
+    let mut observed = observed;
+    let secret_lines_redacted = redact_secret_lines(&mut observed);
     let count = observed.len() as u32;
     let result_truncated = count < indexed_total;
     let truncated = result_truncated || corpus_truncated || skipped_artifacts > 0;
     let truncation_reason =
         history_truncation_reason(result_truncated, corpus_truncated, skipped_artifacts);
     Ok(HistorySearchResponse {
+        secret_lines_redacted,
         query: query.to_string(),
         kind: kind.map(str::to_string),
         indexed_total,
@@ -6704,6 +6742,45 @@ mod tests {
         assert_eq!(response.skipped_artifacts, 2);
         assert!(response.truncated);
         assert_eq!(response.truncation_reason, Some("skipped_artifacts"));
+    }
+
+    #[test]
+    fn history_redacts_secret_like_titles_and_excerpt_lines() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path().join("mmcg.db")).unwrap();
+        store
+            .replace_project_history(&[
+                crate::store::ProjectHistoryEntry {
+                    path: "CONTEXT.md".into(),
+                    kind: "context".into(),
+                    title: "Deploy notes".into(),
+                    body: "Deploy from main.\nThe password is swordfish\nDeploy token npm_abcdefghijklmnopqrstuvwx1234 for staging.".into(),
+                },
+                crate::store::ProjectHistoryEntry {
+                    path: "docs/deploy.md".into(),
+                    kind: "doc".into(),
+                    title: "Deploy api key is 0123456789abcdef0123".into(),
+                    body: "Deploy rules: password: at least 12 characters.".into(),
+                },
+            ])
+            .unwrap();
+        store.set_meta("project_history_skipped", "0").unwrap();
+        store
+            .set_meta("project_history_truncated", "false")
+            .unwrap();
+
+        let response = history(&store, "deploy", None, 10).unwrap();
+        let text = serde_json::to_string(&response).unwrap();
+        for secret in [
+            "swordfish",
+            "npm_abcdefghijklmnopqrstuvwx1234",
+            "0123456789abcdef0123",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert!(text.contains("at least 12 characters"), "{text}");
+        assert!(response.secret_lines_redacted >= 3, "{text}");
+        assert_eq!(response.count, 2);
     }
 
     #[test]

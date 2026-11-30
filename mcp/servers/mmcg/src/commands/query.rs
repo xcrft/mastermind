@@ -1957,14 +1957,6 @@ fn execute(store: &Store, q: QueryCmd) -> Result<Value, Box<dyn std::error::Erro
                 mmcg::engram::today_days(),
             ))?
         }
-        QueryCmd::EngramAnchor { target } => {
-            let target = mmcg::engram::parse_target(&target).map_err(|error| error.code())?;
-            let root = store
-                .meta_value("index_root")?
-                .ok_or("index has no repository identity; run `mastermind index .`")?;
-            let anchor = mmcg::engram::anchor_for(Path::new(&root), Some(store), &target)?;
-            serde_json::json!({ "anchor": anchor.render() })
-        }
         QueryCmd::ImportedBy {
             query,
             match_kind,
@@ -2599,6 +2591,7 @@ mod map_tests {
             ("unknown", Some("history_scan_failed"), 0, false),
         ] {
             let response = queries::HistorySearchResponse {
+                secret_lines_redacted: 0,
                 query: "storage".into(),
                 kind: None,
                 indexed_total: 0,

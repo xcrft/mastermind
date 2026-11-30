@@ -269,8 +269,9 @@ enum Cmd {
     /// Run explicitly declared verification commands and record bound results.
     #[command(subcommand)]
     Verification(VerificationCmd),
-    /// Review project engrams in `.mastermind/tasks/_lessons.md`. People run
-    /// these; no MCP tool can accept or confirm a lesson.
+    /// Review project engrams in `.mastermind/tasks/_lessons.md`. A person
+    /// accepts a lesson, or `accept --auto` does behind the gate. No MCP tool
+    /// can accept or confirm one.
     #[command(subcommand)]
     Engram(EngramCmd),
     /// Internal native invocation mediation.

@@ -1268,7 +1268,7 @@ fn handle_tools_call_inner(
         .find(|tool| tool.name == tool_name)
         .ok_or_else(|| ToolCallError::InvalidParams("Unknown tool".into()))?;
 
-    if store.not_a_repository() && tool.name != "mmcg_effort_route" {
+    if store.not_a_repository() && !tool_runs_without_a_repository(tool.name) {
         return tool_result(version, not_a_repository_payload(), true);
     }
 
@@ -1500,6 +1500,10 @@ fn schema_incompatible_payload() -> Value {
         "code": "schema_incompatible",
         "guidance": "rebuild the managed ROOT/.mastermind/mmcg.db index; custom indexes are never migrated by the MCP server"
     })
+}
+
+fn tool_runs_without_a_repository(name: &str) -> bool {
+    matches!(name, "mmcg_effort_route" | "mmcg_profile")
 }
 
 fn not_a_repository_payload() -> Value {
@@ -8169,6 +8173,24 @@ mod checks {
             assert_eq!(unwrap_content(&response)["code"], "not_a_repository");
         }
         assert_eq!(std::fs::read(&db).unwrap(), before);
+    }
+
+    #[test]
+    fn serve_outside_git_still_answers_effort_route_and_creates_no_index() {
+        let root = folder_outside_git("serve-nongit-effort");
+        let db = root.path().join(".mastermind/mmcg.db");
+        let mut store = Store::open_for_serve(&db, Some(root.path())).unwrap();
+        let response = handle_tools_call(
+            ProtocolVersion::Current,
+            &mut store,
+            &json!({ "name": "mmcg_effort_route", "arguments": {} }),
+        )
+        .unwrap();
+        assert_eq!(response["isError"], false, "{response}");
+        let payload = unwrap_content(&response);
+        assert_ne!(payload["code"], "not_a_repository", "{payload}");
+        assert!(payload.get("requested_effort").is_some(), "{payload}");
+        assert!(!root.path().join(".mastermind").exists());
     }
 
     #[test]

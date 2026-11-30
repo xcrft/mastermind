@@ -168,7 +168,8 @@ Git work tree, an index with no recorded root and no indexed files, history or
 facts, as a `serve` session that ended before its first index finished leaves
 it, is bound by the next run on that root, `serve` included. Outside a Git work
 tree, `serve` does not create `.mastermind/mmcg.db`. A leftover file there is
-left as it is, and MCP tools answer `not_a_repository` instead of opening it.
+left as it is, and index tools answer `not_a_repository` instead of opening it.
+`mmcg_effort_route` and `mmcg_profile` still run.
 It
 also stores its schema, extractor contract (`mmcg-extractors-v12`) and concept
 contract (`mmcg-concepts-v5`). After an upgrade changes one, the next `index`

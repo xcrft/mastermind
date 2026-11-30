@@ -1918,3 +1918,37 @@ fn claude_human_turns_admit_project_tree_claude_folder_and_temp_but_skip_elsewhe
         .to_string()
         .contains(statement));
 }
+
+#[cfg(unix)]
+#[test]
+fn serve_outside_a_git_work_tree_still_answers_the_personal_profile() {
+    let f = Fixture::new();
+    let packet = f.profile_from_mcp();
+    assert_ne!(
+        packet.get("code").and_then(Value::as_str),
+        Some("not_a_repository"),
+        "{packet}"
+    );
+    assert!(packet.get("feedback").is_some(), "{packet}");
+    assert!(!f.project.join(".mastermind").exists());
+
+    let state = f.project.join(".mastermind");
+    fs::create_dir(&state).unwrap();
+    let db = state.join("mmcg.db");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta(key, value) VALUES ('schema_version', '8');",
+        )
+        .unwrap();
+    let before = fs::read(&db).unwrap();
+    let leftover = f.profile_from_mcp();
+    assert!(leftover.get("feedback").is_some(), "{leftover}");
+    assert_ne!(
+        leftover.get("code").and_then(Value::as_str),
+        Some("schema_incompatible"),
+        "{leftover}"
+    );
+    assert_eq!(fs::read(&db).unwrap(), before);
+}

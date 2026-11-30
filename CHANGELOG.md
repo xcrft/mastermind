@@ -98,14 +98,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `serve` no longer creates `.mastermind/mmcg.db` when it is started outside a
-  Git work tree. A leftover index in that folder is left as it is, and MCP
+  Git work tree. A leftover index in that folder is left as it is, and index
   tools answer `not_a_repository` instead of `schema_incompatible` after an
-  upgrade. In a Git work tree, an index that an earlier session created and
-  left before its first index finished, with no recorded root and no indexed
-  files, history or facts, is now claimed, migrated and refreshed, so later
-  sessions are not stuck on `index_stale` or `schema_incompatible`. An index
-  that records another root, or holds rows with no root, is still left as it
-  is.
+  upgrade. `mmcg_effort_route` and `mmcg_profile` still run. In a Git work
+  tree, an index that an earlier session created and left before its first
+  index finished, with no recorded root and no indexed files, history or
+  facts, is now claimed, migrated and refreshed, so later sessions are not
+  stuck on `index_stale` or `schema_incompatible`. An index that records
+  another root, or holds rows with no root, is still left as it is.
 - `mastermind doctor` treats the `mmcg` entry `init` writes, with
   `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical. It used
   to compare against a reference without `env` and warn `customized` on every

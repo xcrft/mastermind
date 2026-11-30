@@ -63,8 +63,9 @@ tree it migrates and refreshes the index when the index records the same root,
 or records no root and holds no indexed files, history or facts. An index that
 records another root, or holds rows with no root, opens read-only and is never
 written. Outside a Git work tree, `serve` does not create the file. A leftover
-index there is left as it is, and tools other than `mmcg_effort_route` answer
-`not_a_repository`, including when that leftover has an older schema.
+index there is left as it is, and index tools answer `not_a_repository`,
+including when that leftover has an older schema. `mmcg_effort_route` and
+`mmcg_profile` still run.
 
 A custom `--index` opens read-only, and the server never creates, migrates or
 writes it. Refresh it with `mastermind --index PATH index ROOT`. `serve` reads a

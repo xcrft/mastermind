@@ -89,6 +89,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mastermind doctor` treats the `mmcg` entry `init` writes, with
+  `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical. It used
+  to compare against a reference without `env` and warn `customized` on every
+  fresh install. `setup` uses the same rule, so an entry that only adds that
+  audience is `no_change` and is not overwritten. A truly different entry still
+  needs `--force`, and the refusal now says so and names the command to run.
+- A read-only bundled agent that declares `capabilities.shell` with a reason
+  no longer raises `readonly_bash_capability`. The warning remains when the
+  role grants `Bash` without that declaration.
+
 - `mastermind status` says when the extractor contract is outdated. It used
   to print `Index stale_or_incomplete` with 0 stale files and no reason.
 

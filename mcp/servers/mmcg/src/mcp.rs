@@ -8082,6 +8082,80 @@ mod checks {
         std::fs::remove_dir_all(root).ok();
     }
 
+    /// A folder outside any Git work tree whose first `serve` stopped before
+    /// a tool call left `.mastermind/mmcg.db` with a schema and no root.
+    fn unbound_index_outside_git(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::Builder::new().prefix(name).tempdir().unwrap();
+        let outside_git = std::process::Command::new("git")
+            .args(["rev-parse", "--is-inside-work-tree"])
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(
+            !outside_git.status.success(),
+            "the fixture must not be in Git"
+        );
+        std::fs::write(root.path().join("a.py"), "def hello():\n    return 1\n").unwrap();
+        let db = root.path().join(".mastermind/mmcg.db");
+        drop(Store::open_for_serve(&db, Some(root.path())).unwrap());
+        assert!(Store::open_read_only(&db)
+            .unwrap()
+            .meta_value("index_root")
+            .unwrap()
+            .is_none());
+        (root, db)
+    }
+
+    fn served_search(db: &Path, root: &Path) -> Value {
+        let mut store = Store::open_for_serve(db, Some(root)).unwrap();
+        handle_tools_call(
+            ProtocolVersion::Current,
+            &mut store,
+            &json!({ "name": "mmcg_search", "arguments": { "name": "hello" } }),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn serve_outside_git_claims_the_index_an_earlier_session_left_unbound() {
+        let (root, db) = unbound_index_outside_git("serve-unbound");
+
+        let response = served_search(&db, root.path());
+
+        assert_eq!(response["isError"], false, "{response}");
+        assert_eq!(unwrap_content(&response)["total"], 1);
+        let canonical_root = root.path().canonicalize().unwrap();
+        assert_eq!(
+            Store::open_read_only(&db)
+                .unwrap()
+                .meta_value("index_root")
+                .unwrap(),
+            canonical_root.to_str().map(str::to_string)
+        );
+    }
+
+    #[test]
+    fn serve_outside_git_migrates_an_unbound_index_from_an_older_schema() {
+        let (root, db) = unbound_index_outside_git("serve-unbound-old");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value = '8' WHERE key = 'schema_version'",
+                [],
+            )
+            .unwrap();
+
+        for _ in 0..2 {
+            let response = served_search(&db, root.path());
+            assert_eq!(response["isError"], false, "{response}");
+            assert_eq!(unwrap_content(&response)["total"], 1);
+        }
+        assert!(Store::open_read_only(&db)
+            .unwrap()
+            .schema_current()
+            .unwrap());
+    }
+
     #[test]
     fn external_incompatible_index_is_byte_preserved_and_has_no_sidecars() {
         let directory = tempfile::tempdir().unwrap();

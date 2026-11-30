@@ -97,6 +97,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `serve` no longer locks itself out of an index that an earlier session
+  created and left before its first index finished, as when the session only
+  listed tools or a first refresh in a large folder outside Git ran out of
+  budget. That index had no recorded root, so later sessions opened it
+  read-only and every structural tool answered `index_stale`, and after an
+  upgrade `schema_incompatible`, until a manual `mastermind index .`. `serve`
+  now migrates and refreshes such an index when it holds no indexed files,
+  history or facts. An index that records another root, or holds rows with no
+  root, is still left as it is.
 - `mastermind doctor` treats the `mmcg` entry `init` writes, with
   `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical. It used
   to compare against a reference without `env` and warn `customized` on every

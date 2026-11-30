@@ -158,11 +158,15 @@ inventory.
 |---|---|
 | Command with a root | `<root>/.mastermind/mmcg.db` |
 | Command without a root | `.mastermind/mmcg.db` in the current directory |
-| `serve`, `concept`, `concept-review` | `<repository root>/.mastermind/mmcg.db`, or that of `serve --root PATH` |
+| `serve` | `.mastermind/mmcg.db` in the current directory, which need not be a Git repository and is not moved up to the Git top level, or that of `serve --root PATH` |
+| `concept`, `concept-review` | `<repository root>/.mastermind/mmcg.db` |
 | Override | `--index <path>` or `MMCG_INDEX_PATH` |
 
 The index records its canonical project root on the first run and rejects any
-other root before a write, so use a separate `--index` for another root. It
+other root before a write, so use a separate `--index` for another root. An
+index with no recorded root and no indexed files, history or facts, as a
+`serve` session that ended before its first index finished leaves it, is
+bound by the next run on that root, `serve` included. It
 also stores its schema, extractor contract (`mmcg-extractors-v12`) and concept
 contract (`mmcg-concepts-v5`). After an upgrade changes one, the next `index`
 rebuilds what it needs. An index written by a newer mmcg is refused on every

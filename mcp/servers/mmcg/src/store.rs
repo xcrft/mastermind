@@ -3761,6 +3761,33 @@ fn connection_index_root(connection: &Connection) -> SqlResult<Option<String>> {
         .optional()
 }
 
+/// Rows the indexer refuses to bind to a root. The same rule as
+/// `Indexer::bind_or_validate_index_root`, read before any migration, so a
+/// table an older schema lacks counts as empty.
+fn connection_has_unbound_data(connection: &Connection) -> SqlResult<bool> {
+    for table in ["files", "project_history_fts", "fact_sources"] {
+        let exists = connection
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+                [table],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            let rows: i64 = connection.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table})"),
+                [],
+                |row| row.get(0),
+            )?;
+            if rows != 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Open the index file beneath `parent` without following links, creating it
 /// when `existing` is `None`, and prove that SQLite holds the file inspected
 /// before, or the one just created. Managed and explicit writable opens share it.
@@ -3870,9 +3897,16 @@ impl Store {
         root.verify()
             .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
         if existing_identity.is_some() {
-            let authorized = connection_index_root(&connection)?
-                .and_then(|stored| PathBuf::from(stored).canonicalize().ok())
-                .is_some_and(|stored| stored == root.canonical_root());
+            let authorized = match connection_index_root(&connection)? {
+                Some(stored) => PathBuf::from(stored)
+                    .canonicalize()
+                    .is_ok_and(|stored| stored == root.canonical_root()),
+                // A session that stopped before its first index finished
+                // leaves the file with no root. Indexing would bind such an
+                // empty index to this root, so serving claims it too, or an
+                // older schema in it could never be migrated.
+                None => !connection_has_unbound_data(&connection)?,
+            };
             if !authorized {
                 drop(connection);
                 let mut store = Self::open_read_only(&expected)?;
@@ -10716,6 +10750,26 @@ mod tests {
         assert!(served
             .insert_symbol("forbidden", "function", "src/lib.rs", 3, 4, None, None)
             .is_err());
+        drop(served);
+
+        assert_eq!(directory_bytes(&state), before);
+    }
+
+    #[test]
+    fn managed_serve_open_preserves_an_unbound_database_that_holds_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        {
+            let source = Store::open(&expected).unwrap();
+            source.upsert_file("src/lib.rs", 1, 0).unwrap();
+            source.set_meta("schema_version", "8").unwrap();
+        }
+        let before = directory_bytes(&state);
+
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert!(served.managed_root().is_none());
         drop(served);
 
         assert_eq!(directory_bytes(&state), before);

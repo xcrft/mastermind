@@ -149,7 +149,14 @@ fn index_without_git_on_path_walks_the_directory_and_stays_current() {
         String::from_utf8_lossy(&blocked.stderr)
     );
     let blocked_err = String::from_utf8_lossy(&blocked.stderr);
-    assert!(blocked_err.contains("not_a_repository"), "{blocked_err}");
+    assert!(
+        blocked_err.contains("git_unavailable") || blocked_err.contains("git unavailable"),
+        "{blocked_err}"
+    );
+    assert!(
+        !blocked_err.contains("outside a Git work tree"),
+        "{blocked_err}"
+    );
 
     let search = run(&["--index", ".mastermind/mmcg.db", "query", "search", "app"]);
     assert_success(&search);

@@ -179,7 +179,7 @@ Task mining uses the current agent. Separate mining, refinement and scaffold dra
 struct Cli {
     /// Path to the SQLite index file. Root-scoped commands default to
     /// <root>/.mastermind/mmcg.db; commands without a root default relative to cwd.
-    #[arg(long, env = "MMCG_INDEX_PATH", global = true)]
+    #[arg(long, env = mmcg::store::INDEX_PATH_ENV, global = true)]
     index: Option<PathBuf>,
 
     #[command(subcommand)]

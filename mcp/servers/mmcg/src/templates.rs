@@ -61,13 +61,14 @@ pub enum WorkflowBlock {
     Outdated,
 }
 
-/// First index of `marker` that sits outside a CommonMark fenced code block.
+/// First index of `marker` that sits outside a fenced code block, a larger
+/// HTML block, or inline code.
 fn find_unfenced(text: &str, marker: &str) -> Option<usize> {
-    let fences = crate::document_sections::code_block_spans(text);
+    let hidden = crate::document_sections::inactive_workflow_marker_spans(text);
     let mut search = 0;
     while let Some(at) = text[search..].find(marker) {
         let offset = search + at;
-        if !crate::document_sections::in_code_block(&fences, offset) {
+        if !crate::document_sections::in_code_block(&hidden, offset) {
             return Some(offset);
         }
         search = offset + marker.len();
@@ -110,12 +111,12 @@ pub fn workflow_block_state(text: &str) -> Result<WorkflowBlock, String> {
 /// its heading to the next top- or second-level heading outside a code fence,
 /// or to the end of the file.
 fn legacy_section_span(text: &str) -> Option<(usize, usize)> {
-    let fences = crate::document_sections::code_block_spans(text);
+    let hidden = crate::document_sections::inactive_workflow_marker_spans(text);
     let mut offset = 0;
     let mut start = None;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_end();
-        if !crate::document_sections::in_code_block(&fences, offset) {
+        if !crate::document_sections::in_code_block(&hidden, offset) {
             if start.is_none() && trimmed == WORKFLOW_HEADING {
                 start = Some(offset);
             } else if start.is_some() && (trimmed.starts_with("# ") || trimmed.starts_with("## ")) {
@@ -337,6 +338,66 @@ mod tests {
             workflow_block_state(&not_a_fence).unwrap(),
             WorkflowBlock::Outdated
         );
+    }
+
+    #[test]
+    fn workflow_markers_inside_html_blocks_are_ignored() {
+        let example = format!(
+            "# Guide\n\n<pre>\n{WORKFLOW_BLOCK_BEGIN}\nold example\n{WORKFLOW_BLOCK_END}\n</pre>\n"
+        );
+        assert_eq!(
+            workflow_block_state(&example).unwrap(),
+            WorkflowBlock::Missing { legacy: false }
+        );
+        let added = with_workflow_block(&example).unwrap().unwrap();
+        assert!(added.starts_with(&example), "{added}");
+        assert_eq!(
+            workflow_block_state(&added).unwrap(),
+            WorkflowBlock::Current
+        );
+        assert!(added.contains("old example"));
+        assert_eq!(added.matches(WORKFLOW_BLOCK_BEGIN).count(), 2);
+
+        let wrapped = format!(
+            "# Guide\n\n<div>\n{WORKFLOW_BLOCK_BEGIN}\nhidden\n{WORKFLOW_BLOCK_END}\n</div>\n"
+        );
+        assert_eq!(
+            workflow_block_state(&wrapped).unwrap(),
+            WorkflowBlock::Missing { legacy: false }
+        );
+    }
+
+    #[test]
+    fn workflow_markers_inside_inline_code_are_ignored() {
+        let quoted_begin = format!("# Guide\n\nSee ``{WORKFLOW_BLOCK_BEGIN}`` in an example.\n");
+        assert_eq!(
+            workflow_block_state(&quoted_begin).unwrap(),
+            WorkflowBlock::Missing { legacy: false }
+        );
+        let added = with_workflow_block(&quoted_begin).unwrap().unwrap();
+        assert!(added.starts_with(&quoted_begin), "{added}");
+        assert!(added.contains('`'));
+        assert_eq!(
+            workflow_block_state(&added).unwrap(),
+            WorkflowBlock::Current
+        );
+        assert_eq!(added.matches(WORKFLOW_BLOCK_BEGIN).count(), 2);
+
+        let quoted_pair =
+            format!("# Guide\n\nSee ``{WORKFLOW_BLOCK_BEGIN}`` and `{WORKFLOW_BLOCK_END}` here.\n");
+        assert_eq!(
+            workflow_block_state(&quoted_pair).unwrap(),
+            WorkflowBlock::Missing { legacy: false }
+        );
+        let added = with_workflow_block(&quoted_pair).unwrap().unwrap();
+        assert!(added.starts_with(&quoted_pair), "{added}");
+        assert!(quoted_pair.contains('`') && added.contains(&quoted_pair));
+        assert_eq!(
+            workflow_block_state(&added).unwrap(),
+            WorkflowBlock::Current
+        );
+        assert_eq!(added.matches(WORKFLOW_BLOCK_BEGIN).count(), 2);
+        assert_eq!(added.matches(WORKFLOW_BLOCK_END).count(), 2);
     }
 
     #[test]

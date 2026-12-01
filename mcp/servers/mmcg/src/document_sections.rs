@@ -3,7 +3,7 @@
 //! section search units. Source files remain authoritative.
 
 use crate::store::ProjectHistoryEntry;
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
@@ -192,27 +192,27 @@ fn parser_input(body: &str) -> String {
     String::from_utf8(bytes).expect("only ASCII line breaks and tabs are replaced")
 }
 
-/// Byte ranges of CommonMark fenced code blocks, from the same parse as
-/// [`prose_lines`]. A marker or heading in one of these ranges is inside a
-/// fence, not part of the document structure.
+/// Byte ranges of CommonMark fenced and indented code blocks, from the same
+/// parse as [`prose_lines`]. A marker or heading in one of these ranges is
+/// inside a code block, not part of the document structure.
 pub(crate) fn code_block_spans(body: &str) -> Vec<(usize, usize)> {
     let parsed = parser_input(body);
     let mut open = Vec::new();
     let mut spans = Vec::new();
     for (event, range) in Parser::new(&parsed).into_offset_iter() {
         match event {
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => open.push(Some(range.start)),
-            Event::Start(Tag::CodeBlock(_)) => open.push(None),
+            Event::Start(Tag::CodeBlock(_)) => open.push(range.start),
             Event::End(TagEnd::CodeBlock) => {
-                if let Some(Some(start)) = open.pop() {
+                if let Some(start) = open.pop() {
                     spans.push((start, range.end));
                 }
             }
             _ => {}
         }
     }
-    // An unclosed fence stays a code block through the end of the file.
-    if let Some(Some(start)) = open.pop() {
+    // An unclosed fence or indented block stays a code block through the end
+    // of the file.
+    if let Some(start) = open.pop() {
         spans.push((start, body.len()));
     }
     spans
@@ -225,33 +225,145 @@ pub(crate) fn in_code_block(spans: &[(usize, usize)], offset: usize) -> bool {
 }
 
 /// Byte ranges where a workflow marker is not live document structure:
-/// a CommonMark fenced code block, a larger HTML block, or inline code.
-/// A marker that is itself an HTML comment stays live, because that is how
-/// the managed block is written.
+/// a CommonMark fenced or indented code block, a larger HTML element, or
+/// inline code. A marker that is itself an HTML comment stays live, because
+/// that is how the managed block is written. Type 6 and 7 HTML blocks run
+/// until a blank line, so a line-start comment after the element's closer
+/// is left out of the hidden range.
 pub(crate) fn inactive_workflow_marker_spans(body: &str) -> Vec<(usize, usize)> {
     let mut spans = code_block_spans(body);
     let parsed = parser_input(body);
-    let mut open_html = Vec::new();
+    let mut open_html: Vec<HtmlBlockHide> = Vec::new();
     for (event, range) in Parser::new(&parsed).into_offset_iter() {
         match event {
-            Event::Start(Tag::HtmlBlock) => open_html.push(range.start),
+            Event::Start(Tag::HtmlBlock) => {
+                open_html.push(HtmlBlockHide::new(body, range.start, range.end))
+            }
+            Event::Html(html) => {
+                if let Some(block) = open_html.last_mut() {
+                    block.observe_piece(html.as_ref(), range.end);
+                }
+            }
             Event::End(TagEnd::HtmlBlock) => {
-                if let Some(start) = open_html.pop() {
+                if let Some(block) = open_html.pop() {
                     // Exclusive start: the managed markers are HTML comments
                     // and would otherwise be hidden as their own block.
-                    if start < range.end {
-                        spans.push((start + 1, range.end));
+                    if block.start < block.hide_end {
+                        spans.push((block.start + 1, block.hide_end));
                     }
                 }
             }
             Event::Code(_) => spans.push((range.start, range.end)),
+            Event::InlineHtml(_) if !standalone_comment_at_line_start(body, range.start) => {
+                spans.push((range.start, range.end));
+            }
             _ => {}
         }
     }
-    if let Some(start) = open_html.pop() {
-        spans.push((start + 1, body.len()));
+    if let Some(block) = open_html.pop() {
+        spans.push((block.start + 1, body.len()));
     }
     spans
+}
+
+/// True when `offset` is a standalone comment at the start of a line, with
+/// only space or tab before it. Mid-line markers are inline content, not a
+/// live managed block.
+pub(crate) fn standalone_comment_at_line_start(text: &str, offset: usize) -> bool {
+    let line_start = text[..offset].rfind(['\n', '\r']).map_or(0, |at| at + 1);
+    text[line_start..offset]
+        .bytes()
+        .all(|byte| byte == b' ' || byte == b'\t')
+}
+
+struct HtmlBlockHide {
+    start: usize,
+    hide_end: usize,
+    /// `None` means this block is a comment, processing instruction, or
+    /// similar, and stays hidden through its parser range.
+    depth: Option<usize>,
+    closed: bool,
+}
+
+impl HtmlBlockHide {
+    fn new(body: &str, start: usize, end: usize) -> Self {
+        Self {
+            start,
+            hide_end: end,
+            depth: html_block_opens_with_a_tag(body, start).then_some(0),
+            closed: false,
+        }
+    }
+
+    fn observe_piece(&mut self, piece: &str, piece_end: usize) {
+        let Some(depth) = self.depth.as_mut() else {
+            return;
+        };
+        if self.closed {
+            return;
+        }
+        match html_piece_tag_kind(piece) {
+            HtmlPieceTag::Start => *depth += 1,
+            HtmlPieceTag::Empty if *depth == 0 => {
+                self.hide_end = piece_end;
+                self.closed = true;
+            }
+            HtmlPieceTag::Empty => {}
+            HtmlPieceTag::End if *depth == 0 => {
+                // A type 6 block may start with a closing tag. That tag is
+                // the whole element, and a line-start marker after it is live.
+                self.hide_end = piece_end;
+                self.closed = true;
+            }
+            HtmlPieceTag::End => {
+                *depth -= 1;
+                if *depth == 0 {
+                    self.hide_end = piece_end;
+                    self.closed = true;
+                }
+            }
+            HtmlPieceTag::Other => {}
+        }
+    }
+}
+
+fn html_block_opens_with_a_tag(body: &str, start: usize) -> bool {
+    let rest = body[start..].trim_start_matches([' ', '\t']);
+    rest.starts_with('<')
+        && !rest.starts_with("<!--")
+        && !rest.starts_with("<?")
+        && !rest.starts_with("<!")
+}
+
+enum HtmlPieceTag {
+    Start,
+    End,
+    Empty,
+    Other,
+}
+
+/// Classify a raw HTML piece as a start, end, or empty tag, without a list of
+/// tag names. Comments, text, and declarations are `Other`.
+fn html_piece_tag_kind(piece: &str) -> HtmlPieceTag {
+    let rest = piece.trim_start_matches([' ', '\t', '\r', '\n']);
+    if !rest.starts_with('<')
+        || rest.starts_with("<!--")
+        || rest.starts_with("<?")
+        || rest.starts_with("<!")
+    {
+        return HtmlPieceTag::Other;
+    }
+    let Some(close) = rest.find('>') else {
+        return HtmlPieceTag::Other;
+    };
+    let tag = rest[..=close].trim_end();
+    if tag.starts_with("</") {
+        HtmlPieceTag::End
+    } else if tag.ends_with("/>") || tag[..tag.len() - 1].trim_end().ends_with('/') {
+        HtmlPieceTag::Empty
+    } else {
+        HtmlPieceTag::Start
+    }
 }
 
 /// Parse the whole document before slicing into records. Byte ranges from the
@@ -561,5 +673,39 @@ mod tests {
         assert!(in_code_block(&spans, quoted.find(begin).unwrap()));
         assert!(in_code_block(&spans, quoted.find(end).unwrap()));
         assert!(!in_code_block(&spans, quoted.find("live\n").unwrap()));
+    }
+
+    #[test]
+    fn a_line_start_marker_after_an_html_element_closer_is_not_hidden() {
+        let begin = "<!-- mastermind:workflow:begin (managed by `mastermind init`, edits inside are replaced) -->";
+        let after_div = format!("# Guide\n\n<div>\nhello\n</div>\n{begin}\nlive\n");
+        let spans = inactive_workflow_marker_spans(&after_div);
+        assert!(
+            !in_code_block(&spans, after_div.find(begin).unwrap()),
+            "a line-start marker after </div> must stay live"
+        );
+        assert!(!in_code_block(&spans, after_div.find("live\n").unwrap()));
+
+        let after_crlf = format!("# Guide\r\n\r\n<div>\r\nhello\r\n</div>\r\n{begin}\r\nlive\r\n");
+        let spans = inactive_workflow_marker_spans(&after_crlf);
+        assert!(
+            !in_code_block(&spans, after_crlf.find(begin).unwrap()),
+            "the same closer with CRLF must leave the next marker live"
+        );
+
+        let inside = format!("# Guide\n\n<div>\n{begin}\nhidden\n</div>\n");
+        let spans = inactive_workflow_marker_spans(&inside);
+        assert!(in_code_block(&spans, inside.find(begin).unwrap()));
+        assert!(in_code_block(&spans, inside.find("hidden\n").unwrap()));
+    }
+
+    #[test]
+    fn indented_code_block_markers_are_hidden() {
+        let begin = "<!-- mastermind:workflow:begin (managed by `mastermind init`, edits inside are replaced) -->";
+        let body = format!("# Guide\n\n    {begin}\n    hidden-indent\n\nlive\n");
+        let spans = code_block_spans(&body);
+        assert!(in_code_block(&spans, body.find(begin).unwrap()));
+        assert!(in_code_block(&spans, body.find("hidden-indent").unwrap()));
+        assert!(!in_code_block(&spans, body.find("live\n").unwrap()));
     }
 }

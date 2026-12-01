@@ -234,8 +234,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.mastermind-backup.latest` file, is an error, and the original file is
   left as it is. A hard link already present at the oldest backup path is
   kept as the oldest copy, and the file it points to is not rewritten.
-  Markers inside a CommonMark fenced code block, a larger HTML block such
-  as `<pre>`, or inline code are not treated as the managed block. If
+  Markers inside a CommonMark fenced or indented code block, a larger HTML
+  element such as `<pre>`, or inline code, a link, an autolink, or an image
+  are not treated as the managed block. A marker is live only when it is a
+  standalone HTML comment at the start of a line. A line-start marker
+  directly after an HTML closing tag, even without a blank line, stays live. If
   `.mastermind/.gitignore` already exists, `init` appends the backup ignore
   patterns, keeps the file's existing line endings, and does not replace
   the file. Without `--json`, the init report names the backup copies that

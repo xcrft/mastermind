@@ -22,6 +22,10 @@ const CANDIDATES: &str = ".mastermind/engram-candidates";
 const KEY: &str = ".mastermind/engram-review.key";
 const NONCES: &str = ".mastermind/engram-review-nonces";
 const TOKEN_DOMAIN: &str = "mastermind/engram-review-token/v2";
+/// Packets that may be open at once. Each holds a nonce file until it is
+/// answered or expires, so this bounds the store. The planner opens one per
+/// lesson it promotes.
+pub(crate) const MAX_OPEN_NONCES: usize = 64;
 
 /// SHA-256 over the canonical repository root. A clone elsewhere, or the same
 /// repository after a move, is another repository here.
@@ -215,6 +219,7 @@ impl Seal {
     pub(crate) fn issue_nonce(&self, now: u64, expires: u64) -> std::io::Result<String> {
         let dir = self.home()?.join(NONCES);
         private_dir(&dir)?;
+        let mut open = 0;
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let expired = std::fs::read_to_string(entry.path())
@@ -231,10 +236,15 @@ impl Seal {
                         .and_then(|modified| modified.elapsed().ok())
                         .is_none_or(|age| age.as_secs() > 60)
                 });
-                if stale {
-                    let _ = std::fs::remove_file(entry.path());
+                if !stale || std::fs::remove_file(entry.path()).is_err() {
+                    open += 1;
                 }
             }
+        }
+        if open >= MAX_OPEN_NONCES {
+            return Err(std::io::Error::other(format!(
+                "{open} review packets are open, at most {MAX_OPEN_NONCES}"
+            )));
         }
         let mut nonce = [0_u8; 16];
         getrandom::fill(&mut nonce).map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -370,6 +380,25 @@ mod tests {
             seal.redeem(&issued, &token, 150),
             Err("verdict_unauthenticated")
         );
+    }
+
+    #[test]
+    fn open_packets_are_capped_until_one_expires_or_is_answered() {
+        let home = tempfile::tempdir().unwrap();
+        let seal = Seal::under(Some(home.path()));
+        let nonces: Vec<String> = (0..MAX_OPEN_NONCES)
+            .map(|_| seal.issue_nonce(100, 200).unwrap())
+            .collect();
+        assert!(seal.issue_nonce(100, 200).is_err());
+        let answered = binding(&nonces[0], 200);
+        let token = seal.token(&answered).unwrap();
+        assert_eq!(seal.redeem(&answered, &token, 150), Ok(()));
+        assert!(seal.issue_nonce(100, 200).is_ok());
+        assert!(seal.issue_nonce(150, 300).is_err());
+        // Once they expire, every slot is free again.
+        assert!(seal.issue_nonce(200, 300).is_ok());
+        let left = std::fs::read_dir(home.path().join(NONCES)).unwrap().count();
+        assert_eq!(left, 1);
     }
 
     #[test]

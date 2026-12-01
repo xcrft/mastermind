@@ -470,14 +470,39 @@ pub(crate) fn parse_anchor(raw: &str) -> Result<Anchor, AnchorError> {
     })
 }
 
-/// Whether a hashed anchor may not point at `path`: a secret path as the
-/// engram reader defines it, or any file the indexer would not read as
-/// source. A hash is only ever taken of code mmcg already indexes, so a
-/// lesson cannot use an anchor to test guesses against a credentials file,
-/// whatever its name. Selectors are never hashed and are not affected.
+/// Whether each component of the relative `path` is the exact name of an
+/// entry in its directory under `root`. A file system that ignores case or
+/// Unicode normalisation, as macOS and Windows do by default, opens
+/// `SRC/Limits.rs` as `src/limits.rs`. Anchors spelled another way would
+/// pass the ignore rules and fill a different cap group than the file they
+/// read, so such a spelling is refused. On a file system that keeps case
+/// apart the check only repeats what the open already found.
+pub(crate) fn spelled_as_on_disk(root: &Path, path: &str) -> bool {
+    let mut directory = root.to_path_buf();
+    for component in Path::new(path).components() {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return false;
+        };
+        if !entries
+            .flatten()
+            .any(|entry| entry.file_name().as_os_str() == name)
+        {
+            return false;
+        }
+        directory.push(name);
+    }
+    true
+}
+
+/// Whether a hashed anchor may not point at `path` by its name alone: a
+/// secret path as mmcg's readers define it. The file itself is judged when
+/// it is read, see [`AnchorChecker::refused`]. Selectors are never hashed and
+/// are not affected.
 pub(crate) fn hashed_target_refused(path: &str) -> bool {
     crate::secrets::secret_path(path)
-        || crate::indexer::extractor_for_path(Path::new(path)).is_none()
 }
 
 /// Parse `path#L10-L24`, `path#L10` or `path#name` without a hash.
@@ -623,6 +648,8 @@ enum FileState {
     Text(String),
     Missing,
     Unreadable,
+    /// A file a hash may not be taken of. See [`AnchorChecker::refused`].
+    Refused,
 }
 
 /// Reads each anchored file once per request, through the no-follow bounded
@@ -631,6 +658,8 @@ pub(crate) struct AnchorChecker<'a> {
     root: Option<RootCapability>,
     store: Option<&'a Store>,
     files: BTreeMap<String, FileState>,
+    /// The indexer's ignore rules, built on the first file checked.
+    ignore: Option<crate::indexer::SourceMatcher>,
 }
 
 impl<'a> AnchorChecker<'a> {
@@ -639,13 +668,37 @@ impl<'a> AnchorChecker<'a> {
             root: root.and_then(|root| RootCapability::open(root).ok()),
             store,
             files: BTreeMap::new(),
+            ignore: None,
         }
+    }
+
+    /// Whether no hash may be taken of `path`. That is a secret path, a file
+    /// the repository's own ignore rules leave out (as the indexer applies
+    /// them, so a tracked file still counts), a file that is not UTF-8 text
+    /// or holds a NUL, a file with any line that looks like a secret, and a
+    /// path not spelled as the names on disk are, see [`spelled_as_on_disk`].
+    /// The answer is the same whatever the file's lines are otherwise, so an
+    /// anchor cannot be used to test a guess at a line of such a file.
+    pub(crate) fn refused(&mut self, path: &str) -> bool {
+        hashed_target_refused(path) || matches!(self.file(path), FileState::Refused)
+    }
+
+    fn ignored(&mut self, path: &str) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let root = root.requested_root().to_path_buf();
+        self.ignore
+            .get_or_insert_with(|| crate::indexer::SourceMatcher::new(&root))
+            .is_ignored(&root.join(path), false)
     }
 
     fn file(&mut self, path: &str) -> &FileState {
         if !self.files.contains_key(path) {
+            let ignored = self.root.is_some() && self.ignored(path);
             let state = match &self.root {
                 None => FileState::Unreadable,
+                Some(_) if ignored => FileState::Refused,
                 Some(root) => match bounded_fs::read_regular_file_with_capability(
                     root,
                     &root.requested_root().join(path),
@@ -653,9 +706,16 @@ impl<'a> AnchorChecker<'a> {
                     ANCHOR_FILE_MAX_BYTES,
                     ReadControl::default(),
                 ) {
+                    Ok(_) if !spelled_as_on_disk(root.requested_root(), path) => FileState::Refused,
                     Ok(file) => match String::from_utf8(file.bytes) {
+                        Ok(text)
+                            if text.contains('\0')
+                                || text.lines().any(crate::secrets::secret_like) =>
+                        {
+                            FileState::Refused
+                        }
                         Ok(text) => FileState::Text(text),
-                        Err(_) => FileState::Unreadable,
+                        Err(_) => FileState::Refused,
                     },
                     Err(BoundedReadError::Io(error))
                         if error.kind() == std::io::ErrorKind::NotFound =>
@@ -676,7 +736,7 @@ impl<'a> AnchorChecker<'a> {
         target: &AnchorTarget,
     ) -> Result<Vec<String>, AnchorStatus> {
         let (AnchorTarget::Lines { path, .. } | AnchorTarget::Symbol { path, .. }) = target;
-        if hashed_target_refused(path) {
+        if self.refused(path) {
             return Err(AnchorStatus::Unchecked);
         }
         match target {
@@ -777,6 +837,10 @@ pub fn anchor_for(
     target: &AnchorTarget,
 ) -> Result<Anchor, &'static str> {
     let mut checker = AnchorChecker::new(Some(root), store);
+    let (AnchorTarget::Lines { path, .. } | AnchorTarget::Symbol { path, .. }) = target;
+    if checker.refused(path) {
+        return Err(AnchorError::SecretPath.code());
+    }
     match checker.current_hash(target) {
         Ok(hashes) if hashes.len() == 1 => {
             let hash = hashes.into_iter().next().unwrap_or_default();

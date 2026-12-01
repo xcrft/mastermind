@@ -2,7 +2,7 @@
 name: mastermind-task-planning
 description: Use when starting or scoping non-trivial repository work. Not for executing an approved spec (use mastermind-task-executor). Picks the lightest workflow for the risk and writes a task contract when one is needed.
 metadata:
-  version: 0.17.11
+  version: 0.17.12
   authors: [mastermind]
   tags: [workflow, planning, delegation, mmcg, audit]
 ---
@@ -269,7 +269,7 @@ inputs, rerun the declared checks, audit, and prepare a fresh review.
 
 ### Step 9d — Report
 
-Tell the user: outcome, material changes, verification actually run, audit
+Tell the user: outcome, material changes, verification run, audit
 verdict, any unresolved limitation, and every lesson auto-accepted (id and
 lesson). Update `CONTEXT.md` only for durable
 project knowledge; never add a ceremonial “nothing changed” entry.
@@ -285,15 +285,16 @@ The native reviewer only reads.
 For legacy tasks, resolve `<task>/history-review.md` before completion:
 
 - set **Context** and **Lesson** to `updated` or `not applicable`;
-- replace the generated reason with the reviewed reason and retain evidence paths;
+- replace the generated reason with the reviewed one and keep evidence paths;
 - retain the **Audit snapshot** binding to iteration, spec/report, implementation
   and audit outputs. Changed/missing evidence requires re-audit, which archives
   the prior review. Never reuse an old marker to close new work;
-- if an audit created a `candidate` in `_lessons.md`, replace its pending lesson
-  and set it to `resolved` or `superseded`, or promote it: pass `engram
-  review-packet <id>` output to `mastermind-lesson-reviewer`, then run
-  `engram accept <id> --auto --verdict <its reply>`. Never set
-  `active` by hand. Finding counts alone are not a reusable lesson.
+- if an audit created a `candidate` in `_lessons.md`, write its lesson with
+  `engram lesson <id> <text>` and set it to `resolved` or `superseded`, or
+  promote it: pass `engram review-packet <id>` output to
+  `mastermind-lesson-reviewer`, then run `engram accept <id> --auto --verdict
+  <its reply>`. Never set `active` by hand. Finding counts are not a
+  lesson.
 
 Repeating a mechanical event may refresh its occurrences, observation and latest
 event evidence. Preserve reviewer-written provenance, evidence, supersedes

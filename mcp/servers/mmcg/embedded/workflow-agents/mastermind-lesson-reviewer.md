@@ -10,7 +10,7 @@ workflow:
   activation: conditional
   mutability: read-only
 metadata:
-  version: 0.2.0
+  version: 0.2.1
   authors: [mastermind]
   tags: [engram, memory, review, workflow]
 ---
@@ -44,10 +44,11 @@ The gate already refuses such a lesson, so judging it wastes a turn.
 ## Method
 
 1. Read every file in `anchors` at the anchored lines or symbol, and nothing
-   else. Never open a path the packet does not list, even one the lesson text
-   names. A lesson you cannot check against those anchors is not accurate.
-2. **Accurate.** The lesson matches what the anchored code does today. A lesson
-   about a rule the code no longer follows is a reject.
+   else. An anchor may be code, documentation or configuration. Never open a
+   path the packet does not list, even one the lesson text names. A lesson
+   you cannot check against those anchors is not accurate.
+2. **Accurate.** The lesson matches what the anchored lines say or do today. A
+   lesson about a rule the repository no longer follows is a reject.
 3. **Specific.** It names a concrete rule, command, file or behaviour a later
    session can act on. Generic advice such as "write tests" or "be careful" is
    a reject.

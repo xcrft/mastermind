@@ -467,14 +467,39 @@ fn every_hashed_anchor_must_be_verified() {
 }
 
 #[test]
+fn a_lesson_anchored_on_a_plain_text_file_is_accepted() {
+    let guide = [
+        "Run the limits check before a release.",
+        "It reads docs/limits.md.",
+    ];
+    let repo = Repo::new(&entry(
+        ID,
+        "candidate",
+        "042-limits",
+        &format!(
+            "- **Anchors:** `docs/release.md#L1-L2@{}`, `docs/*.md`\n",
+            super::super::super::hash_lines(&guide)
+        ),
+        "Keep the limit in step with the docs.",
+    ));
+    fs::create_dir_all(repo.root().join("docs")).unwrap();
+    fs::write(repo.root().join("docs/release.md"), guide.join("\n") + "\n").unwrap();
+    let packet = repo.packet(ID);
+    assert!(packet.gate_failures.is_empty(), "{packet:?}");
+    assert_eq!(packet.anchors.len(), 1);
+    let outcome = repo.auto(ID, &verdict_for(&packet, "accept"));
+    assert!(outcome.accepted && outcome.served, "{outcome:?}");
+}
+
+#[test]
 fn a_selector_on_a_secret_file_or_on_no_source_is_refused() {
     for selector in [
         "config/.env.production",
         "**/id_*",
         "secrets.yml",
         "deploy/**/*.tfstate",
-        // The file exists, so only the source test refuses it.
-        "config/**",
+        // The file exists, but the repository ignores it.
+        "build-cache/**",
     ] {
         let repo = Repo::new(&entry(
             ID,
@@ -488,6 +513,9 @@ fn a_selector_on_a_secret_file_or_on_no_source_is_refused() {
         ));
         fs::create_dir_all(repo.root().join("config")).unwrap();
         fs::write(repo.root().join("config/secrets.yml"), "password: x\n").unwrap();
+        fs::create_dir_all(repo.root().join("build-cache")).unwrap();
+        fs::write(repo.root().join("build-cache/notes.md"), "Kept.\n").unwrap();
+        fs::write(repo.root().join(".gitignore"), "build-cache/\n").unwrap();
         let packet = repo.packet(ID);
         assert_eq!(packet.gate_failures, ["anchor_path_refused"], "{selector}");
         assert!(packet.anchors.is_empty(), "{selector}");
@@ -502,24 +530,27 @@ fn a_selector_on_a_secret_file_or_on_no_source_is_refused() {
 #[test]
 fn a_hashed_anchor_on_a_secret_file_answers_the_same_whatever_the_file_holds() {
     // GiGaArch's oracle: the answer must not depend on whether a guessed
-    // hash matches. Each path is written with one known line, and an entry
-    // with the right hash and one with a wrong hash must be refused alike,
-    // before any file is read.
-    for path in [
-        "config/secrets.yml",
-        ".pgpass",
-        "infra/terraform.tfstate",
-        "service-account.json",
-        "kubeconfig",
-        ".gitconfig",
-        ".htpasswd",
-        "token.txt",
-        "deploy/id_ed25519_ci",
-        ".env",
+    // hash matches. Each file has the known line `hunter2` first, and an
+    // entry with the right hash and one with a wrong hash must be refused
+    // alike. A secret name is refused before any file is read. Otherwise the
+    // file is refused whole: ignored by the repository, holding a line that
+    // looks like a secret, or not text.
+    for (path, contents, by_name) in [
+        ("deploy/id_ed25519_ci", &b"hunter2\n"[..], true),
+        (".env", b"hunter2\n", true),
+        (".pgpass", b"hunter2\n", false),
+        (
+            "config/secrets.yml",
+            b"hunter2\npassword: Zq8vR2pL9xK4\n",
+            false,
+        ),
+        ("blob.txt", b"hunter2\n\0", false),
+        ("latin1.txt", b"hunter2\n\xff\n", false),
     ] {
         let repo = Repo::new(&anchored(ID, "042-limits"));
         fs::create_dir_all(repo.root().join(path).parent().unwrap()).unwrap();
-        fs::write(repo.root().join(path), "hunter2\n").unwrap();
+        fs::write(repo.root().join(path), contents).unwrap();
+        fs::write(repo.root().join(".gitignore"), ".pgpass\n").unwrap();
         let body = repo.lessons();
         let parsed = parse(&body, Scope::Project);
         let root = repo.root();
@@ -553,8 +584,13 @@ fn a_hashed_anchor_on_a_secret_file_answers_the_same_whatever_the_file_holds() {
         );
         fs::write(repo.root().join(LESSONS), written).unwrap();
         let packet = repo.packet(ID);
-        assert_eq!(packet.gate_failures, ["secret_like_or_invalid"], "{path}");
-        assert!(packet.fenced.is_empty() && packet.review_hash.is_empty());
+        if by_name {
+            assert_eq!(packet.gate_failures, ["secret_like_or_invalid"], "{path}");
+            assert!(packet.fenced.is_empty() && packet.review_hash.is_empty());
+        } else {
+            assert_eq!(packet.gate_failures, ["anchor_path_refused"], "{path}");
+            assert!(packet.anchors.is_empty(), "{path}");
+        }
     }
 }
 

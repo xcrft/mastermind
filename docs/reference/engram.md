@@ -87,17 +87,34 @@ range.
 Each hashed anchor gets one status on read. Only the status leaves mmcg. The
 current hash of a file is never part of an answer.
 
-A hashed anchor may only point at a source file the indexer reads, judged by
-its file extension, and never at a secret path. The secret paths are the ones
-mmcg already refuses to read: any path segment `.git`, a `.env` file in any
-spelling, key and keystore files, SSH keys, the secret files the permission
-lint knows, and a path that itself looks like a secret. A credentials file
-such as `secrets.yml`, `.pgpass`, `terraform.tfstate` or `token.txt` is not a
-source file, so it is refused without a list of its own. Otherwise the anchor
-status would confirm or refute a guess at one line of the file. `engram
-anchor` refuses such a target with `engram_anchor_path_refused`, an entry that
-carries one is invalid as a whole and never served or accepted, and the
-anchor checker never opens such a file.
+A hashed anchor may point at any text file the repository keeps, source,
+documentation or configuration, and never at a secret. Otherwise the anchor
+status would confirm or refute a guess at one line of the file. Two checks
+refuse a target, and both come before any hash is compared:
+
+- By name, a secret path. The secret paths are the ones mmcg already refuses
+  to read: any path segment `.git`, a `.env` file in any spelling, key and
+  keystore files, SSH keys, the secret files the permission lint knows, and a
+  path that itself looks like a secret. An entry that carries such an anchor
+  is invalid as a whole and never served or accepted, and the anchor checker
+  never opens the file.
+- By the file, when it is read. A file the repository's own ignore rules
+  leave out, applied as the indexer applies them so a tracked file still
+  counts, is refused before it is opened. A file that is not UTF-8 text,
+  holds a NUL, or has any line that looks like a secret is refused whole.
+  So is a path not spelled exactly as the names on disk. On a file system
+  that ignores case or Unicode normalisation, as macOS and Windows do by
+  default, `SRC/Limits.rs` opens `src/limits.rs`, and that spelling would
+  slip past the ignore rules and count against a different cap. Secret
+  paths are matched without regard to ASCII case.
+
+`engram anchor` refuses either target with `engram_anchor_path_refused`. On
+read such an anchor is `unchecked`, and the gate fails it with
+`anchor_path_refused`. The answer is the same whatever the file's other lines
+are, so it says only that the file is refused. A file that is committed, not
+ignored and holds a credential in a form that does not look like a secret,
+such as a `.pgpass` line, can still be anchored. Anyone who can write a
+lesson in the repository can already read such a file.
 
 | Status | Meaning | Effect on the entry |
 |---|---|---|
@@ -292,7 +309,7 @@ mastermind engram confirm lesson-9c5e96a079fd6592
 | Command | Needs | Changes |
 |---|---|---|
 | `engram lesson <id> <text>` | A `candidate`, and one line of at most 600 characters that is not pending and does not look like a secret | Sets `Reusable lesson`, keeping the entry's local provenance |
-| `engram anchor <id> <path#fragment>` | A `candidate` or `active` entry with fewer than the maximum anchors, and a target in a source file that is not a secret path | Adds the hashed anchor to `Anchors`. Prints the target and status, not the hash |
+| `engram anchor <id> <path#fragment>` | A `candidate` or `active` entry with fewer than the maximum anchors, and a target in a text file that is not refused, see [anchors](#anchors) | Adds the hashed anchor to `Anchors`. Prints the target and status, not the hash |
 | `engram review-packet <id>` | A project entry | A single-use nonce in the local store. Prints the JSON packet a reviewer agent judges, with the review hash, the sealed token and any gate checks that already fail |
 | `engram accept <id> --auto --verdict <file>` | A `candidate` created by this machine's controller that passes every gate check, and an `accept` verdict carrying an unspent token for its review hash | `Status: active`, `Last verified` today, `Accepted by: auto-review engram-auto-v2`, and the hash in the local store. Prints the outcome as JSON and exits 1 when refused |
 | `engram accept <id> [--by <name>]` | A `candidate` whose `Reusable lesson` has been written, or an `active` entry that is not accepted on this machine | `Status: active`, `Last verified` today, `Accepted by`, and the hash in the local store |
@@ -340,8 +357,8 @@ verdict says.
 | Check | Fails as |
 |---|---|
 | The entry parses and holds no secret-looking value. Nothing else about it is shown | `secret_like_or_invalid` |
-| Every hashed anchor and selector reaches a source file the indexer reads, and none is a secret path. This is checked before any anchor is hashed, and every such entry gets the same answer whatever the file holds | `anchor_path_refused` |
-| A selector reaches at most 20 000 source files | `too_many_source_files` |
+| No hashed anchor is refused, see [anchors](#anchors), and every selector reaches a file the indexer's walk finds that is not a secret path. This is checked before any anchor hash is compared, and every such entry gets the same answer whatever the file holds | `anchor_path_refused` |
+| A selector reaches at most 20 000 files | `too_many_source_files` |
 | The entry is a `candidate` with a written `Reusable lesson` | `not_a_candidate`, `lesson_pending` |
 | The controller on this machine wrote the entry's current text in this repository, see [provenance](#provenance) | `no_local_provenance` |
 | It has at least one hashed anchor, and every hashed anchor is `verified` | `no_hashed_anchor`, `anchor_changed`, `anchor_missing`, `anchor_unchecked` |

@@ -48,8 +48,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   servable. Each chosen entry's hashed anchors are hashed again on read, at
   most 64 per request, and a `changed`, `missing` or `unchecked` anchor sets
   `needs_reverify`. Only the anchor status is returned, never a file's
-  current hash, and a hashed anchor must be on a source file the indexer
-  reads and not on a secret path. At most 2 results share a task, a matched
+  current hash, and a hashed anchor must be on a text file the repository
+  keeps, not ignored, not a secret path, with no line that looks like a
+  secret and spelled exactly as the names on disk, so another case does not
+  reach the file on macOS or Windows. At most 2 results share a task, a matched
   trigger, symbol or anchored file, a requested path a selector matches, or
   for entries with no task the same set of anchors and triggers. Any glob selector ranks below a specific one. An entry with
   a secret-looking value, checked when parsed and again when served, is left
@@ -89,9 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Git common directory, so a committed, copied or hand-edited candidate needs
   a person. `mastermind engram lesson <id> <text>` writes the lesson and
   keeps the record. It also needs every
-  hashed anchor verified (at least one), every anchor and selector on a
-  source file the indexer reads and none on a secret path, checked before
-  anything is hashed, no secret-looking field, text that passes Unicode
+  hashed anchor verified (at least one), no anchor on a refused file and
+  every selector reaching a file that is not a secret path, checked before
+  any anchor hash is compared, no secret-looking field, text that passes Unicode
   identifier, normalisation and mixed-script checks, `Strength` at most 3, no
   cap group already full, counted per file a selector reaches, and hashes
   that cover every field. `mastermind engram review-packet <id>` prints what
@@ -101,8 +103,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repository is refused. A process running as the user can still read the
   key. An accepted lesson gets `Accepted by: auto-review engram-auto-v2`. A
   refused one stays a candidate and the JSON outcome names each failed check.
-  The planner skill now promotes lessons this way and lists each one it
-  accepted in its report.
+  The planner skill now writes the lesson with `engram lesson`, promotes it
+  this way and lists each one it accepted in its report. The reviewer checks
+  a lesson against anchored code, documentation or configuration.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

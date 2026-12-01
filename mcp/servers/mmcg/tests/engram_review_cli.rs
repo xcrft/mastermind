@@ -41,6 +41,14 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let home = temp.path().join("home");
     fs::create_dir_all(root.join(".mastermind/tasks")).unwrap();
     fs::create_dir_all(&home).unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
+        .status()
+        .unwrap();
+    assert!(init.success());
     fs::write(
         root.join(LESSONS),
         format!(
@@ -52,7 +60,7 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
 }
 
 #[test]
-fn accept_and_confirm_need_a_terminal_or_an_explicit_flag() {
+fn accept_and_confirm_need_a_terminal() {
     let (_temp, root, home) = fixture();
     let before = lessons_file(&root);
     for args in [
@@ -69,9 +77,9 @@ fn accept_and_confirm_need_a_terminal_or_an_explicit_flag() {
         assert_eq!(lessons_file(&root), before, "a refusal writes nothing");
     }
 
-    let accepted = mmcg(
-        &root,
-        &home,
+    // There is no flag that skips the question. Unattended acceptance is
+    // `accept --auto` behind the gate.
+    for args in [
         &[
             "engram",
             "accept",
@@ -79,28 +87,18 @@ fn accept_and_confirm_need_a_terminal_or_an_explicit_flag() {
             "--by",
             "Tester",
             "--assume-reviewed",
-        ],
-    );
-    assert!(
-        accepted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&accepted.stderr)
-    );
-    let outcome: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
-    assert_eq!(outcome["status"], "active");
-    assert_eq!(outcome["served"], true);
-    let after = lessons_file(&root);
-    assert!(after.contains("- **Status:** active\n"));
-    assert!(after.contains("- **Accepted by:** `Tester`\n"));
-    assert!(!after.contains("Accepted hash"));
-    // The acceptance is a file in the reviewer's home, outside the repository.
-    let accepted: Vec<_> = fs::read_dir(home.join(".mastermind/engram-accepted"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(accepted.len(), 1);
-    assert_eq!(accepted[0].len(), 64);
-    assert!(!root.join(".mastermind/engram-accepted").exists());
+        ][..],
+        &["engram", "confirm", ID, "--assume-reviewed"][..],
+    ] {
+        let refused = mmcg(&root, &home, args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("--assume-reviewed"),
+            "{args:?}"
+        );
+    }
+    assert_eq!(lessons_file(&root), before);
+    assert!(!home.join(".mastermind/engram-accepted").exists());
 }
 
 #[test]
@@ -179,15 +177,6 @@ fn auto_accept_needs_no_terminal_but_a_verdict_for_this_lesson() {
             "--by",
             "X",
         ][..],
-        &[
-            "engram",
-            "accept",
-            ID,
-            "--auto",
-            "--verdict",
-            "v.json",
-            "--assume-reviewed",
-        ][..],
     ] {
         assert!(!mmcg(&root, &home, args).status.success(), "{args:?}");
     }
@@ -245,23 +234,48 @@ fn auto_accept_needs_no_terminal_but_a_verdict_for_this_lesson() {
     );
     assert_eq!(lessons_file(&root), before);
 
-    // Record it the way the lessons writer does. The record is named after
-    // the repository and the entry's id, kind, task and creation date.
-    let canonical = fs::canonicalize(&root).unwrap();
-    let repo = sha256(&format!(
-        "mastermind/engram-repo/v1\0{}",
-        canonical.to_str().unwrap()
-    ));
-    let record = sha256(&format!(
-        "mastermind/engram-candidate/v1\0{repo}\0{ID}\0gotcha\0\0"
-    ));
+    // Record the current text the way the controller's writers do: an
+    // empty file named after the repository id and the review hash.
+    let repo = committed["repo"].as_str().unwrap().to_owned();
+    assert_eq!(repo.len(), 64);
+    let record = |review_hash: &str| {
+        sha256(&format!(
+            "mastermind/engram-candidate/v2\0{repo}\0{review_hash}"
+        ))
+    };
     let candidates = home.join(".mastermind/engram-candidates");
     fs::create_dir_all(&candidates).unwrap();
-    fs::write(candidates.join(record), "").unwrap();
+    fs::write(
+        candidates.join(record(committed["review_hash"].as_str().unwrap())),
+        "",
+    )
+    .unwrap();
+    // `engram lesson` rewrites the text and carries the record to it.
+    let written = mmcg(
+        &root,
+        &home,
+        &[
+            "engram",
+            "lesson",
+            ID,
+            "Run the formatter before the lint step.",
+        ],
+    );
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    assert!(lessons_file(&root)
+        .contains("- **Reusable lesson:** Run the formatter before the lint step.\n"));
+    let before = lessons_file(&root);
 
     let fresh = packet(&root);
     assert_eq!(fresh["gate_failures"], serde_json::json!([]));
     assert_eq!(fresh["repo"], serde_json::json!(repo));
+    assert!(candidates
+        .join(record(fresh["review_hash"].as_str().unwrap()))
+        .is_file());
     // A verdict written by hand, with no token, is refused.
     let mut forged: serde_json::Value = serde_json::from_str(&verdict(&fresh, "accept")).unwrap();
     forged["token"] = "0".repeat(64).into();

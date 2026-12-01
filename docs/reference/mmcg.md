@@ -24,8 +24,9 @@ Run commands from the repository you inspect.
 | `concept`, `concept-review` | Find symbols by concept and review their relevance | [Concept search](concept-search.md) |
 | `brief`, `history`, `why`, `context` | Build role context and search project history | [Project history](#project-history-and-role-context) |
 | `query engrams` | Read reviewed lessons tied to code | [Engram memory](engram.md) |
+| `engram lesson <id> <text>` | Write a candidate's `Reusable lesson` so it keeps its local provenance | [Engram memory](engram.md#review) |
 | `engram anchor <id> <path#fragment>` | Hash a code span and add it to an engram's `Anchors`. Prints no hash, and refuses secret paths and files the indexer does not read | [Engram memory](engram.md#anchors) |
-| `engram accept`, `engram reject`, `engram confirm` | Review a project engram by its `lesson-` id. Accept and confirm record the entry in the local acceptance store, and ask on a terminal or need `--assume-reviewed` | [Engram memory](engram.md#review) |
+| `engram accept`, `engram reject`, `engram confirm` | Review a project engram by its `lesson-` id. Accept and confirm record the entry in the local acceptance store, and ask on a terminal | [Engram memory](engram.md#review) |
 | `engram review-packet <id>`, `engram accept <id> --auto --verdict <file>` | Print the packet a reviewer agent judges, with a single-use sealed token, then accept a candidate this machine's controller created only when every gate check passes and the reviewer's verdict carries an unspent token for it | [Engram memory](engram.md#automatic-acceptance) |
 | `team` | Lock and query a graph across repositories | [Team graph](../team-graph.md) |
 | `policy` | Check architecture rules | [Policy as code](policy.md) |

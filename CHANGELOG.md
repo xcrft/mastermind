@@ -77,15 +77,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the local acceptance store and writes `Accepted by` (`--by`, or `git
   config user.name`), which is a name and not an authenticated identity.
   Confirm raises `Strength` by one, refreshes `Last verified` and records the
-  new hash. Accept and confirm ask on a terminal and refuse without one unless
-  `--assume-reviewed` is passed. The question stops accidental runs, not an
-  agent with a shell.
+  new hash. Accept and confirm ask on a terminal and refuse without one. No
+  flag skips the question. The question stops accidental runs, not an agent
+  with a shell.
 - `mastermind engram accept <id> --auto --verdict <file>` accepts a candidate
   with no person waiting. A deterministic gate is the boundary and a verdict
   from the new read-only `mastermind-lesson-reviewer` agent is an extra
-  filter. The gate accepts only a candidate the controller created on this
-  machine in this repository, recorded in `~/.mastermind/engram-candidates/`,
-  so a committed or copied candidate needs a person. It also needs every
+  filter. The gate accepts only lesson text the controller wrote on this
+  machine in this repository, recorded by review hash in
+  `~/.mastermind/engram-candidates/` under a random repository id kept in the
+  Git common directory, so a committed, copied or hand-edited candidate needs
+  a person. `mastermind engram lesson <id> <text>` writes the lesson and
+  keeps the record. It also needs every
   hashed anchor verified (at least one), every anchor and selector on a
   source file the indexer reads and none on a secret path, checked before
   anything is hashed, no secret-looking field, text that passes Unicode

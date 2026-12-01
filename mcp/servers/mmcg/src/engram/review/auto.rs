@@ -16,8 +16,8 @@
 //! packet are refused.
 //!
 //! None of this is authentication of a person. A process that runs as the
-//! user can read the key, run `review-packet` and write a verdict, or run
-//! `engram accept --assume-reviewed`.
+//! user can read the key, run `review-packet` and write a verdict, or open a
+//! pseudo-terminal and answer `engram accept`.
 
 use super::super::{
     cap_groups, hashed_target_refused, matches, parse, pending, served_text_secret_like,
@@ -234,6 +234,43 @@ fn refused_entry_packet(body: &str, id: &str, repo: String) -> Result<ReviewPack
     })
 }
 
+/// Carry provenance across one write the controller made to the entry
+/// `ids[0]` (or an older id it replaced), from `before` to `after`. The new
+/// text is recorded when this write created the entry, or when the text it
+/// replaced was itself recorded, and the old record is then forgotten. An
+/// entry that arrived any other way, such as in a commit, stays unrecorded
+/// however often the controller touches it. A failure to record leaves the
+/// lesson for a person.
+pub(crate) fn carry_provenance(repo_root: &Path, before: &str, after: &str, ids: &[&str]) {
+    let Some(id) = ids.first() else { return };
+    let Some(repo) = local::repo_identity(repo_root) else {
+        return;
+    };
+    let parsed = parse(after, Scope::Project);
+    let Some(new) = parsed.entries.iter().find(|entry| entry.id == *id) else {
+        return;
+    };
+    let provenance = Provenance::under(super::super::controller_home().as_deref());
+    let old = parse(before, Scope::Project);
+    let old = old
+        .entries
+        .iter()
+        .find(|entry| ids.contains(&entry.id.as_str()));
+    let held = match old {
+        Some(old) => provenance.contains(&repo, &review_hash(old)),
+        None => !ids.iter().any(|id| has_heading(before, id)),
+    };
+    if !held {
+        return;
+    }
+    let new_hash = review_hash(new);
+    if provenance.record(&repo, &new_hash).is_ok() {
+        if let Some(old) = old.map(review_hash).filter(|old| *old != new_hash) {
+            provenance.forget(&repo, &old);
+        }
+    }
+}
+
 fn has_heading(body: &str, id: &str) -> bool {
     let heading = format!("## {id}");
     body.lines().any(|line| line.trim_end() == heading)
@@ -442,15 +479,10 @@ fn gate(body: &str, entries: &[Entry], entry: &Entry, context: &Context<'_>) -> 
     if entry.status != "candidate" {
         failures.push("not_a_candidate");
     }
-    let provenance = context.repo.as_deref().is_some_and(|repo| {
-        context.provenance.contains(
-            repo,
-            &entry.id,
-            &entry.kind,
-            entry.task.as_deref().unwrap_or(""),
-            entry.created.as_deref().unwrap_or(""),
-        )
-    });
+    let provenance = context
+        .repo
+        .as_deref()
+        .is_some_and(|repo| context.provenance.contains(repo, &review_hash(entry)));
     if !provenance {
         failures.push("no_local_provenance");
     }

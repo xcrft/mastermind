@@ -149,8 +149,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Updated `sha2` from the yanked 0.11.2 release to 0.11.3.
-- `just test-linux` builds outside temporary directories, so the launcher
-  trust tests exercise installed paths instead of refusing their own fixtures.
+- `just test-linux` builds outside temporary directories and reaps orphaned
+  child processes through an init process. Launcher trust tests now exercise
+  installed paths, and cancellation tests do not mistake zombies for live work.
 - `mastermind doctor` now audits the source workflow layout and the installed
   `.claude` tree in one run, so a source checkout no longer hides a project or
   user install. An unmanifested `.claude` tree is audited only when it contains

@@ -134,6 +134,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Agent markdown under `agents/subagents` and
+  `mcp/servers/mmcg/embedded/workflow-agents` is forced to LF in
+  `.gitattributes`. A Windows checkout with `core.autocrlf=true` used to
+  store those files as CRLF, so an official LF install no longer matched
+  the bytes in the binary and `readonly_bash_capability` was raised.
 - The audit Action Docker image now copies `mcp/servers/mmcg/embedded`, so
   `build.rs` can find the bundled workflow agents when the repo
   `agents/subagents` tree is not in the image. Without that copy the image

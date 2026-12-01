@@ -157,3 +157,14 @@ console.log(JSON.stringify({schema:1,key:'f'.repeat(64),executable:process.execP
   assert.match(result.stdout, /unexpected executable path/);
   assert.equal(fs.existsSync(path.join(result.directory, "effect")), false);
 });
+
+
+test("synchronous spawn errors remove all installed signal handlers", async () => {
+  const {prepare,runAttempt} = await import(RUNTIME);
+  const signals=["SIGTERM","SIGINT","SIGHUP"];
+  const counts=signals.map(signal=>process.listenerCount(signal));
+  await assert.rejects(prepare("invalid\0path",{},process.env), /null bytes/);
+  assert.deepEqual(signals.map(signal=>process.listenerCount(signal)),counts);
+  await assert.rejects(runAttempt("invalid\0path",[],process.env,NONCE), /null bytes/);
+  assert.deepEqual(signals.map(signal=>process.listenerCount(signal)),counts);
+});

@@ -8,21 +8,29 @@ import test from "node:test";
 
 const RESOLVE = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "runtime.js"));
 
-// The child prints its pid once its handlers are installed, then waits. With a
-// handler it exits with the given code, without one it dies by the signal.
+// The PID is published only after READY flushes, matching native startup ordering.
+// Handled signals drain output before exit; unhandled signals terminate the child.
 function startWrapper(t, signal, exitCode) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mastermind-resolve-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const child = path.join(directory, "child.cjs");
   fs.writeFileSync(child, `
-${exitCode === null ? "" : `process.on(${JSON.stringify(signal)}, () => process.exit(${exitCode}));`}
-process.stderr.write("MMCG_RUNTIME/1 " + process.env.MASTERMIND_RUNTIME_NONCE + " READY\\n");
-process.stdout.write(process.pid + "\\n");
-setInterval(() => {}, 1000);
+const keepAlive = setInterval(() => {}, 1000);
+${exitCode === null ? "" : `process.on(${JSON.stringify(signal)}, () => {
+  process.exitCode = ${exitCode};
+  clearInterval(keepAlive);
+});`}
+process.stderr.write("MMCG_RUNTIME/1 " + process.env.MASTERMIND_RUNTIME_NONCE + " READY\\n", () => {
+  process.stdout.write(process.pid + "\\n");
+});
 `);
   const wrapper = spawn(process.execPath, [
     "--input-type=module", "-e",
-    `import(${JSON.stringify(RESOLVE.href)}).then((m) => m.runAttempt(process.execPath, [${JSON.stringify(child)}], process.env, "00000000000000000000000000000000").then(({code, signal}) => signal ? process.kill(process.pid, signal) : process.exit(code ?? 1)));`,
+    `import(${JSON.stringify(RESOLVE.href)}).then((m) => {
+      const result = m.runAttempt(process.execPath, [${JSON.stringify(child)}], process.env, "00000000000000000000000000000000");
+      process.stdout.write("WRAPPER_READY\\n");
+      return result.then(({code, signal}) => signal ? process.kill(process.pid, signal) : process.exit(code ?? 1));
+    });`,
   ], { stdio: ["ignore", "pipe", "inherit"] });
   let childPid = null;
   t.after(() => {
@@ -35,8 +43,9 @@ setInterval(() => {}, 1000);
     let output = "";
     wrapper.stdout.on("data", (chunk) => {
       output += chunk;
-      if (output.includes("\n")) {
-        childPid = Number(output.trim());
+      const pid = output.split("\n").find((line) => /^\d+$/.test(line));
+      if (pid && output.includes("WRAPPER_READY\n")) {
+        childPid = Number(pid);
         resolve();
       }
     });
@@ -59,7 +68,7 @@ function childAlive(pid) {
 
 for (const [index, signal] of ["SIGTERM", "SIGINT", "SIGHUP"].entries()) {
   test(`the wrapper forwards ${signal} and exits with the child's status`,
-    { skip: process.platform === "win32" }, async (t) => {
+    { skip: process.platform === "win32", timeout: 5000 }, async (t) => {
       const exitCode = 40 + index;
       const run = startWrapper(t, signal, exitCode);
       await run.ready;
@@ -69,7 +78,7 @@ for (const [index, signal] of ["SIGTERM", "SIGINT", "SIGHUP"].entries()) {
 }
 
 test("the wrapper dies by the signal that killed the child",
-  { skip: process.platform === "win32" }, async (t) => {
+  { skip: process.platform === "win32", timeout: 5000 }, async (t) => {
     const run = startWrapper(t, "SIGTERM", null);
     await run.ready;
     run.wrapper.kill("SIGTERM");
@@ -101,3 +110,43 @@ for (const mismatch of ["oversized metadata", "optional dependency version", "pu
     assert.doesNotMatch(stderr,/EACCES|ENOEXEC|spawn/);
   });
 }
+
+
+test("cancellation delivered inside spawn reaps the child", { skip: process.platform === "win32", timeout: 5000 }, async (t) => {
+  const wrapper = spawn(process.execPath, ["--input-type=module", "-e", `
+    import cp from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const original = cp.spawn;
+    cp.spawn = (...args) => {
+      const child = original(...args);
+      process.stdout.write(JSON.stringify({pid:child.pid,handled:process.emit("SIGTERM")})+"\\n");
+      return child;
+    };
+    syncBuiltinESMExports();
+    const { runAttempt } = await import(${JSON.stringify(RESOLVE.href)});
+    const result = await runAttempt(process.execPath, ["-e", "setInterval(()=>{},1000)"], process.env, "0".repeat(32));
+    process.stdout.write(JSON.stringify(result)+"\\n");
+  `], {stdio:["ignore","pipe","pipe"]});
+  let pid;
+  t.after(() => {
+    wrapper.kill("SIGKILL");
+    if (pid) { try { process.kill(pid,"SIGKILL"); } catch {} }
+  });
+  const exited = new Promise((resolve) => wrapper.on("close", (code,signal)=>resolve({code,signal})));
+  let output="";
+  const announced = new Promise((resolve,reject) => {
+    wrapper.on("error",reject);
+    wrapper.stdout.on("data", chunk => {
+      output+=chunk;
+      if (output.includes("\n")) resolve(JSON.parse(output.split("\n")[0]));
+    });
+  });
+  const first = await announced;
+  pid=first.pid;
+  assert.equal(first.handled,true,"the cancellation listener must exist before child creation returns");
+  assert.deepEqual(await exited,{code:0,signal:null});
+  assert.equal(childAlive(pid),false,"cancelled child must be reaped before wrapper completion");
+  const result=JSON.parse(output.trim().split("\n").at(-1));
+  assert.equal(result.signal,"SIGTERM");
+  assert.equal(result.retry,false);
+});

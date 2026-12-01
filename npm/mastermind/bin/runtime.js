@@ -8,17 +8,23 @@ const LIMIT = 8192;
 const TIMEOUT = 15_000;
 const SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
 
-function forwardSignals(child) {
+function spawnWithSignals(executable, args, options) {
+  let child;
   let cancelled = null;
   const handlers = SIGNALS.map((signal) => {
-    const handler = () => { cancelled = signal; child.kill(signal); };
+    const handler = () => { cancelled = signal; child?.kill(signal); };
     process.on(signal, handler);
     return [signal, handler];
   });
-  return {
-    cancelled: () => cancelled,
-    close() { for (const [signal, handler] of handlers) process.off(signal, handler); },
-  };
+  const close = () => { for (const [signal, handler] of handlers) process.off(signal, handler); };
+  try {
+    child = spawn(executable, args, options);
+    if (cancelled) child.kill(cancelled);
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return { child, cancelled: () => cancelled, close };
 }
 
 function pipe(chunk, source, target) {
@@ -33,8 +39,8 @@ export function prepare(source, request, env) {
     const helperEnv = { ...env };
     delete helperEnv.MASTERMIND_RUNTIME_KEY;
     delete helperEnv.MASTERMIND_RUNTIME_NONCE;
-    const child = spawn(source, ["__runtime_prepare"], { env: helperEnv, stdio: ["pipe", "pipe", "pipe"] });
-    const signals = forwardSignals(child);
+    const signals = spawnWithSignals(source, ["__runtime_prepare"], { env: helperEnv, stdio: ["pipe", "pipe", "pipe"] });
+    const { child } = signals;
     let stdout = "";
     let stderr = "";
     let failure;
@@ -77,8 +83,8 @@ export function prepare(source, request, env) {
 
 export function runAttempt(executable, args, env, nonce) {
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, args, { env: { ...env, MASTERMIND_RUNTIME_NONCE: nonce }, stdio: ["inherit", "inherit", "pipe"] });
-    const signals = forwardSignals(child);
+    const signals = spawnWithSignals(executable, args, { env: { ...env, MASTERMIND_RUNTIME_NONCE: nonce }, stdio: ["inherit", "inherit", "pipe"] });
+    const { child } = signals;
     const prefix = `MMCG_RUNTIME/1 ${nonce} `;
     let pending = Buffer.alloc(0);
     let state = "waiting";

@@ -168,6 +168,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   parse it. They used to rely on the interpreter's recursion guard, and from
   Python 3.14 that guard follows the real C stack, so a 10,000-level trace
   event was accepted on 3.14 and newer but refused on 3.13 and older.
+- Every JSON the evals read from outside the process now goes through the same
+  strict parser: the judge CLI stream and its reply, the behaviour runner's
+  Claude stream, case files and reports, `concept` output in the relevance
+  check, and persona replay and delivery input. They refuse duplicate keys,
+  `NaN` and nesting past 512 levels, and a deep reply is now an invalid
+  judge output instead of an uncaught `RecursionError` on Python 3.13 and
+  older.
 - An acknowledged function removal no longer turns Broken with
   `baseline_parse_failed` because of an unrelated file. A `Pre-edit Snapshot`
   bullet with no matching `touches[].symbols` entry, as with `scope: file` or

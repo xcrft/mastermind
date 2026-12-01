@@ -5,6 +5,8 @@ import argparse
 import hashlib
 import json
 
+from evals.shared.strict_json import strict_json
+
 
 def compare(expected, packet):
     if not isinstance(expected, list) or not isinstance(packet, dict):
@@ -56,7 +58,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True, help="new private result path")
     args = parser.parse_args(argv)
     expected, packet = args.expected.read_bytes(), args.packet.read_bytes()
-    result = compare(json.loads(expected), json.loads(packet))
+    result = compare(strict_json(expected), strict_json(packet))
     result["input_sha256"] = {"expected": hashlib.sha256(expected).hexdigest(), "packet": hashlib.sha256(packet).hexdigest()}
     with args.output.open("x", encoding="utf-8") as handle:
         json.dump(result, handle, ensure_ascii=False, indent=2)

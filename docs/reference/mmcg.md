@@ -681,12 +681,15 @@ writer wiring without running any agent instructions. It prints one
 `skill:`, `model:`, `server:`, `tool:`, `artifact:`, `writer:`.
 
 `mastermind doctor` runs this audit on the source layout (`agents/subagents`
-plus `skills`) and on the project's `.claude` tree, or on `~/.claude` when
-the project has no `.claude` install. A source checkout does not hide the
-installed tree, and a `.claude` directory is still audited when it has no
-`.mastermind-workflow.json`. An unchanged official agent in the source tree
-is an info item. An installed agent that shares a bundled name but not the
-bytes in this binary is a warning that says to reinstall or update.
+plus `skills`) and on the project's `.claude` tree, or on `CLAUDE_CONFIG_DIR`
+or `~/.claude` when the project has no auditable `.claude` install. A source
+checkout does not hide the installed tree. A `.claude` directory with no
+`.mastermind-workflow.json` is audited only when it contains an official
+bundled agent. An unchanged official agent in the source tree is an info item,
+and doctor still prints that line when other warnings are present. An
+installed agent that shares a bundled name but not the bytes in this binary
+is a warning that it differs from the official role, reinstall if you didn't
+edit it.
 
 It exits 0 for complete input with no error diagnostic, 1 for an error
 diagnostic or incomplete input, and 2 for a usage error. Symlinks, non-regular

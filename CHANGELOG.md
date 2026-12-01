@@ -142,22 +142,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `mastermind doctor` now audits the source workflow layout and the installed
   `.claude` tree in one run, so a source checkout no longer hides a project or
-  user install. It also audits a `.claude` directory that has no ownership
-  manifest. An unchanged official agent in the source tree is reported as info,
-  not a failure. When an installed agent shares a bundled name but its bytes
-  differ from this binary, the warning says to reinstall or update Mastermind.
+  user install. An unmanifested `.claude` tree is audited only when it contains
+  an official bundled agent. Otherwise doctor falls through to `CLAUDE_CONFIG_DIR`
+  when that is set, or to `~/.claude`. An unchanged official agent in the
+  source tree is reported as info, not a failure, and that info line is still
+  shown when other warnings are present. When an installed agent shares a
+  bundled name but its bytes differ from this binary, the warning says it
+  differs from the official role, reinstall if you didn't edit it.
 - Agent markdown under `agents/subagents` and
   `mcp/servers/mmcg/embedded/workflow-agents` is forced to LF in
   `.gitattributes`. A Windows checkout with `core.autocrlf=true` used to
   store those files as CRLF, so an official LF install no longer matched
-  the bytes in the binary and `readonly_bash_capability` was raised.
+  the bytes in the binary and `readonly_bash_capability` was raised. A
+  checkout that already has CRLF in the index should run
+  `git add --renormalize` so the stored files become LF.
 - The audit Action Docker image now copies `mcp/servers/mmcg/embedded`, so
   `build.rs` can find the bundled workflow agents when the repo
   `agents/subagents` tree is not in the image. Without that copy the image
   build panicked with `bundled workflow agents were not found`, and Validate
-  artifacts failed. `validate.py` now derives the required paths from the
-  `manifest_dir.join` calls in `build.rs` and fails when the Dockerfile
-  copies none of them.
+  artifacts failed. `validate.py` derives the required paths from the
+  `manifest_dir.join` calls in `build.rs` and requires a builder-stage COPY
+  with both the right source and the right destination for at least one of
+  those trees.
 - The eval harnesses now refuse JSON nested deeper than 512 levels before they
   parse it. They used to rely on the interpreter's recursion guard, and from
   Python 3.14 that guard follows the real C stack, so a 10,000-level trace

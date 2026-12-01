@@ -2781,8 +2781,9 @@ def validate_rust_toolchain_source() -> list[Issue]:
 
 
 # Paths build.rs reads relative to CARGO_MANIFEST_DIR, typically via
-# `manifest_dir.join("...")`. Docker must copy at least one of those trees to
-# the matching destination under WORKDIR, or the build script panics.
+# `manifest_dir.join("...")`. Docker must copy at least one of those trees in
+# the builder stage, with both the COPY source and the destination covering
+# the same repo path, or the build script panics.
 CARGO_MANIFEST_DIR_JOIN_RE = re.compile(
     r"""manifest_dir\.join\(\s*["']([^"']+)["']\s*\)"""
 )
@@ -2824,7 +2825,7 @@ def builder_stage_copy_paths(docker_text: str) -> list[tuple[list[str], str]]:
 
 
 def docker_copy_covers_repo_path(sources: list[str], dest: str, repo_path: str) -> bool:
-    """True when a COPY plants `repo_path` at the same path under WORKDIR."""
+    """True when both the COPY source and destination cover `repo_path` under WORKDIR."""
 
     def is_prefix(prefix: str, path: str) -> bool:
         return prefix in {".", path} or path.startswith(prefix + "/")
@@ -2846,7 +2847,7 @@ def issues_for_dockerfile_build_rs_paths(
     docker_text: str,
     build_rs_text: str,
 ) -> list[Issue]:
-    """Fail when the Dockerfile copies none of the trees `build.rs` reads."""
+    """Fail unless a builder-stage COPY has the right source and destination for a tree `build.rs` reads."""
     candidates = [
         repo_path_from_manifest_join(relative)
         for relative in cargo_manifest_join_paths(build_rs_text)

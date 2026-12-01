@@ -790,6 +790,71 @@ class RepositoryDeliveryContractTests(unittest.TestCase):
             "removing only the embedded COPY must fail validation",
         )
 
+    def _dockerfile_and_build_rs(self):
+        return (
+            (ROOT / "Dockerfile.audit-action").read_text(encoding="utf-8"),
+            (ROOT / "mcp/servers/mmcg/build.rs").read_text(encoding="utf-8"),
+            ROOT / "Dockerfile.audit-action",
+        )
+
+    def test_dockerfile_build_rs_paths_reject_wrong_source_d1(self):
+        # D1: a builder COPY to the right destination from the wrong source.
+        dockerfile, build_rs, docker_path = self._dockerfile_and_build_rs()
+        mutated = "\n".join(
+            "COPY mcp/servers/mmcg/templates ./mcp/servers/mmcg/embedded"
+            if re.match(
+                r"^[ \t]*COPY\s+mcp/servers/mmcg/embedded\s+",
+                line,
+                flags=re.IGNORECASE,
+            )
+            else line
+            for line in dockerfile.splitlines()
+        ) + "\n"
+        issues = validator.issues_for_dockerfile_build_rs_paths(docker_path, mutated, build_rs)
+        self.assertTrue(
+            issues,
+            "a COPY from the wrong source to the embed destination must fail validation",
+        )
+
+    def test_dockerfile_build_rs_paths_reject_wrong_stage_d2(self):
+        # D2: the right source and destination, but only in the runtime stage.
+        dockerfile, build_rs, docker_path = self._dockerfile_and_build_rs()
+        embed = "COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/embedded"
+        without = "\n".join(
+            line
+            for line in dockerfile.splitlines()
+            if not re.match(
+                r"^[ \t]*COPY\s+mcp/servers/mmcg/embedded\s+",
+                line,
+                flags=re.IGNORECASE,
+            )
+        )
+        mutated = without + "\n" + embed + "\n"
+        issues = validator.issues_for_dockerfile_build_rs_paths(docker_path, mutated, build_rs)
+        self.assertTrue(
+            issues,
+            "a COPY of the embed tree only in the runtime stage must fail validation",
+        )
+
+    def test_dockerfile_build_rs_paths_reject_wrong_destination_s2(self):
+        # S2: the right source, but planted at the wrong destination in the builder stage.
+        dockerfile, build_rs, docker_path = self._dockerfile_and_build_rs()
+        mutated = "\n".join(
+            "COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/templates"
+            if re.match(
+                r"^[ \t]*COPY\s+mcp/servers/mmcg/embedded\s+",
+                line,
+                flags=re.IGNORECASE,
+            )
+            else line
+            for line in dockerfile.splitlines()
+        ) + "\n"
+        issues = validator.issues_for_dockerfile_build_rs_paths(docker_path, mutated, build_rs)
+        self.assertTrue(
+            issues,
+            "a COPY of the embed tree to the wrong destination must fail validation",
+        )
+
 
     def test_docker_from_detector_fails_closed_on_every_stage_form(self):
         dockerfile = (ROOT / "Dockerfile.audit-action").read_text(encoding="utf-8")

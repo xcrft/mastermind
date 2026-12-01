@@ -1627,7 +1627,9 @@ fn workflow_diagnostic_check(
             hint: None,
         };
     }
-    let summary = findings.into_iter().take(8).collect::<Vec<_>>().join("; ");
+    let mut summary_parts: Vec<String> = findings.into_iter().take(8).collect();
+    summary_parts.extend(official_copies.into_iter().take(8));
+    let summary = summary_parts.join("; ");
     Check {
         name,
         status: if failed { Status::Fail } else { Status::Warn },
@@ -2848,6 +2850,52 @@ mod tests {
         assert!(
             runtime.message.contains("official_bundled_agent_copy"),
             "{}",
+            runtime.message
+        );
+    }
+
+    #[test]
+    fn doctor_always_shows_the_official_copy_info_line() {
+        let report = crate::workflow_audit::WorkflowAuditReport {
+            schema_version: 1,
+            root: "/tmp/workflow".into(),
+            layout: "source".into(),
+            client: None,
+            profile: None,
+            limits: crate::workflow_audit::WorkflowAuditLimits::default(),
+            complete: true,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            diagnostics: vec![
+                crate::workflow_audit::WorkflowDiagnostic {
+                    code: "readonly_bash_capability".into(),
+                    severity: "warning".into(),
+                    message: "read-only role grants broad Bash capability".into(),
+                    component_id: Some("consumer-shell".into()),
+                    path: Some("agents/subagents/consumer-shell.md".into()),
+                    evidence_relation: Some("role_grants_capability".into()),
+                },
+                crate::workflow_audit::WorkflowDiagnostic {
+                    code: "official_bundled_agent_copy".into(),
+                    severity: "info".into(),
+                    message: "agents/subagents/mastermind-feedback-collector.md is an unchanged copy of the official bundled agent shipped in this binary".into(),
+                    component_id: Some("mastermind-feedback-collector".into()),
+                    path: Some("agents/subagents/mastermind-feedback-collector.md".into()),
+                    evidence_relation: None,
+                },
+            ],
+            context_estimates: Vec::new(),
+        };
+        let runtime = check_workflow_runtime_contract(std::slice::from_ref(&report));
+        assert_eq!(runtime.status, Status::Warn);
+        assert!(
+            runtime.message.contains("readonly_bash_capability"),
+            "{}",
+            runtime.message
+        );
+        assert!(
+            runtime.message.contains("official_bundled_agent_copy"),
+            "the official copy info line must still be shown: {}",
             runtime.message
         );
     }

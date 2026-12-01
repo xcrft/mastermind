@@ -966,21 +966,69 @@ thread_local! {
 fn doctor_home_dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
-        return TEST_DOCTOR_HOME.with(|slot| slot.borrow().clone());
+        TEST_DOCTOR_HOME.with(|slot| slot.borrow().clone())
     }
     #[cfg(not(test))]
     std::env::home_dir()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CLAUDE_CONFIG_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn doctor_user_claude_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_CLAUDE_CONFIG_DIR.with(|slot| slot.borrow().clone()) {
+            Some(dir)
+        } else {
+            doctor_home_dir().map(|home| home.join(".claude"))
+        }
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| doctor_home_dir().map(|home| home.join(".claude")))
+    }
+}
+
+fn unmanifested_install_has_bundled_agent(install: &Path) -> bool {
+    let agents = install.join("agents");
+    if !is_plain_directory(&agents) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&agents) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return false;
+        }
+        path.extension().and_then(|ext| ext.to_str()) == Some("md")
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| BUNDLED_AGENT_IDS.contains(&stem))
+    })
+}
+
 fn claude_install_is_auditable(install: &Path) -> bool {
     is_plain_directory(install)
-        && (fs::symlink_metadata(&install.join(".mastermind-workflow.json")).is_ok()
-            || is_plain_directory(&install.join("agents")))
+        && (fs::symlink_metadata(install.join(".mastermind-workflow.json")).is_ok()
+            || unmanifested_install_has_bundled_agent(install))
 }
 
 /// Audit the repo source layout and the installed `.claude` tree. One must not
 /// hide the other. An installed tree is audited even when it has no ownership
-/// manifest.
+/// manifest, provided it contains an official bundled agent.
 pub(crate) fn audit_workflow_for_doctor(root: &Path) -> Vec<WorkflowAuditReport> {
     let mut reports = Vec::new();
     if is_plain_directory(&root.join("agents/subagents"))
@@ -991,9 +1039,8 @@ pub(crate) fn audit_workflow_for_doctor(root: &Path) -> Vec<WorkflowAuditReport>
     let project_install = root.join(".claude");
     if claude_install_is_auditable(&project_install) {
         reports.push(audit_workflow(&project_install));
-    } else if let Some(install) = doctor_home_dir()
-        .map(|home| home.join(".claude"))
-        .filter(|install| claude_install_is_auditable(install))
+    } else if let Some(install) =
+        doctor_user_claude_dir().filter(|install| claude_install_is_auditable(install))
     {
         reports.push(audit_workflow(&install));
     }
@@ -2795,7 +2842,7 @@ fn report_bundled_agent_status(
             "installed_bundled_agent_stale",
             "warning",
             format!(
-                "installed agent {} differs from the official bundled role shipped in this binary. Reinstall or update Mastermind to refresh it",
+                "installed agent {} differs from the official role, reinstall if you didn't edit it",
                 component.id
             ),
             Some(&component.id),
@@ -4756,7 +4803,7 @@ mod tests {
         assert!(
             warnings[0]
                 .message
-                .contains("Reinstall or update Mastermind"),
+                .contains("differs from the official role, reinstall if you didn't edit it"),
             "{}",
             warnings[0].message
         );
@@ -4871,6 +4918,112 @@ mod tests {
             !diagnostic_codes(&report, "installed_bundled_agent_stale").is_empty(),
             "{:?}",
             report.diagnostics
+        );
+    }
+
+    #[test]
+    fn doctor_ignores_an_unmanifested_claude_tree_with_only_a_plain_agent() {
+        let project = tempfile::tempdir().unwrap();
+        let install = project.path().join(".claude");
+        let agent = bounded_agent("plain-helper", "Read", "", "fixture");
+        write_installed_agent(&install, "plain-helper", &agent);
+        let reports = doctor_reports(project.path());
+        assert!(
+            reports.is_empty(),
+            "a plain non-Mastermind agent must not be treated as an install: {reports:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_falls_through_from_a_plain_project_claude_to_the_user_install() {
+        let home = tempfile::tempdir().unwrap();
+        TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = Some(home.path().to_path_buf()));
+        struct ResetHome;
+        impl Drop for ResetHome {
+            fn drop(&mut self) {
+                TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetHome;
+        let user_install = home.path().join(".claude");
+        let mut stale = official_bundled_agent("mastermind-feedback-collector");
+        stale.push_str("\n# user install\n");
+        write_installed_agent(&user_install, "mastermind-feedback-collector", &stale);
+        installed_manifest(
+            &user_install,
+            "core",
+            &["mastermind-feedback-collector.md"],
+            &[],
+        );
+
+        let project = tempfile::tempdir().unwrap();
+        let project_install = project.path().join(".claude");
+        write_installed_agent(
+            &project_install,
+            "plain-helper",
+            &bounded_agent("plain-helper", "Read", "", "fixture"),
+        );
+        let reports = doctor_reports(project.path());
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].layout, "installed");
+        assert!(
+            !diagnostic_codes(&reports[0], "installed_bundled_agent_stale").is_empty(),
+            "{:?}",
+            reports[0].diagnostics
+        );
+        assert!(
+            reports[0].root.contains(".claude"),
+            "doctor should fall through to the user install: {}",
+            reports[0].root
+        );
+    }
+
+    #[test]
+    fn doctor_honours_claude_config_dir_before_the_home_install() {
+        let home = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = Some(home.path().to_path_buf()));
+        TEST_CLAUDE_CONFIG_DIR.with(|slot| *slot.borrow_mut() = Some(config.path().to_path_buf()));
+        struct ResetDirs;
+        impl Drop for ResetDirs {
+            fn drop(&mut self) {
+                TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = None);
+                TEST_CLAUDE_CONFIG_DIR.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetDirs;
+
+        let home_install = home.path().join(".claude");
+        write_installed_agent(
+            &home_install,
+            "plain-helper",
+            &bounded_agent("plain-helper", "Read", "", "fixture"),
+        );
+
+        let mut stale = official_bundled_agent("mastermind-feedback-collector");
+        stale.push_str("\n# config dir\n");
+        write_installed_agent(config.path(), "mastermind-feedback-collector", &stale);
+        installed_manifest(
+            config.path(),
+            "core",
+            &["mastermind-feedback-collector.md"],
+            &[],
+        );
+
+        let project = tempfile::tempdir().unwrap();
+        let reports = doctor_reports(project.path());
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(
+            !diagnostic_codes(&reports[0], "installed_bundled_agent_stale").is_empty(),
+            "{:?}",
+            reports[0].diagnostics
+        );
+        let root = &reports[0].root;
+        assert!(
+            root.starts_with(&config.path().to_string_lossy().into_owned())
+                || Path::new(root) == config.path(),
+            "doctor should honour CLAUDE_CONFIG_DIR: root={root}, config={}",
+            config.path().display()
         );
     }
 

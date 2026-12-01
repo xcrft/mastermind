@@ -768,17 +768,24 @@ pub fn audit_workflow(root: &Path) -> WorkflowAuditReport {
     }
     let source_layout = is_plain_directory(&source_agents) && is_plain_directory(&source_skills);
     let manifest_layout = fs::symlink_metadata(&manifest_path).is_ok();
+    let unmanifested_install =
+        !source_layout && !manifest_layout && is_plain_directory(&source_agent_root);
 
-    if source_layout == manifest_layout {
+    if source_layout && manifest_layout {
         builder.incomplete(
             "layout_ambiguous",
-            if source_layout {
-                "both source workflow directories and an installed ownership manifest are present"
-                    .to_string()
-            } else {
-                "expected source agents/subagents plus skills, or an installed .mastermind-workflow.json"
-                    .to_string()
-            },
+            "both source workflow directories and an installed ownership manifest are present"
+                .to_string(),
+            None,
+            None,
+        );
+        return builder.finish();
+    }
+    if !source_layout && !manifest_layout && !unmanifested_install {
+        builder.incomplete(
+            "layout_ambiguous",
+            "expected source agents/subagents plus skills, or an installed .mastermind-workflow.json"
+                .to_string(),
             None,
             None,
         );
@@ -787,10 +794,10 @@ pub fn audit_workflow(root: &Path) -> WorkflowAuditReport {
 
     let (agent_paths, skill_paths, installed, mut installed_text) = if source_layout {
         builder.report.layout = "source".into();
-        let agents = collect_source_agents(&mut builder, &source_agents);
+        let agents = collect_source_agents(&mut builder, &source_agents, "agents/subagents");
         let skills = collect_source_skills(&mut builder, &source_skills);
         (agents, skills, None, BTreeMap::new())
-    } else {
+    } else if manifest_layout {
         builder.report.layout = "installed".into();
         let Some(manifest) = load_installed_manifest(&mut builder, &manifest_path) else {
             return builder.finish();
@@ -827,6 +834,23 @@ pub fn audit_workflow(root: &Path) -> WorkflowAuditReport {
             if digest_ok { Some(manifest) } else { None },
             installed_text,
         )
+    } else {
+        builder.report.layout = "installed".into();
+        builder.diagnostic(
+            "installed_manifest_missing",
+            "warning",
+            "installed workflow agents are present without an ownership manifest",
+            None,
+            Some("agents"),
+            None,
+        );
+        let agents = collect_source_agents(&mut builder, &source_agent_root, "agents");
+        let skills = if is_plain_directory(&source_skills) {
+            collect_source_skills(&mut builder, &source_skills)
+        } else {
+            Vec::new()
+        };
+        (agents, skills, None, BTreeMap::new())
     };
 
     let mut components = Vec::new();
@@ -933,20 +957,94 @@ fn validate_inventory_parent(
     }
 }
 
-pub(crate) fn audit_workflow_for_doctor(root: &Path) -> Option<WorkflowAuditReport> {
+#[cfg(test)]
+thread_local! {
+    static TEST_DOCTOR_HOME: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn doctor_home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        TEST_DOCTOR_HOME.with(|slot| slot.borrow().clone())
+    }
+    #[cfg(not(test))]
+    std::env::home_dir()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CLAUDE_CONFIG_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn doctor_user_claude_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        if let Some(dir) = TEST_CLAUDE_CONFIG_DIR.with(|slot| slot.borrow().clone()) {
+            Some(dir)
+        } else {
+            doctor_home_dir().map(|home| home.join(".claude"))
+        }
+    }
+    #[cfg(not(test))]
+    {
+        std::env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| doctor_home_dir().map(|home| home.join(".claude")))
+    }
+}
+
+fn unmanifested_install_has_bundled_agent(install: &Path) -> bool {
+    let agents = install.join("agents");
+    if !is_plain_directory(&agents) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(&agents) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return false;
+        }
+        path.extension().and_then(|ext| ext.to_str()) == Some("md")
+            && path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| BUNDLED_AGENT_IDS.contains(&stem))
+    })
+}
+
+fn claude_install_is_auditable(install: &Path) -> bool {
+    is_plain_directory(install)
+        && (fs::symlink_metadata(install.join(".mastermind-workflow.json")).is_ok()
+            || unmanifested_install_has_bundled_agent(install))
+}
+
+/// Audit the repo source layout and the installed `.claude` tree. One must not
+/// hide the other. An installed tree is audited even when it has no ownership
+/// manifest, provided it contains an official bundled agent.
+pub(crate) fn audit_workflow_for_doctor(root: &Path) -> Vec<WorkflowAuditReport> {
+    let mut reports = Vec::new();
     if is_plain_directory(&root.join("agents/subagents"))
         && is_plain_directory(&root.join("skills"))
     {
-        return Some(audit_workflow(root));
+        reports.push(audit_workflow(root));
     }
     let project_install = root.join(".claude");
-    if project_install.join(".mastermind-workflow.json").exists() {
-        return Some(audit_workflow(&project_install));
+    if claude_install_is_auditable(&project_install) {
+        reports.push(audit_workflow(&project_install));
+    } else if let Some(install) =
+        doctor_user_claude_dir().filter(|install| claude_install_is_auditable(install))
+    {
+        reports.push(audit_workflow(&install));
     }
-    std::env::home_dir()
-        .map(|home| home.join(".claude"))
-        .filter(|install| install.join(".mastermind-workflow.json").exists())
-        .map(|install| audit_workflow(&install))
+    reports
 }
 
 fn severity_rank(severity: &str) -> u8 {
@@ -1237,8 +1335,9 @@ fn read_bounded_text(
 fn collect_source_agents(
     builder: &mut WorkflowAuditBuilder,
     directory: &Path,
+    inventory_label: &str,
 ) -> Vec<(PathBuf, String)> {
-    let Some(files) = builder.read_inventory_directory(directory, "agents/subagents") else {
+    let Some(files) = builder.read_inventory_directory(directory, inventory_label) else {
         return Vec::new();
     };
     let mut selected = Vec::new();
@@ -1254,7 +1353,7 @@ fn collect_source_agents(
                     "workflow_inventory_path_invalid",
                     "workflow agent path must have an exact repository-relative UTF-8 identity",
                     None,
-                    Some("agents/subagents"),
+                    Some(inventory_label),
                 );
                 continue;
             }
@@ -1286,7 +1385,7 @@ fn collect_source_agents(
                 "workflow_inventory_limit_exceeded",
                 format!("workflow inventory exceeds {MAX_WORKFLOW_AGENTS} agents"),
                 None,
-                Some("agents/subagents"),
+                Some(inventory_label),
             );
             selected.truncate(MAX_WORKFLOW_AGENTS);
             break;
@@ -2718,6 +2817,41 @@ fn mutation_capable_tool(value: &str) -> bool {
     matches!(value, "Bash" | "Edit" | "Write")
 }
 
+fn report_bundled_agent_status(
+    builder: &mut WorkflowAuditBuilder,
+    component: &LoadedWorkflowComponent,
+) {
+    if component.matches_bundled_agent {
+        if builder.report.layout == "source" {
+            builder.diagnostic(
+                "official_bundled_agent_copy",
+                "info",
+                format!(
+                    "{} is an unchanged copy of the official bundled agent shipped in this binary",
+                    component.path
+                ),
+                Some(&component.id),
+                Some(&component.path),
+                None,
+            );
+        }
+        return;
+    }
+    if builder.report.layout == "installed" && BUNDLED_AGENT_IDS.contains(&component.id.as_str()) {
+        builder.diagnostic(
+            "installed_bundled_agent_stale",
+            "warning",
+            format!(
+                "installed agent {} differs from the official role, reinstall if you didn't edit it",
+                component.id
+            ),
+            Some(&component.id),
+            Some(&component.path),
+            None,
+        );
+    }
+}
+
 fn analyze_workflow_components(
     builder: &mut WorkflowAuditBuilder,
     components: &[LoadedWorkflowComponent],
@@ -2792,6 +2926,7 @@ fn analyze_workflow_components(
     for component in components {
         if component.kind == "agent" {
             validate_agent_runtime(builder, component);
+            report_bundled_agent_status(builder, component);
         }
         let mut known_grants = BTreeSet::new();
         if component.kind == "agent" {
@@ -4334,6 +4469,28 @@ mod tests {
             .any(|diagnostic| diagnostic.code == "manifest_digest_mismatch" || !report.complete)
     }
 
+    fn doctor_reports(root: &Path) -> Vec<WorkflowAuditReport> {
+        audit_workflow_for_doctor(root)
+    }
+
+    fn doctor_report_for(root: &Path, layout: &str) -> WorkflowAuditReport {
+        doctor_reports(root)
+            .into_iter()
+            .find(|report| report.layout == layout)
+            .unwrap_or_else(|| panic!("doctor should audit a {layout} workflow"))
+    }
+
+    fn diagnostic_codes<'a>(
+        report: &'a WorkflowAuditReport,
+        code: &str,
+    ) -> Vec<&'a WorkflowDiagnostic> {
+        report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == code)
+            .collect()
+    }
+
     #[test]
     fn bundled_agent_bytes_match_the_source_tree() {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../agents/subagents");
@@ -4361,18 +4518,27 @@ mod tests {
             }
             names.push(*name);
         }
-        let mut on_disk = Vec::new();
-        let source = if repo.is_dir() { repo } else { embedded };
-        for entry in fs::read_dir(&source).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
-                on_disk.push(path.file_stem().unwrap().to_str().unwrap().to_string());
-            }
-        }
-        on_disk.sort();
         let mut expected = names;
         expected.sort();
-        assert_eq!(on_disk, expected);
+        for source in [&repo, &embedded] {
+            if !source.is_dir() {
+                continue;
+            }
+            let mut on_disk = Vec::new();
+            for entry in fs::read_dir(source).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
+                    on_disk.push(path.file_stem().unwrap().to_str().unwrap().to_string());
+                }
+            }
+            on_disk.sort();
+            assert_eq!(
+                on_disk,
+                expected,
+                "stale or missing agent files under {}",
+                source.display()
+            );
+        }
     }
 
     #[test]
@@ -4532,8 +4698,7 @@ mod tests {
         agent.push_str("\n# tampered\n");
         write_installed_agent(&install, "mastermind-feedback-collector", &agent);
         installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
-        let report = audit_workflow_for_doctor(project.path())
-            .expect("doctor should audit a project .claude install");
+        let report = doctor_report_for(project.path(), "installed");
         assert!(
             bash_warning_for(&report, "mastermind-feedback-collector"),
             "{:?}",
@@ -4548,12 +4713,317 @@ mod tests {
         let agent = official_bundled_agent("mastermind-feedback-collector");
         write_installed_agent(&install, "mastermind-feedback-collector", &agent);
         installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
-        let report = audit_workflow_for_doctor(project.path())
-            .expect("doctor should audit a project .claude install");
+        let report = doctor_report_for(project.path(), "installed");
         assert!(
             !bash_warning_for(&report, "mastermind-feedback-collector"),
             "{:?}",
             report.diagnostics
+        );
+        assert!(
+            diagnostic_codes(&report, "official_bundled_agent_copy").is_empty(),
+            "an official installed copy is expected, not an info item: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_digest_read_error_means_the_tree_is_not_installed() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join(".claude");
+        let agent = official_bundled_agent("mastermind-auditor");
+        write_installed_agent(&install, "mastermind-auditor", &agent);
+        installed_manifest(&install, "core", &["mastermind-auditor.md"], &[]);
+        fs::remove_file(install.join("agents/mastermind-auditor.md")).unwrap();
+        let report = audit_workflow(&install);
+        assert!(
+            !report.complete,
+            "a digest read error must be incomplete: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "file_read_failed"),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(report.client.is_none(), "{report:?}");
+        assert!(report.profile.is_none(), "{report:?}");
+        assert!(
+            !report.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == "mmcg_registration_missing"
+                    || diagnostic.message.contains("mmcg is not registered")
+            }),
+            "a digest read failure must not be treated as an installed Claude workflow: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn source_tree_official_copy_is_an_info_item_not_a_failure() {
+        let root = source_fixture();
+        write_agent(
+            root.path(),
+            "mastermind-feedback-collector",
+            &official_bundled_agent("mastermind-feedback-collector"),
+        );
+        let report = audit_workflow(root.path());
+        let infos = diagnostic_codes(&report, "official_bundled_agent_copy");
+        assert_eq!(infos.len(), 1, "{:?}", report.diagnostics);
+        assert_eq!(infos[0].severity, "info");
+        assert!(
+            !report.has_errors(),
+            "an official copy must not fail the audit: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.severity == "warning"
+                    && diagnostic.code == "official_bundled_agent_copy"),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn installed_stale_bundled_agent_warns_to_reinstall_or_update() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join(".claude");
+        let mut agent = official_bundled_agent("mastermind-feedback-collector");
+        agent.push_str("\n# older package\n");
+        write_installed_agent(&install, "mastermind-feedback-collector", &agent);
+        installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
+        let report = audit_workflow(&install);
+        let warnings = diagnostic_codes(&report, "installed_bundled_agent_stale");
+        assert_eq!(warnings.len(), 1, "{:?}", report.diagnostics);
+        assert_eq!(warnings[0].severity, "warning");
+        assert!(
+            warnings[0]
+                .message
+                .contains("differs from the official role, reinstall if you didn't edit it"),
+            "{}",
+            warnings[0].message
+        );
+    }
+
+    #[test]
+    fn doctor_audits_source_layout_and_project_claude_together() {
+        let project = source_fixture();
+        write_agent(
+            project.path(),
+            "mastermind-feedback-collector",
+            &official_bundled_agent("mastermind-feedback-collector"),
+        );
+        let install = project.path().join(".claude");
+        let mut stale = official_bundled_agent("mastermind-feedback-collector");
+        stale.push_str("\n# tampered\n");
+        write_installed_agent(&install, "mastermind-feedback-collector", &stale);
+        installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
+        let reports = doctor_reports(project.path());
+        assert_eq!(
+            reports.len(),
+            2,
+            "source must not shadow a project .claude install: {reports:?}"
+        );
+        let source = reports
+            .iter()
+            .find(|report| report.layout == "source")
+            .unwrap();
+        let installed = reports
+            .iter()
+            .find(|report| report.layout == "installed")
+            .unwrap();
+        assert!(
+            !diagnostic_codes(source, "official_bundled_agent_copy").is_empty(),
+            "{:?}",
+            source.diagnostics
+        );
+        assert!(
+            !diagnostic_codes(installed, "installed_bundled_agent_stale").is_empty(),
+            "{:?}",
+            installed.diagnostics
+        );
+        assert!(
+            bash_warning_for(installed, "mastermind-feedback-collector"),
+            "{:?}",
+            installed.diagnostics
+        );
+    }
+
+    #[test]
+    fn doctor_audits_source_layout_and_the_user_claude_install() {
+        let home = tempfile::tempdir().unwrap();
+        TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = Some(home.path().to_path_buf()));
+        struct ResetHome;
+        impl Drop for ResetHome {
+            fn drop(&mut self) {
+                TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetHome;
+        let install = home.path().join(".claude");
+        let mut stale = official_bundled_agent("mastermind-feedback-collector");
+        stale.push_str("\n# user install\n");
+        write_installed_agent(&install, "mastermind-feedback-collector", &stale);
+        installed_manifest(&install, "core", &["mastermind-feedback-collector.md"], &[]);
+        let project = source_fixture();
+        write_agent(
+            project.path(),
+            "mastermind-feedback-collector",
+            &official_bundled_agent("mastermind-feedback-collector"),
+        );
+        let reports = doctor_reports(project.path());
+        assert_eq!(
+            reports.len(),
+            2,
+            "source must not shadow the user .claude install: {reports:?}"
+        );
+        assert!(
+            reports.iter().any(|report| report.layout == "source"
+                && !diagnostic_codes(report, "official_bundled_agent_copy").is_empty()),
+            "{reports:?}"
+        );
+        assert!(
+            reports.iter().any(|report| report.layout == "installed"
+                && !diagnostic_codes(report, "installed_bundled_agent_stale").is_empty()),
+            "{reports:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_audits_a_claude_install_without_a_manifest() {
+        let project = tempfile::tempdir().unwrap();
+        let install = project.path().join(".claude");
+        let mut agent = official_bundled_agent("mastermind-feedback-collector");
+        agent.push_str("\n# unmanifested\n");
+        write_installed_agent(&install, "mastermind-feedback-collector", &agent);
+        let report = doctor_report_for(project.path(), "installed");
+        assert!(
+            diagnostic_codes(&report, "installed_manifest_missing")
+                .iter()
+                .any(|diagnostic| diagnostic.severity == "warning"),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(report.client.is_none(), "{report:?}");
+        assert!(
+            bash_warning_for(&report, "mastermind-feedback-collector"),
+            "{:?}",
+            report.diagnostics
+        );
+        assert!(
+            !diagnostic_codes(&report, "installed_bundled_agent_stale").is_empty(),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn doctor_ignores_an_unmanifested_claude_tree_with_only_a_plain_agent() {
+        let project = tempfile::tempdir().unwrap();
+        let install = project.path().join(".claude");
+        let agent = bounded_agent("plain-helper", "Read", "", "fixture");
+        write_installed_agent(&install, "plain-helper", &agent);
+        let reports = doctor_reports(project.path());
+        assert!(
+            reports.is_empty(),
+            "a plain non-Mastermind agent must not be treated as an install: {reports:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_falls_through_from_a_plain_project_claude_to_the_user_install() {
+        let home = tempfile::tempdir().unwrap();
+        TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = Some(home.path().to_path_buf()));
+        struct ResetHome;
+        impl Drop for ResetHome {
+            fn drop(&mut self) {
+                TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetHome;
+        let user_install = home.path().join(".claude");
+        let mut stale = official_bundled_agent("mastermind-feedback-collector");
+        stale.push_str("\n# user install\n");
+        write_installed_agent(&user_install, "mastermind-feedback-collector", &stale);
+        installed_manifest(
+            &user_install,
+            "core",
+            &["mastermind-feedback-collector.md"],
+            &[],
+        );
+
+        let project = tempfile::tempdir().unwrap();
+        let project_install = project.path().join(".claude");
+        write_installed_agent(
+            &project_install,
+            "plain-helper",
+            &bounded_agent("plain-helper", "Read", "", "fixture"),
+        );
+        let reports = doctor_reports(project.path());
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(reports[0].layout, "installed");
+        assert!(
+            !diagnostic_codes(&reports[0], "installed_bundled_agent_stale").is_empty(),
+            "{:?}",
+            reports[0].diagnostics
+        );
+        assert!(
+            reports[0].root.contains(".claude"),
+            "doctor should fall through to the user install: {}",
+            reports[0].root
+        );
+    }
+
+    #[test]
+    fn doctor_honours_claude_config_dir_before_the_home_install() {
+        let home = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = Some(home.path().to_path_buf()));
+        TEST_CLAUDE_CONFIG_DIR.with(|slot| *slot.borrow_mut() = Some(config.path().to_path_buf()));
+        struct ResetDirs;
+        impl Drop for ResetDirs {
+            fn drop(&mut self) {
+                TEST_DOCTOR_HOME.with(|slot| *slot.borrow_mut() = None);
+                TEST_CLAUDE_CONFIG_DIR.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        let _reset = ResetDirs;
+
+        let home_install = home.path().join(".claude");
+        write_installed_agent(
+            &home_install,
+            "plain-helper",
+            &bounded_agent("plain-helper", "Read", "", "fixture"),
+        );
+
+        let mut stale = official_bundled_agent("mastermind-feedback-collector");
+        stale.push_str("\n# config dir\n");
+        write_installed_agent(config.path(), "mastermind-feedback-collector", &stale);
+        installed_manifest(
+            config.path(),
+            "core",
+            &["mastermind-feedback-collector.md"],
+            &[],
+        );
+
+        let project = tempfile::tempdir().unwrap();
+        let reports = doctor_reports(project.path());
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(
+            !diagnostic_codes(&reports[0], "installed_bundled_agent_stale").is_empty(),
+            "{:?}",
+            reports[0].diagnostics
+        );
+        let root = &reports[0].root;
+        assert!(
+            root.starts_with(&config.path().to_string_lossy().into_owned())
+                || Path::new(root) == config.path(),
+            "doctor should honour CLAUDE_CONFIG_DIR: root={root}, config={}",
+            config.path().display()
         );
     }
 
@@ -4749,7 +5219,7 @@ mod tests {
             .diagnostics
             .iter()
             .any(|diagnostic| diagnostic.code == "mmcg_registration_missing"));
-        let doctor_report = audit_workflow_for_doctor(&project).unwrap();
+        let doctor_report = doctor_report_for(&project, "installed");
         assert!(!doctor_report
             .diagnostics
             .iter()

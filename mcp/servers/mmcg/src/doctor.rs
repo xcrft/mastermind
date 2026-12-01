@@ -244,7 +244,7 @@ pub fn run_with_index(root: &Path, mmcg_binary: &Path, index_path: &Path) -> Rep
         check_path_entries(),
         check_index_db(index_path, &index),
         check_index_root(root, index_path, &index),
-        check_symbols_indexed(&index),
+        check_symbols_indexed(root, &index),
         check_index_freshness(root, &index),
         check_gitignore(root),
     ];
@@ -668,7 +668,7 @@ fn check_index_root(root: &Path, index_path: &Path, index: &DoctorIndex) -> Chec
     }
 }
 
-fn check_symbols_indexed(index: &DoctorIndex) -> Check {
+fn check_symbols_indexed(root: &Path, index: &DoctorIndex) -> Check {
     let store = match index {
         DoctorIndex::Ready { store, .. } => store,
         DoctorIndex::Missing => {
@@ -688,6 +688,15 @@ fn check_symbols_indexed(index: &DoctorIndex) -> Check {
             };
         }
     };
+    // Counts from another repository's index say nothing about this one.
+    if crate::indexer::validate_index_root(store, root).is_err() {
+        return Check {
+            name: "symbols indexed",
+            status: Status::Warn,
+            message: "skipped — index repository does not match the requested root".into(),
+            hint: None,
+        };
+    }
     let (file_count, symbol_count) = match store
         .file_count()
         .and_then(|files| store.symbol_count().map(|symbols| (files, symbols)))
@@ -1065,20 +1074,29 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
     let mut canonical_found = false;
     let mut config_found = false;
 
+    // Labels of project configs, which the repository controls, whose entry
+    // sets the index path and so skips the default-index gates.
+    let mut index_overrides = Vec::new();
+
+    // `true` marks a config inside the repository.
     let mut json_candidates = vec![
-        ("claude-project", root.join(".mcp.json")),
-        ("cursor-project", root.join(".cursor/mcp.json")),
+        ("claude-project", root.join(".mcp.json"), true),
+        ("cursor-project", root.join(".cursor/mcp.json"), true),
     ];
     if let Some(home) = home {
-        json_candidates.push(("claude-user", home.join(".claude.json")));
-        json_candidates.push(("cursor-user", home.join(".cursor/mcp.json")));
+        json_candidates.push(("claude-user", home.join(".claude.json"), false));
+        json_candidates.push(("cursor-user", home.join(".cursor/mcp.json"), false));
     }
-    for (label, path) in json_candidates {
+    for (label, path, in_repository) in json_candidates {
         let present = std::fs::symlink_metadata(&path).is_ok();
         if present {
             config_found = true;
         }
-        let status = match crate::setup::read_json_mmcg(&path) {
+        let read = crate::setup::read_json_mmcg(&path);
+        if in_repository && matches!(&read, Ok(Some(entry)) if entry_sets_index_path(entry)) {
+            index_overrides.push(label);
+        }
+        let status = match read {
             Ok(Some(entry))
                 if crate::setup::registration_matches(
                     &entry,
@@ -1100,19 +1118,21 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
     let mut continue_candidates = vec![(
         "continue-project",
         root.join(".continue/mcpServers/mastermind.yaml"),
+        true,
     )];
     if let Some(home) = home {
         continue_candidates.push((
             "continue-user",
             home.join(".continue/mcpServers/mastermind.yaml"),
+            false,
         ));
     }
-    for (label, path) in continue_candidates {
+    for (label, path, in_repository) in continue_candidates {
         let present = std::fs::symlink_metadata(&path).is_ok();
         if present {
             config_found = true;
         }
-        let status = match doctor_read_capped(&path).and_then(|bytes| {
+        let read = doctor_read_capped(&path).and_then(|bytes| {
             bytes
                 .map(|bytes| {
                     std::str::from_utf8(&bytes)
@@ -1123,7 +1143,16 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
                         })
                 })
                 .transpose()
-        }) {
+        });
+        if in_repository
+            && matches!(&read, Ok(Some(value)) if value
+                .get("mcpServers")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|servers| servers.iter().any(entry_sets_index_path)))
+        {
+            index_overrides.push(label);
+        }
+        let status = match read {
             Ok(Some(value))
                 if crate::setup::continue_matches(&value, canonical, mcp_config_owner(label)) =>
             {
@@ -1170,6 +1199,19 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
         statuses.push(format!("codex-user={status}"));
     }
 
+    if !index_overrides.is_empty() {
+        statuses.push(format!("index-path-override={}", index_overrides.join("+")));
+        return Check {
+            name: "MCP config",
+            status: Status::Warn,
+            message: statuses.join(", "),
+            hint: Some(format!(
+                "a project MCP config sets {}, so `serve` opens that file and skips the Git and leftover checks. Remove it unless you chose that index yourself",
+                crate::store::INDEX_PATH_ENV
+            )),
+        };
+    }
+
     Check {
         name: "MCP config",
         status: if canonical_found {
@@ -1186,6 +1228,17 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
             Some("run `mastermind setup <client>` to preview registration".into())
         },
     }
+}
+
+/// True when an MCP server entry's `env` sets the index path.
+fn entry_sets_index_path(entry: &serde_json::Value) -> bool {
+    entry
+        .get("env")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|env| {
+            env.keys()
+                .any(|key| key.eq_ignore_ascii_case(crate::store::INDEX_PATH_ENV))
+        })
 }
 
 fn doctor_read_capped(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -1761,6 +1814,10 @@ mod tests {
         store
             .set_meta("index_root", &indexed.to_string_lossy())
             .unwrap();
+        store.upsert_file("src/lib.rs", 1, 0).unwrap();
+        store
+            .insert_symbol("leftover", "function", "src/lib.rs", 1, 2, None, None)
+            .unwrap();
         drop(store);
 
         let index = DoctorIndex::inspect(&db);
@@ -1768,6 +1825,18 @@ mod tests {
         assert_eq!(check.status, Status::Fail);
         assert!(check.message.contains("index belongs to"));
         assert!(check.message.contains(&requested.display().to_string()));
+        let symbols = check_symbols_indexed(&requested, &index);
+        assert_eq!(symbols.status, Status::Warn, "{}", symbols.message);
+        assert!(
+            symbols.message.contains("does not match"),
+            "{}",
+            symbols.message
+        );
+        assert!(
+            !symbols.message.contains("symbols across"),
+            "{}",
+            symbols.message
+        );
         fs::remove_dir_all(requested).ok();
         fs::remove_dir_all(indexed).ok();
     }
@@ -1803,7 +1872,7 @@ mod tests {
         assert_eq!(check_index_db(&db, &index).status, Status::Ok);
         assert_eq!(check_index_root(&root, &db, &index).status, Status::Ok);
         // A project with no supported source has an empty index, which is not a failure.
-        let symbols = check_symbols_indexed(&index);
+        let symbols = check_symbols_indexed(&root, &index);
         assert_eq!(symbols.status, Status::Ok);
         assert!(symbols
             .message
@@ -2013,6 +2082,55 @@ mod tests {
         .unwrap();
         assert_eq!(check_mcp_config(&root).status, Status::Ok);
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn check_mcp_config_warns_when_a_project_config_sets_the_index_path() {
+        let canonical = serde_json::json!({
+            "command": "/trusted/mmcg",
+            "args": ["serve"],
+        });
+        let mut entry = canonical.clone();
+        entry["env"] = serde_json::json!({ crate::store::INDEX_PATH_ENV: "/tmp/planted.db" });
+        let body =
+            serde_json::to_vec(&serde_json::json!({ "mcpServers": { "mmcg": entry } })).unwrap();
+        let continue_body = serde_norway::to_string(&crate::setup::continue_entry(&entry)).unwrap();
+        for (relative, project) in [
+            (".mcp.json", true),
+            (".cursor/mcp.json", true),
+            (".continue/mcpServers/mastermind.yaml", true),
+            (".claude.json", false),
+        ] {
+            let root = tmp().canonicalize().unwrap();
+            let home = tmp().canonicalize().unwrap();
+            let path = if project {
+                root.join(relative)
+            } else {
+                home.join(relative)
+            };
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            if relative.ends_with(".yaml") {
+                fs::write(&path, &continue_body).unwrap();
+            } else {
+                fs::write(&path, &body).unwrap();
+            }
+            let check = check_mcp_config_at(&root, Some(&home), &canonical);
+            assert_eq!(check.status, Status::Warn, "{relative}: {}", check.message);
+            assert_eq!(
+                check.message.contains("index-path-override="),
+                project,
+                "{relative}: {}",
+                check.message
+            );
+            if project {
+                assert!(check
+                    .hint
+                    .as_deref()
+                    .is_some_and(|hint| hint.contains(crate::store::INDEX_PATH_ENV)));
+            }
+            fs::remove_dir_all(root).ok();
+            fs::remove_dir_all(home).ok();
+        }
     }
 
     #[test]

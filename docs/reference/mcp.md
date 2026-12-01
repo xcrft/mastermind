@@ -61,11 +61,13 @@ Without `--index`, `serve` uses `.mastermind/mmcg.db` in its working directory
 or `--root`. It creates that file only inside a Git work tree. `serve --root`
 through a symlink to a work tree follows that directory as `cd` would. In a
 Git work tree it migrates and refreshes the index when the index records the
-same root, or records no root and holds no graph rows. Emptiness ignores only
-`meta` and shadow tables of real FTS5 virtual tables. A planted table, trigger
-or view means the leftover is not empty. An index that records another root
-opens read-only and is never written. Structural tools then answer
-`index_stale` and do not return that foreign graph. An unrooted leftover that
+same root, or records no root and holds no graph rows. Emptiness is checked
+against the schema a fresh index builds. Only `meta` and shadow tables of real
+FTS5 virtual tables may hold rows. A table or column a fresh index does not
+have, a planted trigger or a planted view means the leftover is not empty,
+even when that table is empty. An index that records another root is not
+opened, not even read-only. Every index tool, `mmcg_status` included, answers
+`index_stale` and returns no counts or graph from it. An unrooted leftover that
 still holds graph rows is not claimed and not served. The answer is
 `leftover_unrooted`. Outside a Git work tree, `serve` does not create the
 file. A leftover index there is left as it is, even when it records this
@@ -74,7 +76,8 @@ answer `not_a_repository` (outside a Git work tree), including when that
 leftover has an older schema.
 `doctor` and `engram` still run: `doctor` reports leftover or index problems
 in its checks, and `engram` still reviews lessons. If Git is missing or the
-probe times out, the answer is `git_unavailable`.
+probe times out, or Git fails in a folder with a `.git` entry in it or above
+it, the answer is `git_unavailable`.
 `mmcg_effort_route` and `mmcg_profile` still run.
 
 A custom `--index` opens read-only, and the server never creates, migrates or

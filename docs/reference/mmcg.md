@@ -162,17 +162,19 @@ inventory.
 | Command without a root | `.mastermind/mmcg.db` in the current directory |
 | `serve` | `.mastermind/mmcg.db` in the current directory, or that of `serve --root PATH`. The path is not moved up to the Git top level. `serve` creates that file only inside a Git work tree |
 | `concept`, `concept-review` | `<repository root>/.mastermind/mmcg.db` |
-| Override | `--index <path>` or `MMCG_INDEX_PATH` |
+| Override | `--index <path>` or `MMCG_INDEX_PATH`. Both skip the Git and leftover checks, so `mastermind doctor` warns when a project MCP config sets `MMCG_INDEX_PATH` |
 
 The index records its canonical project root on the first run and rejects any
 other root before a write, so use a separate `--index` for another root. In a
 Git work tree, an index with no recorded root and no graph rows, as a `serve`
 session that ended before its first index finished leaves it, is bound by the
-next run on that root, `serve` included. Emptiness looks at every user table
+next run on that root, `serve` included. Emptiness compares the file with the
+schema a fresh index builds in memory. Every user table may hold no rows,
 except `meta` and the shadow tables of real FTS5 virtual tables, which are
 found from their `CREATE VIRTUAL TABLE ... USING fts5` entries, not from a
-name pattern. A planted table, trigger or view counts as data, so that leftover
-is not claimed. An unrooted file that still holds graph rows or such planted
+name pattern. A table or column a fresh index does not have counts as data
+even when the table is empty, and so does a planted trigger or view, so that
+leftover is not claimed. An unrooted file that still holds graph rows or such planted
 objects is not claimed and not served. The answer is `leftover_unrooted`
 (leftover index has data but no root). In a Git work tree, a leftover that
 records another root stays unread. CLI index commands (`status`, `query`,
@@ -182,8 +184,9 @@ tree, `serve` does not create `.mastermind/mmcg.db`. A leftover file there is
 left as it is, even when it records this folder or another root, and index
 tools and default-index CLI commands answer `not_a_repository` (outside a Git
 work tree) instead of opening it. `doctor` and `engram` still run: `doctor` reports leftover or index problems
-in its checks, and `engram` still reviews lessons. If Git is missing or the
-probe times out, the answer is `git_unavailable`. `mmcg_effort_route` and `mmcg_profile` still run.
+in its checks, and `engram` still reviews lessons. If Git is missing, the
+probe times out, or Git fails in a folder with a `.git` entry in it or above
+it, the answer is `git_unavailable`. `mmcg_effort_route` and `mmcg_profile` still run.
 `mastermind index .` still indexes a folder that is not a Git work tree, but
 it refuses an unrooted leftover before a writable open, so it does not create
 `-wal` or `-shm` beside that file. `serve --root` through a symlink to a work
@@ -281,7 +284,7 @@ for a source that differs from the recorded commit and
 | `index_busy` | The index was built by an older extractor and another process is writing or rebuilding it | Retry the command |
 | `root_mismatch` | The index belongs to another repository root | Pass the right `--index` or `--root` |
 | `not_a_repository` | `serve` or a default-index CLI command ran outside a Git work tree, including when a leftover index records this folder or another root | Start from a repository, or pass `--root PATH` to one. `mastermind index .` still indexes a folder that is not a Git work tree |
-| `git_unavailable` | Git is missing or the work-tree probe timed out | Install git, or retry when it can run |
+| `git_unavailable` | Git is missing, the work-tree probe timed out, or Git failed in a folder with a `.git` entry in it or above it | Install git, fix the repository, or retry when it can run |
 | `leftover_unrooted` | A leftover index has data but no root | Leave the file as it is. Rebuild it in a new database |
 
 #### When `index_stale` is returned

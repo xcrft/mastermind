@@ -728,7 +728,8 @@ mod windows_private {
         };
         use windows_sys::Win32::Security::Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+            ConvertStringSidToSidW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1,
+            SE_FILE_OBJECT,
         };
         use windows_sys::Win32::Security::{
             EqualSid, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
@@ -799,12 +800,13 @@ mod windows_private {
                 && a.nFileIndexHigh == b.nFileIndexHigh
                 && a.nFileIndexLow == b.nFileIndexLow
         }
-        fn trusted(sid: PSID, user: PSID) -> bool {
+        fn trusted(sid: PSID, user: PSID, installer: Option<PSID>) -> bool {
             // SAFETY: all SIDs have been checked before this function is called.
             unsafe {
                 EqualSid(sid, user) != 0
                     || IsWellKnownSid(sid, WinLocalSystemSid) != 0
                     || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                    || installer.is_some_and(|installer| EqualSid(sid, installer) != 0)
             }
         }
 
@@ -872,6 +874,22 @@ mod windows_private {
             return Err(denied("runtime cache process owner SID is invalid"));
         }
 
+        let installer = if ancestor {
+            let sid: Vec<u16> = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let mut parsed = null_mut();
+            // SAFETY: the exact TrustedInstaller SID is terminated; parsed receives owned storage.
+            if unsafe { ConvertStringSidToSidW(sid.as_ptr(), &mut parsed) } == 0 {
+                return Err(Error::last_os_error());
+            }
+            Some(LocalAllocation(parsed))
+        } else {
+            None
+        };
+        let installer_sid = installer.as_ref().map(|value| value.0);
+
         if create {
             let mut owner = null_mut();
             let mut descriptor = null_mut();
@@ -889,7 +907,10 @@ mod windows_private {
                 )
             })?;
             let _owner_descriptor = LocalAllocation(descriptor);
-            if owner.is_null() || unsafe { IsValidSid(owner) } == 0 || !trusted(owner, user) {
+            if owner.is_null()
+                || unsafe { IsValidSid(owner) } == 0
+                || !trusted(owner, user, installer_sid)
+            {
                 return Err(denied("new runtime cache object has an untrusted owner"));
             }
             let mut sid_text = null_mut();
@@ -992,7 +1013,10 @@ mod windows_private {
             }
         }
         // SAFETY: GetSecurityInfo returned owner and DACL within the live descriptor.
-        if owner.is_null() || unsafe { IsValidSid(owner) } == 0 || !trusted(owner, user) {
+        if owner.is_null()
+            || unsafe { IsValidSid(owner) } == 0
+            || !trusted(owner, user, installer_sid)
+        {
             return Err(denied("runtime cache object has an untrusted owner"));
         }
         if dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
@@ -1046,7 +1070,7 @@ mod windows_private {
                 return Err(denied("runtime cache DACL contains an invalid SID"));
             }
             // Inherit-only grants also matter: a directory must not grant unsafe rights to children.
-            if mask & forbidden != 0 && !trusted(sid, user) {
+            if mask & forbidden != 0 && !trusted(sid, user, installer_sid) {
                 return Err(denied(
                     "runtime cache DACL grants another principal write or delete access",
                 ));

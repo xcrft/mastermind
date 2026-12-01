@@ -3,8 +3,12 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::Duration;
+
+// A concurrent fork can briefly inherit an executable copy's writable handle on Linux.
+static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
+const MAX_NATIVE_BYTES: u64 = 128 * 1024 * 1024;
 
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 const EXE: &str = if cfg!(windows) { "mmcg.exe" } else { "mmcg" };
@@ -13,9 +17,13 @@ struct Fixture {
     temp: tempfile::TempDir,
     source: PathBuf,
     package: String,
+    _guard: MutexGuard<'static, ()>,
 }
 impl Fixture {
     fn new() -> Self {
+        let guard = FIXTURE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let os = if cfg!(windows) {
             "win32"
@@ -40,10 +48,27 @@ impl Fixture {
         let source = temp.path().join("package/bin").join(EXE);
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_mmcg"), &source).unwrap();
+        #[cfg(target_os = "linux")]
+        if fs::metadata(&source).unwrap().len() > MAX_NATIVE_BYTES {
+            let status = Command::new("strip")
+                .arg("-S")
+                .arg(&source)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "strip -S failed for the native test fixture"
+            );
+        }
+        assert!(
+            fs::metadata(&source).unwrap().len() <= MAX_NATIVE_BYTES,
+            "native test fixture exceeds the production 128 MiB source cap"
+        );
         let fixture = Self {
             temp,
             source,
             package,
+            _guard: guard,
         };
         fixture.version("5.1.0");
         fixture

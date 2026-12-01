@@ -537,7 +537,7 @@ pub(crate) fn declared_file_finding(issue: &crate::declared_files::Issue) -> Fin
     } else {
         Finding::DeclaredFileUnavailable {
             file: issue.file.clone(),
-            reason: issue.reason.into(),
+            reason: issue.detail(),
         }
     }
 }

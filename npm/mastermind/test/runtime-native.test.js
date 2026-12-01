@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -7,11 +7,12 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 const SOURCE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const RUNTIME = pathToFileURL(path.join(SOURCE, "bin", "runtime.js")).href;
 const NATIVE = process.env.MMCG_TEST_BINARY;
 const LIMIT = 4 * 1024 * 1024;
 
@@ -189,6 +190,36 @@ async function ready(server) {
   return listed.tools.map((tool) => tool.name).sort();
 }
 
+test("preparation accepts a native canonical path for a Windows short home alias", {
+  skip: process.platform !== "win32", timeout: 10_000,
+}, (t) => {
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "mastermind-runtime-long-home-")));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const shortPath = execFileSync(path.join(process.env.SystemRoot, "System32", "cmd.exe"),
+    ["/d", "/c", `for %I in ("${directory}") do @echo "%~sI"`],
+    { encoding: "utf8", timeout: 5000, windowsHide: true, windowsVerbatimArguments: true }).trim();
+  assert.ok(shortPath.startsWith('"') && shortPath.endsWith('"'), shortPath);
+  const home = shortPath.slice(1, -1);
+  const canonicalHome = fs.realpathSync.native(home);
+  if (fs.realpathSync(home).toLowerCase() === canonicalHome.toLowerCase()) {
+    t.skip("the fixture filesystem does not expose a distinct Windows short path alias");
+    return;
+  }
+  const key = "f".repeat(64);
+  const executable = path.join(canonicalHome, ".mastermind", "runtimes", "v1", key, "mmcg.exe");
+  fs.writeFileSync(path.join(directory, "__runtime_prepare"), `
+process.stdin.resume(); process.stdin.on('end', () => {
+  console.log(JSON.stringify({schema:1,key:${JSON.stringify(key)},executable:${JSON.stringify(executable)}}));
+});`);
+  const output = execFileSync(process.execPath, ["--input-type=module", "-e", `
+import {prepare} from ${JSON.stringify(RUNTIME)};
+console.log(JSON.stringify(await prepare(process.execPath, {}, process.env)));`], {
+    cwd: directory, env: { ...process.env, HOME: home, USERPROFILE: home },
+    encoding: "utf8", timeout: 5000, windowsHide: true,
+  });
+  assert.equal(JSON.parse(output).executable, executable);
+});
+
 test("real npm update preserves seven ready native MCP sessions and replaces both packages", {
   skip: NATIVE ? false : "set MMCG_TEST_BINARY to run the real-native npm update regression",
   timeout: 240_000,
@@ -208,6 +239,12 @@ test("real npm update preserves seven ready native MCP sessions and replaces bot
   const project = path.join(temporary, "project with spaces");
   const packs = path.join(temporary, "packs");
   for (const directory of [home, project, packs]) fs.mkdirSync(directory);
+  if (process.platform === "win32") {
+    t.diagnostic(`Windows runtime home paths: ${JSON.stringify({
+      configured: home.slice(0, 512), javascript: fs.realpathSync(home).slice(0, 512),
+      native: fs.realpathSync.native(home).slice(0, 512),
+    })}`);
+  }
   const cleanup = [() => fs.rmSync(temporary, { recursive: true, force: true })];
   t.after(async () => {
     const errors = [];
@@ -372,9 +409,10 @@ test("real npm update preserves seven ready native MCP sessions and replaces bot
   };
   assert.ok(requests.includes(`tarballs/${nativeName}@${version}`), "npm must fetch the new platform package");
   assert.ok(requests.includes(`tarballs/${original.name}@${version}`), "npm must fetch the new root package");
-  const runtimes = path.join(home, ".mastermind", "runtimes", "v1");
+  const runtimes = path.join(fs.realpathSync.native(home), ".mastermind", "runtimes", "v1");
+  const canonicalProject = fs.realpathSync.native(project);
   for (const executablePath of [...pathsBefore, freshPath]) {
-    assert.equal(inside(project, executablePath), false, `native process still executes from npm installation: ${executablePath}`);
+    assert.equal(inside(canonicalProject, executablePath), false, `native process still executes from npm installation: ${executablePath}`);
     assert.equal(inside(runtimes, executablePath), true, `native process is outside its isolated runtime root: ${executablePath}`);
   }
   assert.equal(pathsBefore.includes(freshPath), false, "updated package must select a new runtime identity");

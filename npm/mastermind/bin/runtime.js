@@ -69,7 +69,7 @@ export function prepare(source, request, env) {
           || (request.expected_key && request.expected_key !== value.key)) {
           throw new Error("invalid native runtime preparation response");
         }
-        const home = fs.realpathSync(env[process.platform === "win32" ? "USERPROFILE" : "HOME"] ?? os.homedir());
+        const home = fs.realpathSync.native(env[process.platform === "win32" ? "USERPROFILE" : "HOME"] ?? os.homedir());
         const expected = path.join(home, ".mastermind", "runtimes", "v1", value.key, process.platform === "win32" ? "mmcg.exe" : "mmcg");
         const normalized = (filename) => process.platform === "win32" ? path.toNamespacedPath(filename).toLowerCase() : filename;
         if (normalized(value.executable) !== normalized(expected)) throw new Error("native runtime preparation returned an unexpected executable path");

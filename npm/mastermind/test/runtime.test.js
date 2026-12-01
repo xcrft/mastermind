@@ -10,7 +10,7 @@ const RUNTIME = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.met
 const NONCE = "1".repeat(32);
 
 async function run(t, program, cached = false, helper = "", cancelOnReady = false) {
-  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mastermind-runtime-protocol-")));
+  const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "mastermind-runtime-protocol-")));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const cachedBinary = path.join(directory, ".mastermind", "runtimes", "v1", "f".repeat(64), process.platform === "win32" ? "mmcg.exe" : "mmcg");
   fs.mkdirSync(path.dirname(cachedBinary), {recursive:true});
@@ -157,7 +157,6 @@ console.log(JSON.stringify({schema:1,key:'f'.repeat(64),executable:process.execP
   assert.match(result.stdout, /unexpected executable path/);
   assert.equal(fs.existsSync(path.join(result.directory, "effect")), false);
 });
-
 
 test("synchronous spawn errors remove all installed signal handlers", async () => {
   const {prepare,runAttempt} = await import(RUNTIME);

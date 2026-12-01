@@ -8243,6 +8243,51 @@ mod checks {
     }
 
     #[test]
+    fn serve_in_git_answers_index_stale_for_a_leftover_with_another_root() {
+        let root = folder_outside_git("serve-git-foreign");
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success());
+        let unrelated = tempfile::tempdir().unwrap();
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let db = state.join("mmcg.db");
+        {
+            let source = Store::open(&db).unwrap();
+            source
+                .set_meta(
+                    "index_root",
+                    unrelated.path().canonicalize().unwrap().to_str().unwrap(),
+                )
+                .unwrap();
+            source.upsert_file("src/lib.rs", 1, 0).unwrap();
+            source
+                .insert_symbol("foreign", "function", "src/lib.rs", 1, 2, None, None)
+                .unwrap();
+        }
+        let before = leftover_directory_bytes(&state);
+
+        for tool in ["mmcg_status", "mmcg_search", "mmcg_files", "mmcg_concept"] {
+            let arguments = match tool {
+                "mmcg_search" => json!({ "name": "foreign" }),
+                "mmcg_concept" => json!({ "query": "foreign" }),
+                _ => json!({}),
+            };
+            let response = served_named_tool(&db, root.path(), tool, arguments);
+            assert_eq!(response["isError"], true, "{tool} {response}");
+            let payload = unwrap_content(&response);
+            assert_eq!(payload["code"], "index_stale", "{tool} {payload}");
+            assert!(payload.get("file_count").is_none(), "{tool} {payload}");
+            assert!(payload.get("symbol_count").is_none(), "{tool} {payload}");
+            assert!(!payload.to_string().contains("foreign"), "{tool} {payload}");
+        }
+        assert_eq!(leftover_directory_bytes(&state), before);
+    }
+
+    #[test]
     fn serve_outside_git_does_not_serve_a_leftover_that_records_this_folder() {
         let root = folder_outside_git("serve-nongit-matching-root");
         let state = root.path().join(".mastermind");

@@ -46,6 +46,7 @@ import uuid
 from .evidence import answer_lines, check_citations
 from .paths import FIXTURES_RELATIVE_PATH
 from evals.shared.process import run_bounded
+from evals.shared.strict_json import strict_json
 
 
 try:
@@ -800,7 +801,7 @@ def parse_claude_output(
     for line_number, line in enumerate(stdout.splitlines(), start=1):
         if not line.strip():
             continue
-        event = json.loads(line)
+        event = strict_json(line)
         if not isinstance(event, dict):
             raise ValueError(f"Claude stream event {line_number} is not an object")
         events.append(event)
@@ -1078,10 +1079,10 @@ def load_case_records(
         if not line.strip() or line.lstrip().startswith("//"):
             continue
         try:
-            record = json.loads(line)
-        except json.JSONDecodeError as error:
+            record = strict_json(line)
+        except ValueError as error:
             raise ValueError(
-                f"invalid JSON at {path}:{line_number}: {error.msg}"
+                f"invalid JSON at {path}:{line_number}: {getattr(error, 'msg', error)}"
             ) from error
         if not isinstance(record, dict):
             raise ValueError(f"case at {path}:{line_number} must be an object")
@@ -3275,8 +3276,8 @@ def _strict_report_issues(
 def load_report(path: Path) -> dict:
     try:
         body = _read_report(path, REPORT_FILE_LIMIT_BYTES)
-        report = json.loads(body.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        report = strict_json(body.decode("utf-8"))
+    except (OSError, ValueError) as error:
         raise ValueError(f"cannot read eval report {path}: {error}") from error
     issues = _strict_report_issues(report, f"eval report {path}")
     if issues:

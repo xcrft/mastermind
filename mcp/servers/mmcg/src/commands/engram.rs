@@ -1,9 +1,9 @@
 //! `mastermind engram accept|reject|confirm|anchor|review-packet`: review of one project
 //! lesson. Accept and confirm make text reach agents, so they ask on a
-//! terminal and refuse to run without one unless `--assume-reviewed` is
-//! passed. That stops a script from accepting by accident. It does not prove
-//! a person ran the command: an agent with a shell can open a pseudo-terminal
-//! or pass the flag.
+//! terminal and refuse to run without one. Unattended acceptance goes through
+//! `accept --auto` and its gate. The question stops a script from accepting
+//! by accident. It does not prove a person ran the command: an agent with a
+//! shell can open a pseudo-terminal.
 
 use mmcg::engram::review::{self, Action, Reviewer};
 use mmcg::store::Store;
@@ -15,7 +15,6 @@ pub struct Request {
     pub root: PathBuf,
     pub action: Action,
     pub by: Option<String>,
-    pub assume_reviewed: bool,
 }
 
 pub fn dispatch(request: Request, index_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -24,13 +23,12 @@ pub fn dispatch(request: Request, index_path: &Path) -> Result<(), Box<dyn std::
         root,
         action,
         by,
-        assume_reviewed,
     } = request;
-    if action != Action::Reject && !assume_reviewed {
+    if action != Action::Reject {
         if !std::io::stdin().is_terminal() {
             return Err(
-                "engram_review_needs_terminal: run it in a terminal, or pass \
-                        --assume-reviewed after reading the entry"
+                "engram_review_needs_terminal: run it in a terminal, or use \
+                        `engram accept --auto` with a reviewer verdict"
                     .into(),
             );
         }
@@ -89,6 +87,13 @@ pub fn anchor(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let store = Store::open_read_only_for_root(index_path, root).ok();
     let outcome = review::add_anchor(root, store.as_ref(), id, target)?;
+    println!("{}", serde_json::to_string_pretty(&outcome)?);
+    Ok(())
+}
+
+/// `mastermind engram lesson <id> <text>`.
+pub fn lesson(root: &Path, id: &str, text: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let outcome = review::write_lesson(root, id, text)?;
     println!("{}", serde_json::to_string_pretty(&outcome)?);
     Ok(())
 }

@@ -291,6 +291,7 @@ mastermind engram confirm lesson-9c5e96a079fd6592
 
 | Command | Needs | Changes |
 |---|---|---|
+| `engram lesson <id> <text>` | A `candidate`, and one line of at most 600 characters that is not pending and does not look like a secret | Sets `Reusable lesson`, keeping the entry's local provenance |
 | `engram anchor <id> <path#fragment>` | A `candidate` or `active` entry with fewer than the maximum anchors, and a target in a source file that is not a secret path | Adds the hashed anchor to `Anchors`. Prints the target and status, not the hash |
 | `engram review-packet <id>` | A project entry | A single-use nonce in the local store. Prints the JSON packet a reviewer agent judges, with the review hash, the sealed token and any gate checks that already fail |
 | `engram accept <id> --auto --verdict <file>` | A `candidate` created by this machine's controller that passes every gate check, and an `accept` verdict carrying an unspent token for its review hash | `Status: active`, `Last verified` today, `Accepted by: auto-review engram-auto-v2`, and the hash in the local store. Prints the outcome as JSON and exits 1 when refused |
@@ -299,14 +300,15 @@ mastermind engram confirm lesson-9c5e96a079fd6592
 | `engram confirm <id>` | An `active` entry accepted on this machine | `Strength` up by one, at most 100, `Last verified` today, and the new hash in the local store |
 
 `accept` and `confirm` print the entry on a terminal and ask before they
-write. Without a terminal they refuse with `engram_review_needs_terminal`,
-unless `--assume-reviewed` is passed. Use the flag only in a script a person
-runs after reading the entry. `reject` serves nothing, so it needs neither.
+write. Without a terminal they refuse with `engram_review_needs_terminal`.
+No flag skips the question. A lesson is accepted with no person through
+[automatic acceptance](#automatic-acceptance) only. `reject` serves nothing,
+so it needs no terminal.
 
 The terminal question is not a check that a person is there. It stops a
 script or a tool call that runs the command by accident. An agent with a
-shell can open a pseudo-terminal and answer the question, or pass
-`--assume-reviewed`, and nothing in mmcg can tell that apart from a person.
+shell can open a pseudo-terminal and answer the question, and nothing in mmcg
+can tell that apart from a person.
 Run agents that should not accept lessons without a shell, or in a sandbox
 whose home is not yours. `--by` sets `Accepted by`, and it defaults to
 `git config user.name`. Anyone can type any name there, so `Accepted by` is a
@@ -341,7 +343,7 @@ verdict says.
 | Every hashed anchor and selector reaches a source file the indexer reads, and none is a secret path. This is checked before any anchor is hashed, and every such entry gets the same answer whatever the file holds | `anchor_path_refused` |
 | A selector reaches at most 20 000 source files | `too_many_source_files` |
 | The entry is a `candidate` with a written `Reusable lesson` | `not_a_candidate`, `lesson_pending` |
-| The controller on this machine created the candidate in this repository | `no_local_provenance` |
+| The controller on this machine wrote the entry's current text in this repository, see [provenance](#provenance) | `no_local_provenance` |
 | It has at least one hashed anchor, and every hashed anchor is `verified` | `no_hashed_anchor`, `anchor_changed`, `anchor_missing`, `anchor_unchecked` |
 | No served field looks like a secret | `secret_like` |
 | Every character is one Unicode allows in identifiers or in ordinary text, with no format, private use, unassigned or default ignorable character, no line or paragraph separator, and no combining mark on a symbol | `unsafe_characters` |
@@ -361,14 +363,23 @@ the reviewer is the filter for what it says.
 
 #### Provenance
 
-When the controller writes a new candidate into `_lessons.md`, it also
-creates an empty file in `~/.mastermind/engram-candidates/`. The file is named
-after the repository identity and the entry's id, kind, task and creation
-date. The repository identity is a hash of the repository's canonical path,
-so a moved repository is a different one. An entry that was already in the
-file, such as one committed by someone else or copied from another
-repository, gets no record, and only a person can accept it. The record does
-not cover the lesson text, which the planner writes later.
+Each time the controller writes an entry, it creates an empty file in
+`~/.mastermind/engram-candidates/` named after the repository identity and the
+entry's review hash, which covers the lesson text, anchors, triggers,
+strength and dates. It does this only when the write created the entry, or
+when the text it replaced already had a record, and then it removes the old
+record. The writers are the candidate writer, `engram anchor` and `engram
+lesson`. An entry that arrived any other way, such as in a commit or copied
+from another repository, gets no record however often the controller touches
+it afterwards, and only a person can accept it. A local entry edited by hand
+loses its record too, so the planner writes the lesson with `engram lesson`.
+
+The repository identity is a random 32-byte id the first `engram` write or
+packet stores in the Git common directory as `mastermind-engram-repo-id`.
+Nothing in a commit can write there. It is not the path, so a moved
+repository or one reached through a symlink keeps its identity, every
+worktree shares it, and a fresh clone is another repository. Outside Git
+there is no identity, and automatic acceptance is refused.
 
 #### The verdict
 
@@ -417,8 +428,8 @@ hand, copied from another repository or machine, replayed, or kept past its
 expiry is refused.
 
 It does not stop a process that runs as you. Such a process can read the key,
-run `engram review-packet` itself, or run `engram accept --assume-reviewed`,
-and nothing in mmcg can tell that apart from you. It does not prove that the
+run `engram review-packet` itself, or answer `engram accept` in a
+pseudo-terminal, and nothing in mmcg can tell that apart from you. It does not prove that the
 reviewer agent ran, and `Accepted by: auto-review engram-auto-v2` is a note
 like any other name. Run agents that should not accept lessons without a
 shell, or in a sandbox whose home is not yours.

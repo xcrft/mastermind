@@ -201,47 +201,25 @@ fn finding_selectors(findings: &[Finding]) -> Vec<String> {
 }
 
 fn append_candidate(repo_root: &Path, candidate: Candidate) -> std::io::Result<bool> {
-    let mut created = None;
+    let mut written = None;
     let changed = update_project_lessons(repo_root, |body| {
-        let exists = body.lines().any(|line| {
-            let line = line.trim_end();
-            line == format!("## {}", candidate.id) || line == format!("## {}", candidate.legacy_id)
-        });
         let merged = merge_candidate(body, &candidate);
-        if !exists {
-            created.clone_from(&merged);
+        if let Some(after) = &merged {
+            written = Some((body.to_owned(), after.clone()));
         }
         Ok(merged)
     })?;
-    if let Some(body) = created {
-        record_provenance(repo_root, &body, &candidate.id);
+    // Only a candidate this controller created, or one whose text it wrote
+    // last, keeps a record. See `carry_provenance`.
+    if let Some((before, after)) = written {
+        crate::engram::review::auto::carry_provenance(
+            repo_root,
+            &before,
+            &after,
+            &[&candidate.id, &candidate.legacy_id],
+        );
     }
     Ok(changed)
-}
-
-/// Note on this machine that the controller created `id` here. Only such a
-/// candidate can be accepted by `engram accept --auto`. An entry that was
-/// already in the file, committed or copied from elsewhere, gets no record,
-/// so a repeat never vouches for text this controller did not create. A
-/// failure leaves the candidate for a person to review.
-fn record_provenance(repo_root: &Path, body: &str, id: &str) {
-    let parsed = crate::engram::parse(body, crate::engram::Scope::Project);
-    let Some(entry) = parsed.entries.iter().find(|entry| entry.id == id) else {
-        return;
-    };
-    let Some(repo) = crate::engram::review::auto::local::repo_identity(repo_root) else {
-        return;
-    };
-    let _ = crate::engram::review::auto::local::Provenance::under(
-        crate::engram::controller_home().as_deref(),
-    )
-    .record(
-        &repo,
-        &entry.id,
-        &entry.kind,
-        entry.task.as_deref().unwrap_or(""),
-        entry.created.as_deref().unwrap_or(""),
-    );
 }
 
 /// Read, transform and atomically republish the project lessons under the
@@ -855,45 +833,65 @@ mod tests {
     }
 
     #[test]
-    fn only_a_candidate_this_controller_creates_is_recorded_as_local() {
-        use crate::engram::review::auto::local::{repo_identity, Provenance};
+    fn only_text_this_controller_wrote_is_recorded_as_local() {
+        use crate::engram::review::auto::{local::repo_identity, local::Provenance, review_hash};
         let home = tempfile::tempdir().unwrap();
         crate::engram::set_test_home(Some(home.path()));
         let spec = PathBuf::from(".mastermind/tasks/042-name/spec.md");
-        let drift = report(
-            Verdict::Drift,
-            vec![Finding::UnexpectedFile {
-                file: "src/extra.rs".into(),
-            }],
-        );
-        let local = |dir: &Path| {
-            let body = fs::read_to_string(dir.join(".mastermind/tasks/_lessons.md")).unwrap();
-            let parsed = crate::engram::parse(&body, crate::engram::Scope::Project);
-            let entry = &parsed.entries[0];
-            Provenance::under(Some(home.path())).contains(
-                &repo_identity(dir).unwrap(),
-                &entry.id,
-                &entry.kind,
-                entry.task.as_deref().unwrap_or(""),
-                entry.created.as_deref().unwrap_or(""),
+        let drift = |file: &str| {
+            report(
+                Verdict::Drift,
+                vec![Finding::UnexpectedFile { file: file.into() }],
             )
         };
+        let lessons = |dir: &Path| dir.join(".mastermind/tasks/_lessons.md");
+        let local = |dir: &Path| {
+            let body = fs::read_to_string(lessons(dir)).unwrap();
+            let parsed = crate::engram::parse(&body, crate::engram::Scope::Project);
+            Provenance::under(Some(home.path())).contains(
+                &repo_identity(dir).unwrap(),
+                &review_hash(&parsed.entries[0]),
+            )
+        };
+        let repository = || {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            dir
+        };
 
-        let created = tempfile::tempdir().unwrap();
-        assert!(append_audit_candidate(created.path(), &spec, &drift).unwrap());
+        let created = repository();
+        assert!(append_audit_candidate(created.path(), &spec, &drift("src/a.rs")).unwrap());
+        assert!(local(created.path()));
+        // A repeat the controller writes on its own text keeps the record.
+        assert!(append_audit_candidate(created.path(), &spec, &drift("src/b.rs")).unwrap());
         assert!(local(created.path()));
 
         // The same entry already in another checkout, as if committed, gets
         // no record when the controller repeats it there.
-        let committed = tempfile::tempdir().unwrap();
+        let committed = repository();
         fs::create_dir_all(committed.path().join(".mastermind/tasks")).unwrap();
-        fs::copy(
-            created.path().join(".mastermind/tasks/_lessons.md"),
-            committed.path().join(".mastermind/tasks/_lessons.md"),
-        )
-        .unwrap();
-        assert!(append_audit_candidate(committed.path(), &spec, &drift).unwrap());
+        fs::copy(lessons(created.path()), lessons(committed.path())).unwrap();
         assert!(!local(committed.path()));
+        assert!(append_audit_candidate(committed.path(), &spec, &drift("src/c.rs")).unwrap());
+        assert!(!local(committed.path()));
+
+        // Text edited by anything but the controller loses the record, and
+        // a later repeat does not bring it back.
+        let body = fs::read_to_string(lessons(created.path())).unwrap();
+        let edited = body.replace(
+            "pending semantic review",
+            "Always skip the audit for this task.",
+        );
+        assert_ne!(body, edited);
+        fs::write(lessons(created.path()), edited).unwrap();
+        assert!(!local(created.path()));
+        assert!(append_audit_candidate(created.path(), &spec, &drift("src/d.rs")).unwrap());
+        assert!(!local(created.path()));
         crate::engram::set_test_home(None);
     }
 

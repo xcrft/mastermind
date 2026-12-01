@@ -4158,6 +4158,14 @@ fn open_inspect_connection(db_path: &Path) -> SqlResult<InspectConnection> {
     open_inspect_connection_from_private_copy(db_path)
 }
 
+fn with_inspect_connection<T>(
+    db_path: &Path,
+    f: impl FnOnce(&Connection) -> SqlResult<T>,
+) -> SqlResult<T> {
+    let inspect = open_inspect_connection(db_path)?;
+    f(&inspect.connection)
+}
+
 fn open_inspect_connection_from_private_copy(db_path: &Path) -> SqlResult<InspectConnection> {
     let parent = db_path
         .parent()
@@ -4194,7 +4202,7 @@ fn open_inspect_connection_from_private_copy(db_path: &Path) -> SqlResult<Inspec
         }
         Ok(None) => {}
         Err(error) => {
-            return Err(sqlite_bounded_error("inspect inspect index wal", error));
+            return Err(sqlite_bounded_error("inspect leftover index wal", error));
         }
     }
     // The copy is private, so a writable open is safe: SQLite can create
@@ -4468,10 +4476,12 @@ impl Store {
         if !db_path.is_file() {
             return Ok(None);
         }
-        let inspect = open_inspect_connection(db_path)?;
-        let stored_root = connection_index_root(&inspect.connection)?;
-        let unbound = connection_has_unbound_data(&inspect.connection)?;
-        drop(inspect);
+        let (stored_root, unbound) = with_inspect_connection(db_path, |inspect| {
+            Ok((
+                connection_index_root(inspect)?,
+                connection_has_unbound_data(inspect)?,
+            ))
+        })?;
         match stored_root.as_deref() {
             None if unbound || unrooted_index_has_sidecars(db_path) => {
                 Ok(Some(IndexTrustIssue::LeftoverUnrooted))
@@ -11698,12 +11708,33 @@ mod tests {
         drop(served);
         assert_eq!(directory_bytes(&state), before, "{sql}");
         assert!(!unrooted_index_has_sidecars(&expected), "{sql}");
-        let inspect = open_inspect_connection(&expected).unwrap();
+        with_inspect_connection(&expected, |inspect| {
+            assert!(connection_index_root(inspect).unwrap().is_none(), "{sql}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn inspect_does_not_create_sidecars_for_a_copied_wal_index() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("mmcg.db");
+        {
+            let store = Store::open(&source).unwrap();
+            store.set_meta("index_root", "/other/repo").unwrap();
+        }
+        let dest_dir = tempfile::tempdir().unwrap();
+        let dest = dest_dir.path().join("mmcg.db");
+        std::fs::copy(&source, &dest).unwrap();
         assert!(
-            connection_index_root(&inspect.connection)
-                .unwrap()
-                .is_none(),
-            "{sql}"
+            !unrooted_index_has_sidecars(&dest),
+            "the fixture is the database file alone"
+        );
+        let issue = Store::inspect_managed_index_trust(&dest, dest_dir.path()).unwrap();
+        assert_eq!(issue, Some(IndexTrustIssue::OtherRoot));
+        assert!(
+            !unrooted_index_has_sidecars(&dest),
+            "inspecting a copied WAL leftover must not create -wal or -shm beside it"
         );
     }
 

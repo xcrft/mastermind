@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 
 from . import artifacts
+from evals.shared.strict_json import strict_json
 
 
 def file_sha256(path: Path) -> str:
@@ -138,7 +139,7 @@ def evaluate(binary: Path, index: Path, source: Path, suite_path: Path) -> dict:
             )
             if process.returncode:
                 raise ValueError(f"exit {process.returncode}: {process.stderr[:4096]}")
-            rows.append(score_case(case, json.loads(process.stdout)))
+            rows.append(score_case(case, strict_json(process.stdout)))
         except (ValueError, KeyError, TypeError, subprocess.TimeoutExpired, OSError) as error:
             rows.append({"id": case["id"], "split": case["split"], "kind": case["kind"],
                          "query": case["query"], "status": "failed", "error": str(error)})

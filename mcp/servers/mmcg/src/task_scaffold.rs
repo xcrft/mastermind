@@ -150,7 +150,7 @@ fn create_file_no_clobber(root: &RootCapability, path: &Path, bytes: &[u8]) -> s
         }
         PublishedPath::EmptyRegular => {
             return Err(unusable_backup_error(format!(
-                "refusing to use {} as a backup: it is empty or incomplete",
+                "refusing to use {} as a backup: it is empty",
                 path.display()
             )));
         }
@@ -229,13 +229,13 @@ fn create_backup(
                 })
             }
             PublishedPath::EmptyRegular => Err(unusable_backup_error(format!(
-                "refusing to use {} as a backup: it is empty or incomplete",
+                "refusing to use {} as a backup: it is empty",
                 latest.display()
             ))),
             PublishedPath::Unusable(message) => Err(unusable_backup_error(message)),
         },
         PublishedPath::EmptyRegular => Err(unusable_backup_error(format!(
-            "refusing to use {} as a backup: it is empty or incomplete",
+            "refusing to use {} as a backup: it is empty",
             oldest.display()
         ))),
         PublishedPath::Unusable(message) => Err(unusable_backup_error(message)),
@@ -837,7 +837,7 @@ mod tests {
         let error = write_project_file(root.path(), &path, "replacement\n", true).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(
-            error.to_string().contains("empty or incomplete"),
+            error.to_string().contains("it is empty"),
             "unexpected error: {error}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "project\n");
@@ -845,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_incomplete_latest_backup_fails_without_overwriting_the_original() {
+    fn an_empty_latest_backup_fails_without_overwriting_the_original() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("CONTEXT.md");
         std::fs::write(&path, "project\n").unwrap();
@@ -859,7 +859,7 @@ mod tests {
         let error = write_project_file(root.path(), &path, "replacement\n", true).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         assert!(
-            error.to_string().contains("empty or incomplete"),
+            error.to_string().contains("it is empty"),
             "unexpected error: {error}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "project\n");

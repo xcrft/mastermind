@@ -1,9 +1,9 @@
 //! State `engram accept --auto` keeps on this machine, under
 //! `~/.mastermind/`, where nothing in a repository can write:
 //!
-//! - `engram-candidates/`: one empty file per candidate the controller
-//!   created here, named after a hash of the repository identity and the
-//!   candidate's id, kind, task and creation date;
+//! - `engram-candidates/`: one empty file per lesson text the controller
+//!   wrote here, named after a hash of the repository identity and the
+//!   entry's review hash;
 //! - `engram-review.key`: a random 32-byte key, readable only by the user;
 //! - `engram-review-nonces/`: one file per packet `engram review-packet`
 //!   issued and `accept --auto` has not used yet, holding its expiry.
@@ -22,15 +22,67 @@ const CANDIDATES: &str = ".mastermind/engram-candidates";
 const KEY: &str = ".mastermind/engram-review.key";
 const NONCES: &str = ".mastermind/engram-review-nonces";
 const TOKEN_DOMAIN: &str = "mastermind/engram-review-token/v2";
+/// Packets that may be open at once. Each holds a nonce file until it is
+/// answered or expires, so this bounds the store. The planner opens one per
+/// lesson it promotes.
+pub(crate) const MAX_OPEN_NONCES: usize = 64;
 
-/// SHA-256 over the canonical repository root. A clone elsewhere, or the same
-/// repository after a move, is another repository here.
+/// The file in the Git common directory that holds this repository's
+/// random identity. Nothing in a commit can write there, every worktree of
+/// the repository shares it, and a clone gets its own.
+const REPO_ID: &str = "mastermind-engram-repo-id";
+
+/// The repository's identity: a random 32-byte id kept in its Git common
+/// directory and created on first use. It is not the path, so the identity
+/// holds when the repository is moved or reached through a symlink, and a
+/// fresh clone of the same history is another repository. Outside Git there
+/// is no identity, and automatic acceptance is refused.
 pub(crate) fn repo_identity(repo_root: &Path) -> Option<String> {
-    let root = std::fs::canonicalize(repo_root).ok()?;
-    let root = root.to_str()?;
-    Some(crate::hex::sha256(format!(
-        "mastermind/engram-repo/v1\0{root}"
-    )))
+    let output = crate::git::run_bounded_git_controlled(
+        repo_root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        None,
+        4096,
+        None,
+        None,
+    )
+    .ok()
+    .filter(|output| output.success)?;
+    let common = String::from_utf8(output.stdout).ok()?;
+    let common = std::fs::canonicalize(common.trim_end_matches(['\n', '\r'])).ok()?;
+    if !std::fs::symlink_metadata(&common).ok()?.is_dir() {
+        return None;
+    }
+    let path = common.join(REPO_ID);
+    if let Some(id) = read_repo_id(&path) {
+        return Some(id);
+    }
+    let mut id = [0_u8; 32];
+    getrandom::fill(&mut id).ok()?;
+    let staged = common.join(format!("{REPO_ID}.{}", crate::hex::encode(&id[..8])));
+    let mut file = private_file(&staged).ok()?;
+    let written = file
+        .write_all(crate::hex::encode(&id).as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    // Linked whole, and only if no other process got there first.
+    let linked = written.and_then(|()| std::fs::hard_link(&staged, &path));
+    let _ = std::fs::remove_file(&staged);
+    if let Err(error) = linked {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return None;
+        }
+    }
+    read_repo_id(&path)
+}
+
+fn read_repo_id(path: &Path) -> Option<String> {
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    crate::hex::is_lower(text, 64).then(|| text.to_owned())
 }
 
 fn joined(parts: &[&str]) -> String {
@@ -64,7 +116,11 @@ fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
-/// The record of candidates the controller created on this machine.
+/// The record of lesson texts the controller wrote on this machine, each
+/// named by repository and review hash. The review hash covers the id,
+/// kind, lesson, task, anchors, triggers, strength and dates, so any edit
+/// the controller did not make, such as one that arrived in a commit,
+/// leaves the entry with no record.
 pub(crate) struct Provenance {
     dir: Option<PathBuf>,
 }
@@ -76,49 +132,39 @@ impl Provenance {
         }
     }
 
-    fn name(repo: &str, id: &str, kind: &str, task: &str, created: &str) -> String {
+    fn name(repo: &str, review_hash: &str) -> String {
         crate::hex::sha256(joined(&[
-            "mastermind/engram-candidate/v1",
+            "mastermind/engram-candidate/v2",
             repo,
-            id,
-            kind,
-            task,
-            created,
+            review_hash,
         ]))
     }
 
-    /// Record a candidate the controller just created. Only the lessons
-    /// writer calls this, and only for an entry it added.
-    pub(crate) fn record(
-        &self,
-        repo: &str,
-        id: &str,
-        kind: &str,
-        task: &str,
-        created: &str,
-    ) -> std::io::Result<()> {
+    /// Record a text the controller just wrote. Only local writers call
+    /// this, through `carry_provenance`.
+    pub(crate) fn record(&self, repo: &str, review_hash: &str) -> std::io::Result<()> {
         let dir = self
             .dir
             .as_ref()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no home"))?;
         private_dir(dir)?;
-        match private_file(&dir.join(Self::name(repo, id, kind, task, created))) {
+        match private_file(&dir.join(Self::name(repo, review_hash))) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
             other => other.map(drop),
         }
     }
 
-    pub(crate) fn contains(
-        &self,
-        repo: &str,
-        id: &str,
-        kind: &str,
-        task: &str,
-        created: &str,
-    ) -> bool {
+    /// Forget a text the controller has since replaced.
+    pub(crate) fn forget(&self, repo: &str, review_hash: &str) {
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_file(dir.join(Self::name(repo, review_hash)));
+        }
+    }
+
+    pub(crate) fn contains(&self, repo: &str, review_hash: &str) -> bool {
         self.dir.as_ref().is_some_and(|dir| {
             std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir())
-                && std::fs::symlink_metadata(dir.join(Self::name(repo, id, kind, task, created)))
+                && std::fs::symlink_metadata(dir.join(Self::name(repo, review_hash)))
                     .is_ok_and(|meta| meta.is_file())
         })
     }
@@ -180,14 +226,24 @@ impl Seal {
         private_dir(&home.join(".mastermind"))?;
         let mut key = [0_u8; 32];
         getrandom::fill(&mut key).map_err(|error| std::io::Error::other(error.to_string()))?;
-        match private_file(&home.join(KEY)) {
-            Ok(mut file) => {
-                file.write_all(crate::hex::encode(&key).as_bytes())?;
-                file.sync_all()?;
-            }
-            // Another process created it first. Use that one.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+        let target = home.join(KEY);
+        // An empty or short file is what a writer that died left. Remove it.
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
+            let _ = std::fs::remove_file(&target);
+        }
+        let staged = home.join(format!(
+            ".mastermind/engram-review.key.{}",
+            crate::hex::encode(&key[..8])
+        ));
+        let mut file = private_file(&staged)?;
+        file.write_all(crate::hex::encode(&key).as_bytes())?;
+        file.sync_all()?;
+        // Whole or absent: the link fails if another process got there first.
+        let linked = std::fs::hard_link(&staged, &target);
+        let _ = std::fs::remove_file(&staged);
+        match linked {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
         }
         self.read_key()
             .ok_or_else(|| std::io::Error::other("the review key is unreadable"))
@@ -205,16 +261,32 @@ impl Seal {
     pub(crate) fn issue_nonce(&self, now: u64, expires: u64) -> std::io::Result<String> {
         let dir = self.home()?.join(NONCES);
         private_dir(&dir)?;
+        let mut open = 0;
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
-                let stale = std::fs::read_to_string(entry.path())
+                let expired = std::fs::read_to_string(entry.path())
                     .ok()
                     .and_then(|text| text.trim().parse::<u64>().ok())
-                    .is_none_or(|expires| expires <= now);
-                if stale {
-                    let _ = std::fs::remove_file(entry.path());
+                    .map(|expires| expires <= now);
+                // A file with no expiry yet is another issuer between create
+                // and write. Only an old one is a leftover.
+                let stale = expired.unwrap_or_else(|| {
+                    entry
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_none_or(|age| age.as_secs() > 60)
+                });
+                if !stale || std::fs::remove_file(entry.path()).is_err() {
+                    open += 1;
                 }
             }
+        }
+        if open >= MAX_OPEN_NONCES {
+            return Err(std::io::Error::other(format!(
+                "{open} review packets are open, at most {MAX_OPEN_NONCES}"
+            )));
         }
         let mut nonce = [0_u8; 16];
         getrandom::fill(&mut nonce).map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -350,5 +422,109 @@ mod tests {
             seal.redeem(&issued, &token, 150),
             Err("verdict_unauthenticated")
         );
+    }
+
+    #[test]
+    fn open_packets_are_capped_until_one_expires_or_is_answered() {
+        let home = tempfile::tempdir().unwrap();
+        let seal = Seal::under(Some(home.path()));
+        let nonces: Vec<String> = (0..MAX_OPEN_NONCES)
+            .map(|_| seal.issue_nonce(100, 200).unwrap())
+            .collect();
+        assert!(seal.issue_nonce(100, 200).is_err());
+        let answered = binding(&nonces[0], 200);
+        let token = seal.token(&answered).unwrap();
+        assert_eq!(seal.redeem(&answered, &token, 150), Ok(()));
+        assert!(seal.issue_nonce(100, 200).is_ok());
+        assert!(seal.issue_nonce(150, 300).is_err());
+        // Once they expire, every slot is free again.
+        assert!(seal.issue_nonce(200, 300).is_ok());
+        let left = std::fs::read_dir(home.path().join(NONCES)).unwrap().count();
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn issuing_a_nonce_keeps_one_another_issuer_has_just_created() {
+        let home = tempfile::tempdir().unwrap();
+        let seal = Seal::under(Some(home.path()));
+        let dir = home.path().join(NONCES);
+        private_dir(&dir).unwrap();
+        // `private_file` creates the file empty and the expiry is written
+        // after. A second `review-packet` in that window must not take the
+        // first packet's nonce for a stale one.
+        let in_flight = dir.join("0".repeat(32));
+        drop(private_file(&in_flight).unwrap());
+        seal.issue_nonce(100, 200).unwrap();
+        assert!(in_flight.exists(), "a nonce being written was removed");
+    }
+
+    #[test]
+    fn a_key_file_left_empty_by_a_crashed_writer_does_not_disable_review() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".mastermind")).unwrap();
+        std::fs::write(home.path().join(KEY), "").unwrap();
+        let seal = Seal::under(Some(home.path()));
+        assert!(seal.token(&binding("n", 10)).is_ok());
+    }
+
+    #[test]
+    fn provenance_names_the_repository_and_the_lesson_hash() {
+        let home = tempfile::tempdir().unwrap();
+        let provenance = Provenance::under(Some(home.path()));
+        provenance.record("repo", "hash-a").unwrap();
+        assert!(provenance.contains("repo", "hash-a"));
+        assert!(!provenance.contains("repo", "hash-b"));
+        assert!(!provenance.contains("other", "hash-a"));
+        provenance.forget("repo", "hash-a");
+        assert!(!provenance.contains("repo", "hash-a"));
+    }
+
+    fn git_init(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn a_repository_identity_is_random_kept_in_git_and_not_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        git_init(&real);
+        let id = repo_identity(&real).unwrap();
+        assert_eq!(id.len(), 64);
+        assert_eq!(repo_identity(&real.join(".")), Some(id.clone()));
+        assert!(real.join(".git").join(REPO_ID).is_file());
+        // Moved, it is the same repository.
+        let moved = dir.path().join("moved");
+        std::fs::rename(&real, &moved).unwrap();
+        assert_eq!(repo_identity(&moved), Some(id.clone()));
+        // A new repository at the old path is another one.
+        git_init(&real);
+        let other = repo_identity(&real).unwrap();
+        assert_ne!(other, id);
+        // Outside Git there is none.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        if !crate::git::inside_work_tree(&plain) {
+            assert_eq!(repo_identity(&plain), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_repository_has_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        git_init(&real);
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert_eq!(repo_identity(&real), repo_identity(&alias));
+        let other = dir.path().join("other");
+        git_init(&other);
+        assert_ne!(repo_identity(&real), repo_identity(&other));
     }
 }

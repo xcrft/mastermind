@@ -157,6 +157,7 @@ in the spec body count only when no structured file scope exists.
 | Rule | Behavior |
 |---|---|
 | Target | A contained regular file with a valid relative path. Directories, symlinks, special files, absolute, parent and empty paths fail. `./` and separator variants are normalized |
+| Spelling | The path as stored on disk. On a case-insensitive file system `Lib.py` for `lib.py` fails with `target_spelling_mismatch` and names the stored path |
 | `touches` and `creates` | Cannot name the same target, and one declared file cannot be the parent of another |
 | Limits | 1,024 declarations and 16,384 work units per check, 4,096 path bytes and 64 components per path |
 

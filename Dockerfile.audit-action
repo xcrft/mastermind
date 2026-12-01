@@ -5,8 +5,8 @@ COPY mcp/servers/mmcg/build.rs ./mcp/servers/mmcg/build.rs
 COPY mcp/servers/mmcg/src ./mcp/servers/mmcg/src
 COPY mcp/servers/mmcg/assets ./mcp/servers/mmcg/assets
 COPY mcp/servers/mmcg/templates ./mcp/servers/mmcg/templates
-COPY mcp/servers/mmcg/benches ./mcp/servers/mmcg/benches
 COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/embedded
+COPY mcp/servers/mmcg/benches ./mcp/servers/mmcg/benches
 RUN cargo +1.100.0 build --manifest-path mcp/servers/mmcg/Cargo.toml --release --locked
 
 FROM buildpack-deps:bookworm-scm@sha256:5bac6b3020afcf0358de87990605d5dc4c3f060629381912266b9b9278375af3

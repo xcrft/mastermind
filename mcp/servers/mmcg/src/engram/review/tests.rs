@@ -408,3 +408,42 @@ fn an_accept_that_cannot_be_recorded_leaves_the_file_as_it_was() {
     assert!(error.contains("engram_acceptance_not_recorded"), "{error}");
     assert_eq!(lessons(&root), before);
 }
+
+#[test]
+fn write_lesson_fills_a_candidate_and_refuses_anything_else() {
+    let (root, id) = anchored("candidate");
+    let before = lessons(&root);
+    for (text, code) in [
+        ("", "engram_lesson_invalid"),
+        ("pending semantic review", "engram_lesson_invalid"),
+        ("one\ntwo", "engram_lesson_invalid"),
+        (
+            &"x".repeat(LESSON_MAX_CHARS + 1)[..],
+            "engram_lesson_invalid",
+        ),
+        (
+            "Log in with token: hunter2hunter2 first.",
+            "engram_lesson_secret_like",
+        ),
+    ] {
+        let error = write_lesson(&root.path(), id, text).unwrap_err();
+        assert!(error.contains(code), "{text:?}: {error}");
+    }
+    assert_eq!(lessons(&root), before);
+
+    let outcome = write_lesson(&root.path(), id, "Raise the limit only with the docs.").unwrap();
+    assert_eq!(outcome.status, "candidate");
+    let after = lessons(&root);
+    assert_eq!(
+        after,
+        before.replace(
+            "Keep the limit in step with the docs.",
+            "Raise the limit only with the docs."
+        )
+    );
+
+    let (active, id) = anchored("active");
+    let error =
+        write_lesson(&active.path(), id, "Raise the limit only with the docs.").unwrap_err();
+    assert!(error.contains("engram_not_a_candidate"), "{error}");
+}

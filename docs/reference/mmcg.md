@@ -24,8 +24,9 @@ Run commands from the repository you inspect.
 | `concept`, `concept-review` | Find symbols by concept and review their relevance | [Concept search](concept-search.md) |
 | `brief`, `history`, `why`, `context` | Build role context and search project history | [Project history](#project-history-and-role-context) |
 | `query engrams` | Read reviewed lessons tied to code | [Engram memory](engram.md) |
+| `engram lesson <id> <text>` | Write a candidate's `Reusable lesson` so it keeps its local provenance | [Engram memory](engram.md#review) |
 | `engram anchor <id> <path#fragment>` | Hash a code span and add it to an engram's `Anchors`. Prints no hash, and refuses secret paths and files the indexer does not read | [Engram memory](engram.md#anchors) |
-| `engram accept`, `engram reject`, `engram confirm` | Review a project engram by its `lesson-` id. Accept and confirm record the entry in the local acceptance store, and ask on a terminal or need `--assume-reviewed` | [Engram memory](engram.md#review) |
+| `engram accept`, `engram reject`, `engram confirm` | Review a project engram by its `lesson-` id. Accept and confirm record the entry in the local acceptance store, and ask on a terminal | [Engram memory](engram.md#review) |
 | `engram review-packet <id>`, `engram accept <id> --auto --verdict <file>` | Print the packet a reviewer agent judges, with a single-use sealed token, then accept a candidate this machine's controller created only when every gate check passes and the reviewer's verdict carries an unspent token for it | [Engram memory](engram.md#automatic-acceptance) |
 | `team` | Lock and query a graph across repositories | [Team graph](../team-graph.md) |
 | `policy` | Check architecture rules | [Policy as code](policy.md) |
@@ -685,6 +686,17 @@ writer wiring without running any agent instructions. It prints one
 `complete` and `context_estimates`. Node IDs are prefixed by kind: `agent:`,
 `skill:`, `model:`, `server:`, `tool:`, `artifact:`, `writer:`.
 
+`mastermind doctor` runs this audit on the source layout (`agents/subagents`
+plus `skills`) and on the project's `.claude` tree, or on `CLAUDE_CONFIG_DIR`
+or `~/.claude` when the project has no auditable `.claude` install. A source
+checkout does not hide the installed tree. A `.claude` directory with no
+`.mastermind-workflow.json` is audited only when it contains an official
+bundled agent. An unchanged official agent in the source tree is an info item,
+and doctor still prints that line when other warnings are present. An
+installed agent that shares a bundled name but not the bytes in this binary
+is a warning that it differs from the official role, reinstall if you didn't
+edit it.
+
 It exits 0 for complete input with no error diagnostic, 1 for an error
 diagnostic or incomplete input, and 2 for a usage error. Symlinks, non-regular
 files, path escapes, non-UTF-8 Markdown, YAML aliases, anchors, tags, merge
@@ -711,7 +723,8 @@ be the installed binary with `["serve"]`, the `mastermind` launcher, or
 | Diagnostic codes | Kind |
 |---|---|
 | `layout_ambiguous`, `mmcg_server_scope_missing`, `mmcg_registration_missing`, `mcp_registration_entry_invalid`, `mmcg_wildcard_grant`, `mmcg_tool_unknown`, `mmcg_prompt_grant_missing`, `model_unsupported`, `effort_invalid`, `max_turns_invalid`, `tool_allowlist_invalid`, `required_skill_missing`, `readonly_mutation_capability`, `artifact_definition_conflict`, `workflow_declaration_limit_exceeded`, `writer_conflict` | Errors |
-| `tool_grant_unreferenced`, `tools_unreachable`, `role_unconditional` | Informational |
+| `installed_bundled_agent_stale`, `installed_manifest_missing`, `readonly_bash_capability` | Warnings |
+| `tool_grant_unreferenced`, `tools_unreachable`, `role_unconditional`, `official_bundled_agent_copy` | Informational |
 
 ## Optional SCIP semantic overlay
 

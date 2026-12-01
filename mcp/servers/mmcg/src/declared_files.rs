@@ -17,6 +17,22 @@ pub(crate) const MAX_PATH_COMPONENTS: usize = 64;
 pub(crate) struct Issue {
     pub file: Option<String>,
     pub reason: &'static str,
+    /// The repository path of the file a misspelt declaration opens.
+    pub stored_as: Option<String>,
+}
+
+impl Issue {
+    /// The reason, with the stored path for a spelling mismatch.
+    pub(crate) fn detail(&self) -> String {
+        match &self.stored_as {
+            Some(stored) => format!(
+                "{}: stored as `{}`, declare that path",
+                self.reason,
+                crate::terminal::escape(stored)
+            ),
+            None => self.reason.to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +145,7 @@ fn issue(file: &str, reason: &'static str) -> Issue {
     Issue {
         file: (!file.is_empty() && file.len() <= MAX_PATH_BYTES).then(|| file.into()),
         reason,
+        stored_as: None,
     }
 }
 
@@ -214,6 +231,7 @@ fn check(
             return vec![Issue {
                 file: None,
                 reason: "declaration_limit_exceeded",
+                stored_as: None,
             }];
         }
         count += 1;
@@ -317,6 +335,17 @@ impl Checker<'_> {
         .map_err(reason)
     }
 
+    /// On a case-insensitive file system `Lib.py` opens `lib.py`, but Git, the
+    /// diff and removal checks know only `lib.py`. Return the stored path when
+    /// it differs from the declared one.
+    fn stored_spelling(&self, relative: &str) -> Option<String> {
+        let root = self.root.as_ref().ok()?;
+        let on_disk = root.canonical_root().join(relative).canonicalize().ok()?;
+        let stored = on_disk.strip_prefix(root.canonical_root()).ok()?;
+        (!stored.components().eq(Path::new(relative).components()))
+            .then(|| stored.to_string_lossy().replace('\\', "/"))
+    }
+
     fn collect(
         &mut self,
         targets: BTreeMap<String, Target>,
@@ -347,7 +376,16 @@ impl Checker<'_> {
                     issues.push(issue(&target.display, "deletion_target_present"));
                     continue;
                 }
-                Ok(identity) => Some(identity),
+                Ok(identity) => {
+                    if let Some(stored) = self.stored_spelling(&relative) {
+                        issues.push(Issue {
+                            stored_as: Some(stored),
+                            ..issue(&target.display, "target_spelling_mismatch")
+                        });
+                        continue;
+                    }
+                    Some(identity)
+                }
                 Err("target_missing")
                     if (!postflight && target.created)
                         || deletion_proven
@@ -649,6 +687,49 @@ mod tests {
         touch.scope = TouchScope::Delete;
         touch.reason = Some("Remove obsolete file".into());
         parsed
+    }
+
+    #[test]
+    fn declarations_must_use_the_stored_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.py"), "x = 1\n").unwrap();
+        assert!(preflight(
+            &spec(&["src/lib.py"], &[]),
+            root.path(),
+            ReadControl::default()
+        )
+        .is_empty());
+        let misspelt = spec(&["SRC/Lib.py"], &[]);
+        if !root.path().join("SRC/Lib.py").exists() {
+            // A case-sensitive file system cannot open the other spelling.
+            assert_eq!(
+                preflight(&misspelt, root.path(), ReadControl::default()),
+                [issue("SRC/Lib.py", "target_missing")]
+            );
+            return;
+        }
+        let expected = [Issue {
+            stored_as: Some("src/lib.py".into()),
+            ..issue("SRC/Lib.py", "target_spelling_mismatch")
+        }];
+        assert_eq!(
+            preflight(&misspelt, root.path(), ReadControl::default()),
+            expected
+        );
+        assert_eq!(
+            check(&misspelt, root.path(), ReadControl::default(), |_| false),
+            expected
+        );
+        assert_eq!(
+            expected[0].detail(),
+            "target_spelling_mismatch: stored as `src/lib.py`, declare that path"
+        );
+        let document = spec(&[], &["SRC/LIB.PY"]);
+        assert_eq!(
+            preflight(&document, root.path(), ReadControl::default())[0].reason,
+            "target_spelling_mismatch"
+        );
     }
 
     #[test]
@@ -1374,7 +1455,8 @@ mod tests {
             ),
             [Issue {
                 file: None,
-                reason: "path_limit_exceeded"
+                reason: "path_limit_exceeded",
+                stored_as: None,
             }]
         );
         let deep = format!("{}file", "a/".repeat(MAX_PATH_COMPONENTS));
@@ -1389,7 +1471,8 @@ mod tests {
             ),
             [Issue {
                 file: None,
-                reason: "declaration_limit_exceeded"
+                reason: "declaration_limit_exceeded",
+                stored_as: None,
             }]
         );
     }

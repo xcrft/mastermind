@@ -135,7 +135,7 @@ npm-smoke-native:
     (cd "npm/platforms/$variant" && npm pack --pack-destination "$pack_dir")
 
     bash scripts/smoke-packed-npm-release.sh "$pack_dir" npm/mastermind/package.json "$variant"
-    MMCG_TEST_BINARY="$native" node --test npm/mastermind/test/runtime-native.test.js
+    MMCG_TEST_BINARY="$native" node --test npm/mastermind/test/runtime-native.test.js npm/mastermind/test/onboarding.test.js
 
 # Test audit publication, document snapshots, eval harnesses and the selection case list, without a model or build.
 eval-harness:

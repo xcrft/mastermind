@@ -545,8 +545,8 @@ fn prune(cache: &Cache) -> Result<()> {
                 Ok(()) => {
                     let lease = Lease(lease);
                     let tombstone = format!(".tombstone-{}", nonce()?);
-                    cache.rename(key, &tombstone)?;
                     drop(dir);
+                    cache.rename(key, &tombstone)?;
                     drop(lease);
                     remove_staging(cache, &tombstone)?;
                 }
@@ -627,9 +627,10 @@ fn prepare(request: Request) -> Result<Prepared> {
             let result = (|| {
                 write(&dir, EXE, &bytes, true)?;
                 write(&dir, ".lease", &[], false)?;
-                write(&dir, "metadata.json", &serde_json::to_vec(&meta)?, false)?;
-                cache.rename(&staging, &key)
+                write(&dir, "metadata.json", &serde_json::to_vec(&meta)?, false)
             })();
+            drop(dir);
+            let result = result.and_then(|()| cache.rename(&staging, &key));
             if result.is_err() {
                 let _ = remove_staging(&cache, &staging);
             }
@@ -722,9 +723,14 @@ mod windows_private {
         use std::mem::{offset_of, size_of};
         use std::os::windows::io::AsRawHandle;
         use std::ptr::{addr_of, null_mut};
+        use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+        use windows_sys::Wdk::Storage::FileSystem::{
+            NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT,
+        };
         use windows_sys::Win32::Foundation::{
-            CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL, GENERIC_WRITE, HANDLE,
-            INVALID_HANDLE_VALUE,
+            CloseHandle, LocalFree, RtlNtStatusToDosError, ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL,
+            GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
         };
         use windows_sys::Win32::Security::Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -742,14 +748,15 @@ mod windows_private {
             GetFileInformationByHandle, GetFileType, ReOpenFile, BY_HANDLE_FILE_INFORMATION,
             DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-            FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC,
-            WRITE_OWNER,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL,
+            SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
         };
         use windows_sys::Win32::System::SystemServices::{
             ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, MAXIMUM_ALLOWED,
         };
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
         struct OwnedHandle(HANDLE);
         impl Drop for OwnedHandle {
@@ -812,18 +819,59 @@ mod windows_private {
 
         let original = file.as_raw_handle();
         let before = inspect(original)?;
-        let access = READ_CONTROL | if create { WRITE_DAC } else { 0 };
-        // SAFETY: ReOpenFile reopens the existing object, without resolving a path.
-        let reopened = unsafe {
-            ReOpenFile(
-                original,
-                access,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            )
+        let access = READ_CONTROL | FILE_READ_ATTRIBUTES | if create { WRITE_DAC } else { 0 };
+        let reopened = if before.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            let mut name = UNICODE_STRING::default();
+            let attributes = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: original,
+                ObjectName: &mut name,
+                ..Default::default()
+            };
+            let mut reopened = null_mut();
+            let mut status_block = IO_STATUS_BLOCK::default();
+            // ReOpenFile rejects directories. An empty native name reopens this retained handle.
+            let status = unsafe {
+                NtCreateFile(
+                    &mut reopened,
+                    access | SYNCHRONIZE,
+                    &attributes,
+                    &mut status_block,
+                    std::ptr::null(),
+                    0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    FILE_OPEN,
+                    FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if status < 0 {
+                let error =
+                    Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32);
+                return Err(Error::new(
+                    error.kind(),
+                    format!("reopen runtime directory for ACL inspection: {error}"),
+                ));
+            }
+            reopened
+        } else {
+            // SAFETY: ReOpenFile reopens the existing file without resolving a path.
+            unsafe {
+                ReOpenFile(
+                    original,
+                    access,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                )
+            }
         };
         if reopened == INVALID_HANDLE_VALUE || reopened.is_null() {
-            return Err(Error::last_os_error());
+            let error = Error::last_os_error();
+            return Err(Error::new(
+                error.kind(),
+                format!("reopen runtime object for ACL inspection: {error}"),
+            ));
         }
         let reopened = OwnedHandle(reopened);
         if !same_object(&before, &inspect(reopened.0)?) {

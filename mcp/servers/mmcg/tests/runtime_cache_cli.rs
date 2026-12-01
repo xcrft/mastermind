@@ -548,3 +548,43 @@ fn private_home_below_a_writable_parent_requires_sticky_protection() {
         );
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn writable_runtime_directory_acl_is_rejected_without_repair() {
+    let fixture = Fixture::new();
+    let prepared = fixture.prepare("5.1.0");
+    let executable = Path::new(prepared["executable"].as_str().unwrap());
+    let entry = executable.parent().unwrap();
+    let grant = Command::new("icacls")
+        .arg(entry)
+        .args(["/grant", "*S-1-1-0:(W)"])
+        .output()
+        .unwrap();
+    assert!(grant.status.success(), "{grant:?}");
+    let acl = || {
+        let output = Command::new("icacls").arg(entry).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let before = acl();
+    let preparation = fixture.prepare_output("5.1.0");
+    assert!(!preparation.status.success());
+    assert!(preparation.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&preparation.stderr)
+        .contains("runtime cache DACL grants another principal write or delete access"));
+    let admission = fixture
+        .command(executable)
+        .arg("--version")
+        .env("MASTERMIND_RUNTIME_KEY", prepared["key"].as_str().unwrap())
+        .env("MASTERMIND_RUNTIME_NONCE", NONCE)
+        .output()
+        .unwrap();
+    assert!(!admission.status.success());
+    assert!(admission.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&admission.stderr)
+        .contains("runtime cache DACL grants another principal write or delete access"));
+    assert!(!String::from_utf8_lossy(&admission.stderr).contains(" READY"));
+    assert_eq!(acl(), before);
+    assert!(executable.exists());
+}

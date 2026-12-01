@@ -222,8 +222,22 @@ test("one npm init installs workflows, mines in the task and delivers the profil
   assert.ok(hooks.hooks.SessionStart[0].hooks[0].command.includes(launcher));
   // Package replacement must reach existing hooks without another init.
   const nativePath = path.join(nativePackage, "bin", "mmcg");
-  fs.unlinkSync(nativePath);
-  fs.writeFileSync(nativePath, `#!/bin/sh\nprintf updated > ${quote(path.join(home, "hook-runtime"))}\nexec ${quote(fs.realpathSync(NATIVE))} "$@"\n`, {mode:0o700});
+  const runtimeRoot = path.join(home, ".mastermind", "runtimes", "v1");
+  const runtimeEntries = () => fs.readdirSync(runtimeRoot, {withFileTypes:true})
+    .filter((entry) => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name))
+    .map((entry) => ({key:entry.name,
+      metadata:JSON.parse(fs.readFileSync(path.join(runtimeRoot, entry.name, "metadata.json"), "utf8"))}));
+  const previousRuntimes = runtimeEntries();
+  assert.ok(previousRuntimes.length > 0);
+  const updatedVersion = `${pkg.version}-hook-update.0`;
+  fs.copyFileSync(NATIVE, `${nativePath}.replacement`);
+  fs.chmodSync(`${nativePath}.replacement`, 0o755);
+  fs.renameSync(`${nativePath}.replacement`, nativePath);
+  const nativeName = `@xcraftmind/mmcg-${platform}`;
+  fs.writeFileSync(path.join(nativePackage, "package.json"), JSON.stringify({name:nativeName,version:updatedVersion}));
+  fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({
+    ...pkg, optionalDependencies:{...pkg.optionalDependencies,[nativeName]:updatedVersion},
+  }));
   const event = (kind, turn, extra = {}, project = root) => {
     const definitions = project === root ? hooks : JSON.parse(fs.readFileSync(path.join(project, ".codex", "hooks.json"), "utf8"));
     const command = definitions.hooks[kind][0].hooks[0].command;
@@ -234,7 +248,11 @@ test("one npm init installs workflows, mines in the task and delivers the profil
     return JSON.parse(output.stdout);
   };
   event("SessionStart", null, {source:"startup", model:"gpt-task-model"});
-  assert.equal(fs.readFileSync(path.join(home, "hook-runtime"), "utf8"), "updated");
+  const updatedRuntimes = runtimeEntries().filter((entry) => entry.metadata.version === updatedVersion);
+  assert.equal(updatedRuntimes.length, 1);
+  assert.equal(previousRuntimes.some((entry) => entry.key === updatedRuntimes[0].key), false);
+  assert.equal(fs.statSync(path.join(runtimeRoot, updatedRuntimes[0].key, "mmcg")).isFile(), true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, ".codex", "hooks.json"), "utf8")), hooks);
   const firstPrompt = event("UserPromptSubmit", "one", {prompt:"Review module.py. I prefer short reviews only for simple changes."});
   assert.match(firstPrompt.hookSpecificOutput.additionalContext, /Mastermind task profile/);
   const ticket = firstPrompt.hookSpecificOutput.additionalContext.match(/ticket_id="([a-f0-9]{64})"/)[1];

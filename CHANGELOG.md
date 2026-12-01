@@ -148,6 +148,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `just test-linux` builds outside temporary directories, so the launcher
+  trust tests exercise installed paths instead of refusing their own fixtures.
 - `mastermind doctor` now audits the source workflow layout and the installed
   `.claude` tree in one run, so a source checkout no longer hides a project or
   user install. An unmanifested `.claude` tree is audited only when it contains

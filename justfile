@@ -51,9 +51,10 @@ test-linux:
     set -euo pipefail
     image=$(awk '$1 == "FROM" && $2 ~ /^rust:/ {print $2; exit}' Dockerfile.audit-action)
     # A non-root user, like the CI runners, so permission tests behave the same.
+    # Launcher fixtures must live outside /tmp, which the trust checks refuse.
     # ponytail: every run downloads crates and compiles from scratch (~10-15 min); add cache volumes if that wait matters.
     git archive --format=tar HEAD | docker run --rm -i --user "$(id -u):$(id -g)" -e HOME=/tmp/home "$image" \
-      bash -euo pipefail -c 'mkdir -p "$HOME" /tmp/src && cd /tmp/src && tar -xf - \
+      bash -euo pipefail -c 'mkdir -p "$HOME" "$CARGO_HOME/mastermind-src" && cd "$CARGO_HOME/mastermind-src" && tar -xf - \
         && rustup toolchain install --no-self-update \
         && cargo test --manifest-path {{MMCG}}/Cargo.toml --locked --all'
 

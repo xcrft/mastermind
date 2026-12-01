@@ -1054,10 +1054,6 @@ enum EngramCmd {
         /// Name written as `Accepted by`. Defaults to `git config user.name`.
         #[arg(long)]
         by: Option<String>,
-        /// Skip the question when there is no terminal, after a person has
-        /// read the entry.
-        #[arg(long, conflicts_with = "auto")]
-        assume_reviewed: bool,
         /// Accept with no person: only if the deterministic gate passes and
         /// `--verdict` holds an `accept` verdict from the lesson reviewer for
         /// this exact lesson. Writes `Accepted by: auto-review <gate>`.
@@ -1097,10 +1093,6 @@ enum EngramCmd {
         id: String,
         #[arg(long, default_value = ".", value_parser = absolute_path)]
         root: PathBuf,
-        /// Skip the question when there is no terminal, after a person has
-        /// read the entry.
-        #[arg(long)]
-        assume_reviewed: bool,
     },
 }
 
@@ -3136,36 +3128,23 @@ fn run_cli_inner(
                 EngramCmd::Anchor { .. } | EngramCmd::ReviewPacket { .. } => {
                     unreachable!("handled above")
                 }
-                EngramCmd::Accept {
-                    id,
-                    root,
-                    by,
-                    assume_reviewed,
-                    ..
-                } => commands::engram::Request {
+                EngramCmd::Accept { id, root, by, .. } => commands::engram::Request {
                     id,
                     root,
                     action: Action::Accept,
                     by,
-                    assume_reviewed,
                 },
                 EngramCmd::Reject { id, root } => commands::engram::Request {
                     id,
                     root,
                     action: Action::Reject,
                     by: None,
-                    assume_reviewed: false,
                 },
-                EngramCmd::Confirm {
-                    id,
-                    root,
-                    assume_reviewed,
-                } => commands::engram::Request {
+                EngramCmd::Confirm { id, root } => commands::engram::Request {
                     id,
                     root,
                     action: Action::Confirm,
                     by: None,
-                    assume_reviewed,
                 },
             };
             let index_path = index_path_for_root(index_override.as_deref(), &request.root);

@@ -52,7 +52,7 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
 }
 
 #[test]
-fn accept_and_confirm_need_a_terminal_or_an_explicit_flag() {
+fn accept_and_confirm_need_a_terminal() {
     let (_temp, root, home) = fixture();
     let before = lessons_file(&root);
     for args in [
@@ -69,9 +69,9 @@ fn accept_and_confirm_need_a_terminal_or_an_explicit_flag() {
         assert_eq!(lessons_file(&root), before, "a refusal writes nothing");
     }
 
-    let accepted = mmcg(
-        &root,
-        &home,
+    // There is no flag that skips the question. Unattended acceptance is
+    // `accept --auto` behind the gate.
+    for args in [
         &[
             "engram",
             "accept",
@@ -79,28 +79,18 @@ fn accept_and_confirm_need_a_terminal_or_an_explicit_flag() {
             "--by",
             "Tester",
             "--assume-reviewed",
-        ],
-    );
-    assert!(
-        accepted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&accepted.stderr)
-    );
-    let outcome: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
-    assert_eq!(outcome["status"], "active");
-    assert_eq!(outcome["served"], true);
-    let after = lessons_file(&root);
-    assert!(after.contains("- **Status:** active\n"));
-    assert!(after.contains("- **Accepted by:** `Tester`\n"));
-    assert!(!after.contains("Accepted hash"));
-    // The acceptance is a file in the reviewer's home, outside the repository.
-    let accepted: Vec<_> = fs::read_dir(home.join(".mastermind/engram-accepted"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(accepted.len(), 1);
-    assert_eq!(accepted[0].len(), 64);
-    assert!(!root.join(".mastermind/engram-accepted").exists());
+        ][..],
+        &["engram", "confirm", ID, "--assume-reviewed"][..],
+    ] {
+        let refused = mmcg(&root, &home, args);
+        assert_eq!(refused.status.code(), Some(2), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("--assume-reviewed"),
+            "{args:?}"
+        );
+    }
+    assert_eq!(lessons_file(&root), before);
+    assert!(!home.join(".mastermind/engram-accepted").exists());
 }
 
 #[test]
@@ -178,15 +168,6 @@ fn auto_accept_needs_no_terminal_but_a_verdict_for_this_lesson() {
             "v.json",
             "--by",
             "X",
-        ][..],
-        &[
-            "engram",
-            "accept",
-            ID,
-            "--auto",
-            "--verdict",
-            "v.json",
-            "--assume-reviewed",
         ][..],
     ] {
         assert!(!mmcg(&root, &home, args).status.success(), "{args:?}");

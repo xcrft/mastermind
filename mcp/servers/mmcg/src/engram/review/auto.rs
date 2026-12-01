@@ -16,8 +16,8 @@
 //! packet are refused.
 //!
 //! None of this is authentication of a person. A process that runs as the
-//! user can read the key, run `review-packet` and write a verdict, or run
-//! `engram accept --assume-reviewed`.
+//! user can read the key, run `review-packet` and write a verdict, or open a
+//! pseudo-terminal and answer `engram accept`.
 
 use super::super::{
     cap_groups, hashed_target_refused, matches, parse, pending, served_text_secret_like,

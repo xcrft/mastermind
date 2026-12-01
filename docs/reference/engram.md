@@ -299,14 +299,15 @@ mastermind engram confirm lesson-9c5e96a079fd6592
 | `engram confirm <id>` | An `active` entry accepted on this machine | `Strength` up by one, at most 100, `Last verified` today, and the new hash in the local store |
 
 `accept` and `confirm` print the entry on a terminal and ask before they
-write. Without a terminal they refuse with `engram_review_needs_terminal`,
-unless `--assume-reviewed` is passed. Use the flag only in a script a person
-runs after reading the entry. `reject` serves nothing, so it needs neither.
+write. Without a terminal they refuse with `engram_review_needs_terminal`.
+No flag skips the question. A lesson is accepted with no person through
+[automatic acceptance](#automatic-acceptance) only. `reject` serves nothing,
+so it needs no terminal.
 
 The terminal question is not a check that a person is there. It stops a
 script or a tool call that runs the command by accident. An agent with a
-shell can open a pseudo-terminal and answer the question, or pass
-`--assume-reviewed`, and nothing in mmcg can tell that apart from a person.
+shell can open a pseudo-terminal and answer the question, and nothing in mmcg
+can tell that apart from a person.
 Run agents that should not accept lessons without a shell, or in a sandbox
 whose home is not yours. `--by` sets `Accepted by`, and it defaults to
 `git config user.name`. Anyone can type any name there, so `Accepted by` is a
@@ -417,8 +418,8 @@ hand, copied from another repository or machine, replayed, or kept past its
 expiry is refused.
 
 It does not stop a process that runs as you. Such a process can read the key,
-run `engram review-packet` itself, or run `engram accept --assume-reviewed`,
-and nothing in mmcg can tell that apart from you. It does not prove that the
+run `engram review-packet` itself, or answer `engram accept` in a
+pseudo-terminal, and nothing in mmcg can tell that apart from you. It does not prove that the
 reviewer agent ran, and `Accepted by: auto-review engram-auto-v2` is a note
 like any other name. Run agents that should not accept lessons without a
 shell, or in a sandbox whose home is not yours.

@@ -299,12 +299,16 @@ pub enum WorkTreeProbe {
     Inside,
     /// Git ran and this directory is not a work tree.
     Outside,
-    /// Git is missing, or the probe timed out.
+    /// Git is missing, the probe timed out, or Git failed for a reason other
+    /// than a folder with no repository around it.
     Unavailable,
 }
 
 /// Classify whether `repo` is inside a Git work tree, is outside one, or
-/// cannot be checked because Git is missing or timed out.
+/// cannot be checked. Git failing counts as outside only when no `.git`
+/// entry exists in `repo` or any folder above it, so Git had nothing to
+/// find. Any other failure, such as a repository Git refuses to trust, is
+/// unavailable, never outside.
 pub fn probe_work_tree(repo: &Path) -> WorkTreeProbe {
     match run_bounded_git_controlled(
         repo,
@@ -317,12 +321,26 @@ pub fn probe_work_tree(repo: &Path) -> WorkTreeProbe {
         Ok(output) if output.success && output.stdout.trim_ascii() == b"true" => {
             WorkTreeProbe::Inside
         }
-        Ok(_) => WorkTreeProbe::Outside,
-        Err(WorkingTreeDiffError::GitTimeout | WorkingTreeDiffError::GitUnavailable) => {
-            WorkTreeProbe::Unavailable
-        }
-        Err(_) => WorkTreeProbe::Outside,
+        // Git found a repository and this folder is not in its work tree,
+        // for example inside `.git` itself.
+        Ok(output) if output.success => WorkTreeProbe::Outside,
+        Ok(_) if !git_entry_in_ancestors(repo) => WorkTreeProbe::Outside,
+        Ok(_) | Err(_) => WorkTreeProbe::Unavailable,
     }
+}
+
+/// True when `repo` or a folder above it holds a `.git` entry of any kind,
+/// which is where Git's own discovery looks.
+fn git_entry_in_ancestors(repo: &Path) -> bool {
+    let Ok(absolute) = std::path::absolute(repo) else {
+        return true;
+    };
+    absolute.ancestors().any(
+        |folder| match std::fs::symlink_metadata(folder.join(".git")) {
+            Ok(_) => true,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        },
+    )
 }
 
 /// True when `repo` is inside a Git work tree. A missing Git, a timed-out
@@ -2452,6 +2470,37 @@ pub(crate) mod tests {
             Some(crate::store::ServeRefusal::GitUnavailable)
         );
         assert!(!root.path().join(".mastermind").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_work_tree_reports_unavailable_when_git_fails_beside_a_git_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let _guard = override_git("false", &[], Duration::from_secs(5));
+        assert_eq!(probe_work_tree(root.path()), WorkTreeProbe::Outside);
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        assert_eq!(probe_work_tree(root.path()), WorkTreeProbe::Unavailable);
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(probe_work_tree(&nested), WorkTreeProbe::Unavailable);
+        let db = nested.join(".mastermind/mmcg.db");
+        let served = crate::store::Store::open_for_serve(&db, Some(&nested)).unwrap();
+        assert_eq!(
+            served.serve_refusal(),
+            Some(crate::store::ServeRefusal::GitUnavailable)
+        );
+        assert!(!nested.join(".mastermind").exists());
+    }
+
+    #[test]
+    fn probe_work_tree_reports_unavailable_for_a_broken_git_entry() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join(".git"),
+            b"gitdir: /no-such-mastermind-gitdir\n",
+        )
+        .unwrap();
+        assert_eq!(probe_work_tree(root.path()), WorkTreeProbe::Unavailable);
     }
 
     #[cfg(unix)]

@@ -4118,7 +4118,10 @@ fn unrooted_index_has_sidecars(db_path: &Path) -> bool {
 }
 
 /// Inspect a leftover index without creating `-wal` or `-shm` beside it.
-fn open_inspect_connection(db_path: &Path) -> SqlResult<Connection> {
+fn with_inspect_connection<T>(
+    db_path: &Path,
+    f: impl FnOnce(&Connection) -> SqlResult<T>,
+) -> SqlResult<T> {
     // Canonicalise so a macOS path through `/var` (a symlink to `/private/var`)
     // still opens with `SQLITE_OPEN_NOFOLLOW`.
     let canonical = db_path
@@ -4130,18 +4133,31 @@ fn open_inspect_connection(db_path: &Path) -> SqlResult<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let open = |immutable: bool| -> SqlResult<Connection> {
-        Connection::open_with_flags(&sqlite_readonly_uri(db_path, immutable)?, flags)
+    let open = |path: &Path, immutable: bool| -> SqlResult<Connection> {
+        Connection::open_with_flags(&sqlite_readonly_uri(path, immutable)?, flags)
     };
     if unrooted_index_has_sidecars(db_path) {
-        return open(false);
+        let connection = open(db_path, false)?;
+        return f(&connection);
     }
-    // A copied file can be in WAL mode without its `-wal` beside it.
-    // Immutable open fails then. A plain read-only URI still must not
-    // create sidecars.
-    match open(true) {
-        Ok(connection) => Ok(connection),
-        Err(_) => open(false),
+    match open(db_path, true) {
+        Ok(connection) => f(&connection),
+        Err(_) => {
+            // A copied file can be in WAL mode without its `-wal` beside it.
+            // Immutable open fails then. Inspect a copy so a plain read-only
+            // open cannot create sidecars next to the leftover.
+            let scratch = tempfile::Builder::new()
+                .prefix("mmcg-inspect-")
+                .tempdir()
+                .map_err(|error| sqlite_io_error("create leftover inspect copy", error))?;
+            let copy = scratch.path().join("mmcg.db");
+            std::fs::copy(db_path, &copy)
+                .map_err(|error| sqlite_io_error("copy leftover for inspect", error))?;
+            let connection = open(&copy, false)?;
+            let result = f(&connection);
+            drop(connection);
+            result
+        }
     }
 }
 
@@ -4382,10 +4398,12 @@ impl Store {
         if !db_path.is_file() {
             return Ok(None);
         }
-        let inspect = open_inspect_connection(db_path)?;
-        let stored_root = connection_index_root(&inspect)?;
-        let unbound = connection_has_unbound_data(&inspect)?;
-        drop(inspect);
+        let (stored_root, unbound) = with_inspect_connection(db_path, |inspect| {
+            Ok((
+                connection_index_root(inspect)?,
+                connection_has_unbound_data(inspect)?,
+            ))
+        })?;
         match stored_root.as_deref() {
             None if unbound || unrooted_index_has_sidecars(db_path) => {
                 Ok(Some(IndexTrustIssue::LeftoverUnrooted))
@@ -11612,8 +11630,34 @@ mod tests {
         drop(served);
         assert_eq!(directory_bytes(&state), before, "{sql}");
         assert!(!unrooted_index_has_sidecars(&expected), "{sql}");
-        let inspect = open_inspect_connection(&expected).unwrap();
-        assert!(connection_index_root(&inspect).unwrap().is_none(), "{sql}");
+        with_inspect_connection(&expected, |inspect| {
+            assert!(connection_index_root(inspect).unwrap().is_none(), "{sql}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn inspect_does_not_create_sidecars_for_a_copied_wal_index() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("mmcg.db");
+        {
+            let store = Store::open(&source).unwrap();
+            store.set_meta("index_root", "/other/repo").unwrap();
+        }
+        let dest_dir = tempfile::tempdir().unwrap();
+        let dest = dest_dir.path().join("mmcg.db");
+        std::fs::copy(&source, &dest).unwrap();
+        assert!(
+            !unrooted_index_has_sidecars(&dest),
+            "the fixture is the database file alone"
+        );
+        let issue = Store::inspect_managed_index_trust(&dest, dest_dir.path()).unwrap();
+        assert_eq!(issue, Some(IndexTrustIssue::OtherRoot));
+        assert!(
+            !unrooted_index_has_sidecars(&dest),
+            "inspecting a copied WAL leftover must not create -wal or -shm beside it"
+        );
     }
 
     #[test]

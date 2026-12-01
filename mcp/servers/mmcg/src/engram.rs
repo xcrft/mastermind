@@ -470,6 +470,33 @@ pub(crate) fn parse_anchor(raw: &str) -> Result<Anchor, AnchorError> {
     })
 }
 
+/// Whether each component of the relative `path` is the exact name of an
+/// entry in its directory under `root`. A file system that ignores case or
+/// Unicode normalisation, as macOS and Windows do by default, opens
+/// `SRC/Limits.rs` as `src/limits.rs`. Anchors spelled another way would
+/// pass the ignore rules and fill a different cap group than the file they
+/// read, so such a spelling is refused. On a file system that keeps case
+/// apart the check only repeats what the open already found.
+pub(crate) fn spelled_as_on_disk(root: &Path, path: &str) -> bool {
+    let mut directory = root.to_path_buf();
+    for component in Path::new(path).components() {
+        let std::path::Component::Normal(name) = component else {
+            return false;
+        };
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return false;
+        };
+        if !entries
+            .flatten()
+            .any(|entry| entry.file_name().as_os_str() == name)
+        {
+            return false;
+        }
+        directory.push(name);
+    }
+    true
+}
+
 /// Whether a hashed anchor may not point at `path` by its name alone: a
 /// secret path as mmcg's readers define it. The file itself is judged when
 /// it is read, see [`AnchorChecker::refused`]. Selectors are never hashed and
@@ -648,7 +675,8 @@ impl<'a> AnchorChecker<'a> {
     /// Whether no hash may be taken of `path`. That is a secret path, a file
     /// the repository's own ignore rules leave out (as the indexer applies
     /// them, so a tracked file still counts), a file that is not UTF-8 text
-    /// or holds a NUL, and a file with any line that looks like a secret.
+    /// or holds a NUL, a file with any line that looks like a secret, and a
+    /// path not spelled as the names on disk are, see [`spelled_as_on_disk`].
     /// The answer is the same whatever the file's lines are otherwise, so an
     /// anchor cannot be used to test a guess at a line of such a file.
     pub(crate) fn refused(&mut self, path: &str) -> bool {
@@ -678,6 +706,7 @@ impl<'a> AnchorChecker<'a> {
                     ANCHOR_FILE_MAX_BYTES,
                     ReadControl::default(),
                 ) {
+                    Ok(_) if !spelled_as_on_disk(root.requested_root(), path) => FileState::Refused,
                     Ok(file) => match String::from_utf8(file.bytes) {
                         Ok(text)
                             if text.contains('\0')

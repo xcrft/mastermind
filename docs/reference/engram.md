@@ -102,6 +102,11 @@ refuse a target, and both come before any hash is compared:
   leave out, applied as the indexer applies them so a tracked file still
   counts, is refused before it is opened. A file that is not UTF-8 text,
   holds a NUL, or has any line that looks like a secret is refused whole.
+  So is a path not spelled exactly as the names on disk. On a file system
+  that ignores case or Unicode normalisation, as macOS and Windows do by
+  default, `SRC/Limits.rs` opens `src/limits.rs`, and that spelling would
+  slip past the ignore rules and count against a different cap. Secret
+  paths are matched without regard to ASCII case.
 
 `engram anchor` refuses either target with `engram_anchor_path_refused`. On
 read such an anchor is `unchecked`, and the gate fails it with

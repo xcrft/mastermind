@@ -1265,3 +1265,32 @@ fn a_hashed_anchor_reaches_any_text_file_the_repository_keeps_and_nothing_else()
         assert_eq!(checker.check(&anchor), AnchorStatus::Unchecked, "{refused}");
     }
 }
+
+#[test]
+fn an_anchor_must_spell_its_path_as_the_names_on_disk() {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("docs")).unwrap();
+    fs::write(root.path().join("docs/Guide.md"), "Keep it.\n").unwrap();
+    assert!(spelled_as_on_disk(root.path(), "docs/Guide.md"));
+    assert!(!spelled_as_on_disk(root.path(), "docs/guide.md"));
+    assert!(!spelled_as_on_disk(root.path(), "DOCS/Guide.md"));
+    assert!(!spelled_as_on_disk(root.path(), "docs/Guide.md/x"));
+    let mut checker = AnchorChecker::new(Some(root.path()), None);
+    assert!(!checker.refused("docs/Guide.md"));
+    // Where the file system ignores case, the other spelling opens the same
+    // file and is refused. Elsewhere it is simply missing.
+    let folds_case = root.path().join("DOCS/GUIDE.MD").exists();
+    let other = Anchor::Lines {
+        path: "docs/guide.md".to_owned(),
+        start: 1,
+        end: 1,
+        hash: hash_lines(&["Keep it."]),
+    };
+    if folds_case {
+        assert!(checker.refused("docs/guide.md"));
+        assert_eq!(checker.check(&other), AnchorStatus::Unchecked);
+    } else {
+        assert!(!checker.refused("docs/guide.md"));
+        assert_eq!(checker.check(&other), AnchorStatus::Missing);
+    }
+}

@@ -49,8 +49,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   most 64 per request, and a `changed`, `missing` or `unchecked` anchor sets
   `needs_reverify`. Only the anchor status is returned, never a file's
   current hash, and a hashed anchor must be on a text file the repository
-  keeps, not ignored, not a secret path and with no line that looks like a
-  secret. At most 2 results share a task, a matched
+  keeps, not ignored, not a secret path, with no line that looks like a
+  secret and spelled exactly as the names on disk, so another case does not
+  reach the file on macOS or Windows. At most 2 results share a task, a matched
   trigger, symbol or anchored file, a requested path a selector matches, or
   for entries with no task the same set of anchors and triggers. Any glob selector ranks below a specific one. An entry with
   a secret-looking value, checked when parsed and again when served, is left

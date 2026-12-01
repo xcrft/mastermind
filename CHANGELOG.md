@@ -253,13 +253,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.mastermind/<relative-path>.mastermind-backup.latest` with the
   previous file, so a repeated `--force` does not lose the last edit.
   Slashes in the relative path are encoded, so two files with the same
-  basename keep separate backups. A symlink, a directory, or an empty or
-  incomplete file at a backup path, including a leftover
+  basename keep separate backups. A symlink, a directory, or an empty file
+  at a backup path, including a leftover empty
   `.mastermind-backup.latest` file, is an error, and the original file is
   left as it is. A hard link already present at the oldest backup path is
   kept as the oldest copy, and the file it points to is not rewritten.
-  Markers inside a CommonMark fenced code block, a larger HTML block such
-  as `<pre>`, or inline code are not treated as the managed block. If
+  Markers inside a CommonMark fenced or indented code block, a list item, a
+  blockquote, a larger HTML element, inline code, a link, an autolink, or an
+  image are not treated as the managed block. A marker is live only when it
+  is a top-level HTML comment in its document block, and a standalone
+  comment on its line, with nothing else on that line except whitespace. A
+  line-start marker after an HTML element, including a void tag or a
+  same-line open and close, stays live even without a blank line. A marker
+  after a mismatched closer stays inside the still-open element and is not
+  live. If
   `.mastermind/.gitignore` already exists, `init` appends the backup ignore
   patterns, keeps the file's existing line endings, and does not replace
   the file. Without `--json`, the init report names the backup copies that

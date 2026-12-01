@@ -307,12 +307,14 @@ fn open_file(dir: &Dir, name: &str, create: bool) -> Result<File> {
 }
 
 fn directory(parent: &Dir, name: &str, strict: bool) -> Result<Dir> {
-    let mut builder = DirBuilder::new();
+    let builder = DirBuilder::new();
     #[cfg(unix)]
-    {
+    let builder = {
         use cap_std::fs::DirBuilderExt;
+        let mut builder = builder;
         builder.mode(0o700);
-    }
+        builder
+    };
     let created = match parent.create_dir_with(name, &builder) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,

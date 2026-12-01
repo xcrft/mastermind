@@ -1081,6 +1081,15 @@ enum EngramCmd {
         #[arg(long, default_value = ".", value_parser = absolute_path)]
         root: PathBuf,
     },
+    /// Write a candidate's `Reusable lesson`, replacing a pending one. Text
+    /// written here keeps the candidate's local provenance for `accept
+    /// --auto`. One line, at most 600 characters.
+    Lesson {
+        id: String,
+        text: String,
+        #[arg(long, default_value = ".", value_parser = absolute_path)]
+        root: PathBuf,
+    },
     /// Retire a candidate as `resolved` when review finds nothing to keep.
     Reject {
         id: String,
@@ -3106,6 +3115,9 @@ fn run_cli_inner(
             let index_path = index_path_for_root(index_override.as_deref(), &root);
             commands::engram::anchor(&root, &id, &target, &index_path)?;
         }
+        Cmd::Engram(EngramCmd::Lesson { id, text, root }) => {
+            commands::engram::lesson(&root, &id, &text)?;
+        }
         Cmd::Engram(EngramCmd::ReviewPacket { id, root }) => {
             let index_path = index_path_for_root(index_override.as_deref(), &root);
             commands::engram::review_packet(&root, &id, &index_path)?;
@@ -3125,7 +3137,9 @@ fn run_cli_inner(
         Cmd::Engram(command) => {
             use mmcg::engram::review::Action;
             let request = match command {
-                EngramCmd::Anchor { .. } | EngramCmd::ReviewPacket { .. } => {
+                EngramCmd::Anchor { .. }
+                | EngramCmd::Lesson { .. }
+                | EngramCmd::ReviewPacket { .. } => {
                     unreachable!("handled above")
                 }
                 EngramCmd::Accept { id, root, by, .. } => commands::engram::Request {

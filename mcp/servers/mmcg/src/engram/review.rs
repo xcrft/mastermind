@@ -148,14 +148,102 @@ pub fn add_anchor(
         super::AnchorTarget::Symbol { path, name } => format!("{path}#{name}"),
     };
     let mut outcome = None;
+    let mut written = None;
     crate::lessons::update_project_lessons(repo_root, |body| {
         let (edited, result) = edit_anchors(body, id, &anchor, &shown)
             .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
         outcome = Some(result);
+        written = Some((body.to_owned(), edited.clone()));
         Ok(Some(edited))
     })
     .map_err(|error| error.to_string())?;
+    if let Some((before, after)) = written {
+        auto::carry_provenance(repo_root, &before, &after, &[id]);
+    }
     outcome.ok_or_else(|| "engram_review_not_applied".to_owned())
+}
+
+/// The most characters a lesson written with `engram lesson` may have.
+pub const LESSON_MAX_CHARS: usize = 600;
+
+/// The result of writing a candidate's lesson.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LessonOutcome {
+    pub id: String,
+    pub status: String,
+}
+
+/// Write `text` as the `Reusable lesson` of the candidate `id`. This is how
+/// the planner fills in a pending lesson. A text the controller writes here
+/// keeps the candidate's local provenance, so it can still be accepted by
+/// `accept --auto`. The same edit made any other way loses it.
+pub fn write_lesson(repo_root: &Path, id: &str, text: &str) -> Result<LessonOutcome, String> {
+    let text = text.trim();
+    if text.is_empty()
+        || pending(text)
+        || text.chars().count() > LESSON_MAX_CHARS
+        || text.contains(['\n', '\r'])
+    {
+        return Err("engram_lesson_invalid".to_owned());
+    }
+    if crate::secrets::secret_like(text) {
+        return Err("engram_lesson_secret_like".to_owned());
+    }
+    let mut outcome = None;
+    let mut written = None;
+    crate::lessons::update_project_lessons(repo_root, |body| {
+        let (edited, result) = edit_lesson(body, id, text)
+            .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
+        outcome = Some(result);
+        written = Some((body.to_owned(), edited.clone()));
+        Ok(Some(edited))
+    })
+    .map_err(|error| error.to_string())?;
+    if let Some((before, after)) = written {
+        auto::carry_provenance(repo_root, &before, &after, &[id]);
+    }
+    outcome.ok_or_else(|| "engram_review_not_applied".to_owned())
+}
+
+fn edit_lesson(body: &str, id: &str, text: &str) -> Result<(String, LessonOutcome), &'static str> {
+    let parsed = parse(body, Scope::Project);
+    let entry = parsed
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or("engram_not_found_or_invalid")?;
+    if entry.status != "candidate" {
+        return Err("engram_not_a_candidate");
+    }
+    let updates = [("Reusable lesson", text.to_owned())];
+    let edited = crate::lessons::set_fields(
+        body,
+        &crate::lessons::FieldEdit {
+            start: (entry.source_line as usize)
+                .checked_sub(1)
+                .ok_or("engram_entry_unreadable")?,
+            heading: None,
+            updates: &updates,
+            insert_before: None,
+        },
+    )
+    .ok_or("engram_entry_unreadable")?;
+    let reparsed = parse(&edited, Scope::Project);
+    let after = reparsed
+        .entries
+        .iter()
+        .find(|entry| entry.id == id)
+        .ok_or("engram_review_would_invalidate_entry")?;
+    if reparsed.entries.len() != parsed.entries.len() || after.lesson != text {
+        return Err("engram_review_would_invalidate_entry");
+    }
+    Ok((
+        edited,
+        LessonOutcome {
+            id: after.id.clone(),
+            status: after.status.clone(),
+        },
+    ))
 }
 
 fn edit_anchors(

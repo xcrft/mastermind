@@ -291,6 +291,7 @@ mastermind engram confirm lesson-9c5e96a079fd6592
 
 | Command | Needs | Changes |
 |---|---|---|
+| `engram lesson <id> <text>` | A `candidate`, and one line of at most 600 characters that is not pending and does not look like a secret | Sets `Reusable lesson`, keeping the entry's local provenance |
 | `engram anchor <id> <path#fragment>` | A `candidate` or `active` entry with fewer than the maximum anchors, and a target in a source file that is not a secret path | Adds the hashed anchor to `Anchors`. Prints the target and status, not the hash |
 | `engram review-packet <id>` | A project entry | A single-use nonce in the local store. Prints the JSON packet a reviewer agent judges, with the review hash, the sealed token and any gate checks that already fail |
 | `engram accept <id> --auto --verdict <file>` | A `candidate` created by this machine's controller that passes every gate check, and an `accept` verdict carrying an unspent token for its review hash | `Status: active`, `Last verified` today, `Accepted by: auto-review engram-auto-v2`, and the hash in the local store. Prints the outcome as JSON and exits 1 when refused |
@@ -342,7 +343,7 @@ verdict says.
 | Every hashed anchor and selector reaches a source file the indexer reads, and none is a secret path. This is checked before any anchor is hashed, and every such entry gets the same answer whatever the file holds | `anchor_path_refused` |
 | A selector reaches at most 20 000 source files | `too_many_source_files` |
 | The entry is a `candidate` with a written `Reusable lesson` | `not_a_candidate`, `lesson_pending` |
-| The controller on this machine created the candidate in this repository | `no_local_provenance` |
+| The controller on this machine wrote the entry's current text in this repository, see [provenance](#provenance) | `no_local_provenance` |
 | It has at least one hashed anchor, and every hashed anchor is `verified` | `no_hashed_anchor`, `anchor_changed`, `anchor_missing`, `anchor_unchecked` |
 | No served field looks like a secret | `secret_like` |
 | Every character is one Unicode allows in identifiers or in ordinary text, with no format, private use, unassigned or default ignorable character, no line or paragraph separator, and no combining mark on a symbol | `unsafe_characters` |
@@ -362,14 +363,23 @@ the reviewer is the filter for what it says.
 
 #### Provenance
 
-When the controller writes a new candidate into `_lessons.md`, it also
-creates an empty file in `~/.mastermind/engram-candidates/`. The file is named
-after the repository identity and the entry's id, kind, task and creation
-date. The repository identity is a hash of the repository's canonical path,
-so a moved repository is a different one. An entry that was already in the
-file, such as one committed by someone else or copied from another
-repository, gets no record, and only a person can accept it. The record does
-not cover the lesson text, which the planner writes later.
+Each time the controller writes an entry, it creates an empty file in
+`~/.mastermind/engram-candidates/` named after the repository identity and the
+entry's review hash, which covers the lesson text, anchors, triggers,
+strength and dates. It does this only when the write created the entry, or
+when the text it replaced already had a record, and then it removes the old
+record. The writers are the candidate writer, `engram anchor` and `engram
+lesson`. An entry that arrived any other way, such as in a commit or copied
+from another repository, gets no record however often the controller touches
+it afterwards, and only a person can accept it. A local entry edited by hand
+loses its record too, so the planner writes the lesson with `engram lesson`.
+
+The repository identity is a random 32-byte id the first `engram` write or
+packet stores in the Git common directory as `mastermind-engram-repo-id`.
+Nothing in a commit can write there. It is not the path, so a moved
+repository or one reached through a symlink keeps its identity, every
+worktree shares it, and a fresh clone is another repository. Outside Git
+there is no identity, and automatic acceptance is refused.
 
 #### The verdict
 

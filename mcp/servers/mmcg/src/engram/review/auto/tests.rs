@@ -55,6 +55,15 @@ impl Repo {
     }
 
     fn write(&self, root: &std::path::Path, entries: &str) {
+        if !root.join(".git").exists() {
+            fs::create_dir_all(root).unwrap();
+            let status = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
         for (path, body) in [
             ("src/limits.rs", CODE.to_owned()),
             (LESSONS, format!("# Project lessons\n{entries}")),
@@ -65,19 +74,13 @@ impl Repo {
         }
     }
 
-    /// Record every candidate in the file as created here, as the lessons
-    /// writer does for an entry it adds.
+    /// Record every entry's current text as written here, as the
+    /// controller's writers do.
     fn record_all(&self) {
         let repo = repo_identity(&self.root()).unwrap();
         for entry in parse(&self.lessons(), Scope::Project).entries {
             Provenance::under(Some(&self.home()))
-                .record(
-                    &repo,
-                    &entry.id,
-                    &entry.kind,
-                    entry.task.as_deref().unwrap_or(""),
-                    entry.created.as_deref().unwrap_or(""),
-                )
+                .record(&repo, &review_hash(&entry))
                 .unwrap();
         }
     }
@@ -297,8 +300,14 @@ fn a_verdict_does_not_carry_over_to_another_repository() {
     let clone_root = repo.dir.path().join(clone.name);
     repo.write(&clone_root, &anchored(ID, "042-limits"));
     let identity = repo_identity(&clone_root).unwrap();
+    let entry = parse(
+        &fs::read_to_string(clone_root.join(LESSONS)).unwrap(),
+        Scope::Project,
+    )
+    .entries
+    .remove(0);
     Provenance::under(Some(&repo.home()))
-        .record(&identity, ID, "sync_rule", "042-limits", "2026-11-20")
+        .record(&identity, &review_hash(&entry))
         .unwrap();
     let theirs = repo.verdict(ID, "accept");
     let run = |verdict: &str| {
@@ -345,7 +354,56 @@ fn a_verdict_only_holds_for_the_lesson_and_text_it_judged() {
         "- **Reusable lesson:** Keep the limit at 10 forever.\n\n## lesson-bbbb",
     );
     fs::write(repo.root().join(LESSONS), edited).unwrap();
-    assert_eq!(repo.refused(ID, &mine), ["verdict_stale"]);
+    // An edit made outside the controller also loses the local record.
+    assert_eq!(
+        repo.refused(ID, &mine),
+        ["no_local_provenance", "verdict_stale"]
+    );
+}
+
+#[test]
+fn a_lesson_keeps_its_provenance_only_when_the_controller_writes_it() {
+    let repo = Repo::new(&anchored(ID, "042-limits").replace(
+        "Keep the limit in step with the docs.",
+        "pending semantic review",
+    ));
+    crate::engram::set_test_home(Some(&repo.home()));
+    assert_eq!(repo.packet(ID).gate_failures, ["lesson_pending"]);
+    super::super::write_lesson(&repo.root(), ID, "Keep the limit in step with the docs.").unwrap();
+    assert_eq!(repo.packet(ID).gate_failures, Vec::<&str>::new());
+    // So does an anchor added with `engram anchor`.
+    super::super::add_anchor(&repo.root(), None, ID, "src/limits.rs#L1").unwrap();
+    assert_eq!(repo.packet(ID).gate_failures, Vec::<&str>::new());
+
+    // The same text typed into the file by hand is not local.
+    let typed = Repo::new(&anchored(ID, "042-limits").replace(
+        "Keep the limit in step with the docs.",
+        "pending semantic review",
+    ));
+    let body = typed.lessons().replace(
+        "pending semantic review",
+        "Keep the limit in step with the docs.",
+    );
+    fs::write(typed.root().join(LESSONS), body).unwrap();
+    assert_eq!(typed.packet(ID).gate_failures, ["no_local_provenance"]);
+
+    // A committed candidate stays foreign after the controller writes it.
+    let committed = Repo::committed(&anchored(ID, "042-limits").replace(
+        "Keep the limit in step with the docs.",
+        "pending semantic review",
+    ));
+    crate::engram::set_test_home(Some(&committed.home()));
+    super::super::write_lesson(
+        &committed.root(),
+        ID,
+        "Keep the limit in step with the docs.",
+    )
+    .unwrap();
+    assert_eq!(committed.packet(ID).gate_failures, ["no_local_provenance"]);
+    crate::engram::set_test_home(None);
+
+    let verdict = repo.verdict(ID, "accept");
+    assert!(repo.auto(ID, &verdict).accepted);
 }
 
 #[test]
@@ -581,9 +639,10 @@ fn a_secret_in_any_served_field_fails_the_gate() {
     assert!(gate(&body, &parsed.entries, &parsed.entries[0], &context).is_empty());
     parsed.entries[0].lesson = "Log in with token: hunter2hunter2 first.".into();
     let entry = parsed.entries[0].clone();
+    // The changed text has no local record either.
     assert_eq!(
         gate(&body, &parsed.entries, &entry, &context),
-        ["secret_like"]
+        ["no_local_provenance", "secret_like"]
     );
     // In the file, the reader drops it, and review-packet says so.
     let written = body.replace(

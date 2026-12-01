@@ -91,6 +91,13 @@ pub fn anchor(
     Ok(())
 }
 
+/// `mastermind engram lesson <id> <text>`.
+pub fn lesson(root: &Path, id: &str, text: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let outcome = review::write_lesson(root, id, text)?;
+    println!("{}", serde_json::to_string_pretty(&outcome)?);
+    Ok(())
+}
+
 fn now() -> Result<u64, Box<dyn std::error::Error>> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?

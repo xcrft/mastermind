@@ -36,6 +36,7 @@ mod fts;
 pub mod git;
 pub mod hex;
 pub mod history_disposition;
+mod html_fragment;
 pub mod indexer;
 pub mod invocation;
 pub mod lens;

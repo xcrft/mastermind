@@ -2,11 +2,8 @@
 //! outside code, quotes, comments and raw HTML. `split` builds rebuildable
 //! section search units. Source files remain authoritative.
 
+use crate::html_fragment;
 use crate::store::ProjectHistoryEntry;
-use html5ever::parse_fragment;
-use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::{local_name, ns, QualName};
-use markup5ever_rcdom::{NodeData, RcDom};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -363,52 +360,38 @@ pub(crate) fn standalone_comment_at_line_start(
 
 fn top_level_comment_ranges(body: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
     let fragment = &body[start..end];
+    let Some(comments) = html_fragment::top_level_comment_data(fragment) else {
+        return Vec::new();
+    };
+    // Mapping comments back to the source by text search is safe: the cursor
+    // only advances, so an earlier span is never reused, and identical pairs
+    // fail closed rather than punching a live hole at the first match.
     let mut ranges = Vec::new();
     let mut cursor = 0;
-    for data in fragment_top_level_comment_data(fragment) {
-        if let Some((rel_start, rel_end)) = find_comment_from(fragment, cursor, &data) {
-            ranges.push((start + rel_start, start + rel_end));
-            cursor = rel_end;
+    for data in comments {
+        let Some((rel_start, rel_end)) = find_comment_from(fragment, cursor, &data) else {
+            continue;
+        };
+        cursor = rel_end;
+        if comment_occurs_again(fragment, 0, &data, rel_start) {
+            continue;
         }
+        ranges.push((start + rel_start, start + rel_end));
     }
     ranges
 }
 
-fn fragment_top_level_comment_data(fragment: &str) -> Vec<String> {
-    let context = QualName::new(None, ns!(html), local_name!("body"));
-    let dom: RcDom = parse_fragment(
-        RcDom::default(),
-        Default::default(),
-        context,
-        Vec::new(),
-        false,
-    )
-    .one(StrTendril::from(fragment));
-    let html = {
-        let children = dom.document.children.borrow();
-        children
-            .iter()
-            .find(|node| match &node.data {
-                NodeData::Element { name, .. } => {
-                    name.ns == ns!(html) && name.local == local_name!("html")
-                }
-                _ => false,
-            })
-            .cloned()
-    };
-    let Some(html) = html else {
-        return Vec::new();
-    };
-    let comments = html
-        .children
-        .borrow()
-        .iter()
-        .filter_map(|node| match &node.data {
-            NodeData::Comment { contents } => Some(contents.to_string()),
-            _ => None,
-        })
-        .collect();
-    comments
+/// True when `data` appears as a comment in `fragment` at an offset other than
+/// `skip_start`, so the text-search mapping cannot tell copies apart.
+fn comment_occurs_again(fragment: &str, from: usize, data: &str, skip_start: usize) -> bool {
+    let mut search = from;
+    while let Some((open, end)) = find_comment_from(fragment, search, data) {
+        if open != skip_start {
+            return true;
+        }
+        search = end;
+    }
+    false
 }
 
 fn find_comment_from(fragment: &str, from: usize, data: &str) -> Option<(usize, usize)> {

@@ -85,7 +85,7 @@ version.
 | Present, no block | Appends the block. Your text stays |
 | Older block, or a block edited by hand | Replaces only the block and keeps a backup under `.mastermind/`. Run `init` after each update |
 | Unmarked `## Mastermind workflow` section from a 3.x `init` | Replaces that section, up to the next `#` or `##` heading, with the block. Keeps the old file as `.mastermind/CLAUDE.md.mastermind-backup` or `.mastermind/AGENTS.md.mastermind-backup` and warns. Copy back anything you changed in that section. A later overwrite also writes `.mastermind/<file>.mastermind-backup.latest` and leaves the oldest file as it is. Markers shown inside a CommonMark fenced or indented code block, a larger HTML element such as `<pre>`, or inline code, a link, an autolink, or an image are not treated as the managed block. A marker is live only when it is a standalone HTML comment at the start of a line, including when it follows an HTML closing tag with no blank line. `init` adds those backup names to `.mastermind/.gitignore` if a team file is already there, and keeps that file's existing line endings |
-| Any state, with `--force` | Replaces the whole file and keeps an oldest and a latest backup under `.mastermind/`. The default report names those copies. A hard link already present at the oldest path is kept, and the file it points to is not rewritten. An empty or incomplete `.latest` file is an error |
+| Any state, with `--force` | Replaces the whole file and keeps an oldest and a latest backup under `.mastermind/`. The default report names those copies. A hard link already present at the oldest path is kept, and the file it points to is not rewritten. An empty `.latest` file is an error |
 
 ## Register MCP without init
 

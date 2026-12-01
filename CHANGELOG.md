@@ -229,8 +229,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.mastermind/<relative-path>.mastermind-backup.latest` with the
   previous file, so a repeated `--force` does not lose the last edit.
   Slashes in the relative path are encoded, so two files with the same
-  basename keep separate backups. A symlink, a directory, or an empty or
-  incomplete file at a backup path, including a leftover
+  basename keep separate backups. A symlink, a directory, or an empty file
+  at a backup path, including a leftover empty
   `.mastermind-backup.latest` file, is an error, and the original file is
   left as it is. A hard link already present at the oldest backup path is
   kept as the oldest copy, and the file it points to is not rewritten.

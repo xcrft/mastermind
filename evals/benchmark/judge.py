@@ -24,6 +24,7 @@ from . import runtime as runtime_identity
 from .assessment import check_assessment, receipt_names
 from .review_io import Root, sha
 from evals.shared.process import run_bounded
+from evals.shared.strict_json import check_depth, strict_json
 
 
 VERSION = "mastermind-judge-v3"
@@ -98,7 +99,7 @@ def write_workspace(root: Root, workspace: Path, template: dict, item: dict) -> 
 
 
 def observe(stdout: bytes, record: dict) -> tuple[dict, dict]:
-    rows = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    rows = [strict_json(line) for line in stdout.splitlines() if line.strip()]
     init = next((row for row in rows if isinstance(row, dict) and row.get("type") == "system"
                  and row.get("subtype") == "init"), None)
     result = next((row for row in reversed(rows) if isinstance(row, dict) and row.get("type") == "result"), None)
@@ -129,6 +130,8 @@ def reply_reviews(text: str) -> list:
     start = text.find("{")
     review_contracts.require(start >= 0, "reply contains no JSON object", "judge_output_invalid")
     # The first complete object is the reply; prose after it is ignored, duplicate keys are not.
+    # raw_decode recurses like json.loads, so the depth limit has to come first.
+    check_depth(text, start)
     _, end = json.JSONDecoder().raw_decode(text, start)
     reply = artifact_io.parse_json(text[start:end].encode())
     review_contracts.require(isinstance(reply, dict) and "reviews" in reply, "reply omits reviews", "judge_output_invalid")
@@ -187,7 +190,7 @@ def attempt(root: Root, config: dict, key: str, output: Path, name: str, templat
         record["status"] = "valid"
     except artifact_io.BenchmarkError as error:
         record["error"] = {"code": error.code, "message": str(error)}
-    except (ValueError, TypeError, KeyError, AttributeError) as error:
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
         record["error"] = {"code": "judge_output_invalid", "message": str(error)}
     artifact_io.write_new(output / f"{name}.json", record)
     return record, reviewed if record["status"] == "valid" else None

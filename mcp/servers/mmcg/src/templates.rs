@@ -761,4 +761,26 @@ mod tests {
             "a tab-indented begin must leave a following live end unpaired"
         );
     }
+
+    #[test]
+    fn catching_identical_markers_inside_an_element_do_not_make_a_later_copy_live() {
+        let b = WORKFLOW_BLOCK_BEGIN;
+        let e = WORKFLOW_BLOCK_END;
+        let text = format!("# Guide\n\n<div>\n{b}\nexample\n{e}\n</div>\n{b}\nUSERTEXT\n{e}\n");
+        assert_eq!(
+            workflow_block_state(&text).unwrap(),
+            WorkflowBlock::Missing { legacy: false },
+            "identical comments inside an element must not be mapped as the later top-level pair"
+        );
+        let next = with_workflow_block(&text).unwrap().unwrap();
+        assert!(
+            next.contains("USERTEXT"),
+            "fail closed should leave the later block in place and append a current one"
+        );
+        assert_eq!(
+            next.matches(b).count(),
+            3,
+            "init should append a current block rather than replace the later copy"
+        );
+    }
 }

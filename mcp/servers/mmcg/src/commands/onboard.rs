@@ -637,6 +637,11 @@ fn emit(report: &Value, as_json: bool) -> Result<(), Error> {
                     .map(|reason| format!(" — {}", reason.escape_debug()))
                     .unwrap_or_default()
             );
+            for created in step["detail"]["created"].as_array().into_iter().flatten() {
+                if let Some(created) = created.as_str() {
+                    println!("    {}", created.escape_debug());
+                }
+            }
             for warning in step["detail"]["warnings"].as_array().into_iter().flatten() {
                 if let Some(warning) = warning.as_str() {
                     println!("    Warning: {}", warning.escape_debug());

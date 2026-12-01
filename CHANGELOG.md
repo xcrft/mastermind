@@ -248,13 +248,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   previous file, so a repeated `--force` does not lose the last edit.
   Slashes in the relative path are encoded, so two files with the same
   basename keep separate backups. A symlink, a directory, or an empty or
-  incomplete file at a backup path is an error, and the original file is
-  left as it is. Markers inside a CommonMark fenced code block are not treated as
-  the managed block. If `.mastermind/.gitignore` already exists, `init`
-  appends the backup ignore patterns and does not replace the file. Root
-  backups such as `CLAUDE.md.mastermind-backup.3` left by earlier
-  versions are not deleted, because `init` cannot tell whether you still
-  need them. Remove them yourself.
+  incomplete file at a backup path, including a leftover
+  `.mastermind-backup.latest` file, is an error, and the original file is
+  left as it is. A hard link already present at the oldest backup path is
+  kept as the oldest copy, and the file it points to is not rewritten.
+  Markers inside a CommonMark fenced code block, a larger HTML block such
+  as `<pre>`, or inline code are not treated as the managed block. If
+  `.mastermind/.gitignore` already exists, `init` appends the backup ignore
+  patterns, keeps the file's existing line endings, and does not replace
+  the file. Without `--json`, the init report names the backup copies that
+  were kept. Root backups such as `CLAUDE.md.mastermind-backup.3` left by
+  earlier versions are not deleted, because `init` cannot tell whether you
+  still need them. Remove them yourself.
 
 - `mastermind status` says when the extractor contract is outdated. It used
   to print `Index stale_or_incomplete` with 0 stale files and no reason.

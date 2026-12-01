@@ -3,6 +3,10 @@
 //! section search units. Source files remain authoritative.
 
 use crate::store::ProjectHistoryEntry;
+use html5ever::parse_fragment;
+use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::{local_name, ns, QualName};
+use markup5ever_rcdom::{NodeData, RcDom};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -224,146 +228,222 @@ pub(crate) fn in_code_block(spans: &[(usize, usize)], offset: usize) -> bool {
         .any(|&(start, end)| offset >= start && offset < end)
 }
 
-/// Byte ranges where a workflow marker is not live document structure:
-/// a CommonMark fenced or indented code block, a larger HTML element, or
-/// inline code. A marker that is itself an HTML comment stays live, because
-/// that is how the managed block is written. Type 6 and 7 HTML blocks run
-/// until a blank line, so a line-start comment after the element's closer
-/// is left out of the hidden range.
+/// Byte ranges that are not live document structure for workflow markers
+/// or headings: a CommonMark fenced or indented code block, a list, a
+/// blockquote, a CommonMark HTML block, or inline code. A marker that is
+/// itself a top-level comment of an HTML block may still be live; use
+/// [`is_live_workflow_marker`].
 pub(crate) fn inactive_workflow_marker_spans(body: &str) -> Vec<(usize, usize)> {
-    let mut spans = code_block_spans(body);
+    let scan = workflow_marker_scan(body);
+    let mut spans = scan.inactive;
+    spans.extend(scan.html_blocks);
+    spans
+}
+
+/// True when a standalone line-start comment at `offset` is a live
+/// workflow marker: not inside code, a list, a blockquote, or an HTML
+/// element, and, if it sits in an HTML block, exactly a top-level
+/// comment of that fragment.
+#[cfg(test)]
+pub(crate) fn is_live_workflow_marker(body: &str, offset: usize, marker_len: usize) -> bool {
+    let scan = workflow_marker_scan(body);
+    marker_is_live(body, offset, marker_len, &scan)
+}
+
+/// First offset of `marker` that is a live workflow marker.
+pub(crate) fn first_live_workflow_marker(body: &str, marker: &str) -> Option<usize> {
+    let scan = workflow_marker_scan(body);
+    let mut search = 0;
+    while let Some(at) = body[search..].find(marker) {
+        let offset = search + at;
+        if marker_is_live(body, offset, marker.len(), &scan) {
+            return Some(offset);
+        }
+        search = offset + marker.len();
+    }
+    None
+}
+
+struct WorkflowMarkerScan {
+    /// Code, lists, blockquotes, and mid-line inline HTML. HTML blocks
+    /// are recorded separately so a top-level comment can stay live.
+    inactive: Vec<(usize, usize)>,
+    html_blocks: Vec<(usize, usize)>,
+    top_level_comments: Vec<(usize, usize)>,
+}
+
+fn marker_is_live(body: &str, offset: usize, marker_len: usize, scan: &WorkflowMarkerScan) -> bool {
+    if !standalone_comment_at_line_start(body, offset, marker_len) {
+        return false;
+    }
+    if in_code_block(&scan.inactive, offset) {
+        return false;
+    }
+    if in_code_block(&scan.html_blocks, offset) {
+        return scan
+            .top_level_comments
+            .iter()
+            .any(|&(start, end)| start == offset && end == offset + marker_len);
+    }
+    true
+}
+
+fn workflow_marker_scan(body: &str) -> WorkflowMarkerScan {
+    let mut inactive = code_block_spans(body);
+    let mut html_blocks = Vec::new();
+    let mut top_level_comments = Vec::new();
     let parsed = parser_input(body);
-    let mut open_html: Vec<HtmlBlockHide> = Vec::new();
+    let mut containers: Vec<usize> = Vec::new();
+    let mut html_block_start: Option<usize> = None;
     for (event, range) in Parser::new(&parsed).into_offset_iter() {
         match event {
-            Event::Start(Tag::HtmlBlock) => {
-                open_html.push(HtmlBlockHide::new(body, range.start, range.end))
-            }
-            Event::Html(html) => {
-                if let Some(block) = open_html.last_mut() {
-                    block.observe_piece(html.as_ref(), range.end);
+            Event::Start(Tag::List(_) | Tag::BlockQuote(_)) => containers.push(range.start),
+            Event::End(TagEnd::List(_) | TagEnd::BlockQuote(_)) => {
+                if let Some(start) = containers.pop() {
+                    inactive.push((start, range.end));
                 }
             }
+            Event::Start(Tag::HtmlBlock) => html_block_start = Some(range.start),
             Event::End(TagEnd::HtmlBlock) => {
-                if let Some(block) = open_html.pop() {
-                    // Exclusive start: the managed markers are HTML comments
-                    // and would otherwise be hidden as their own block.
-                    if block.start < block.hide_end {
-                        spans.push((block.start + 1, block.hide_end));
-                    }
+                let start = html_block_start.take().unwrap_or(range.start);
+                let end = range.end;
+                html_blocks.push((start, end));
+                if start < end {
+                    top_level_comments.extend(top_level_comment_ranges(body, start, end));
                 }
             }
-            Event::Code(_) => spans.push((range.start, range.end)),
-            Event::InlineHtml(_) if !standalone_comment_at_line_start(body, range.start) => {
-                spans.push((range.start, range.end));
+            Event::Code(_) => inactive.push((range.start, range.end)),
+            Event::InlineHtml(_)
+                if !standalone_comment_at_line_start(
+                    body,
+                    range.start,
+                    range.end - range.start,
+                ) =>
+            {
+                inactive.push((range.start, range.end));
             }
             _ => {}
         }
     }
-    if let Some(block) = open_html.pop() {
-        spans.push((block.start + 1, body.len()));
+    if let Some(start) = html_block_start {
+        html_blocks.push((start, body.len()));
+        if start < body.len() {
+            top_level_comments.extend(top_level_comment_ranges(body, start, body.len()));
+        }
     }
-    spans
+    WorkflowMarkerScan {
+        inactive,
+        html_blocks,
+        top_level_comments,
+    }
 }
 
-/// True when `offset` is a standalone comment at the start of a line, with
-/// only space or tab before it. Mid-line markers are inline content, not a
-/// live managed block.
-pub(crate) fn standalone_comment_at_line_start(text: &str, offset: usize) -> bool {
+/// True when `offset` starts a standalone comment, with only space or tab
+/// before it and only space or tab after the comment on the same line.
+pub(crate) fn standalone_comment_at_line_start(
+    text: &str,
+    offset: usize,
+    marker_len: usize,
+) -> bool {
     let line_start = text[..offset].rfind(['\n', '\r']).map_or(0, |at| at + 1);
-    text[line_start..offset]
+    let line_end = text[offset..]
+        .find(['\n', '\r'])
+        .map_or(text.len(), |rel| offset + rel);
+    if !text[line_start..offset]
+        .bytes()
+        .all(|byte| byte == b' ' || byte == b'\t')
+    {
+        return false;
+    }
+    let marker_end = offset.saturating_add(marker_len).min(line_end);
+    text[marker_end..line_end]
         .bytes()
         .all(|byte| byte == b' ' || byte == b'\t')
 }
 
-struct HtmlBlockHide {
-    start: usize,
-    hide_end: usize,
-    /// `None` means this block is a comment, processing instruction, or
-    /// similar, and stays hidden through its parser range.
-    depth: Option<usize>,
-    closed: bool,
-}
-
-impl HtmlBlockHide {
-    fn new(body: &str, start: usize, end: usize) -> Self {
-        Self {
-            start,
-            hide_end: end,
-            depth: html_block_opens_with_a_tag(body, start).then_some(0),
-            closed: false,
+fn top_level_comment_ranges(body: &str, start: usize, end: usize) -> Vec<(usize, usize)> {
+    let fragment = &body[start..end];
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    for data in fragment_top_level_comment_data(fragment) {
+        if let Some((rel_start, rel_end)) = find_comment_from(fragment, cursor, &data) {
+            ranges.push((start + rel_start, start + rel_end));
+            cursor = rel_end;
         }
     }
+    ranges
+}
 
-    fn observe_piece(&mut self, piece: &str, piece_end: usize) {
-        let Some(depth) = self.depth.as_mut() else {
-            return;
-        };
-        if self.closed {
-            return;
-        }
-        match html_piece_tag_kind(piece) {
-            HtmlPieceTag::Start => *depth += 1,
-            HtmlPieceTag::Empty if *depth == 0 => {
-                self.hide_end = piece_end;
-                self.closed = true;
-            }
-            HtmlPieceTag::Empty => {}
-            HtmlPieceTag::End if *depth == 0 => {
-                // A type 6 block may start with a closing tag. That tag is
-                // the whole element, and a line-start marker after it is live.
-                self.hide_end = piece_end;
-                self.closed = true;
-            }
-            HtmlPieceTag::End => {
-                *depth -= 1;
-                if *depth == 0 {
-                    self.hide_end = piece_end;
-                    self.closed = true;
+fn fragment_top_level_comment_data(fragment: &str) -> Vec<String> {
+    let context = QualName::new(None, ns!(html), local_name!("body"));
+    let dom: RcDom = parse_fragment(
+        RcDom::default(),
+        Default::default(),
+        context,
+        Vec::new(),
+        false,
+    )
+    .one(StrTendril::from(fragment));
+    let html = {
+        let children = dom.document.children.borrow();
+        children
+            .iter()
+            .find(|node| match &node.data {
+                NodeData::Element { name, .. } => {
+                    name.ns == ns!(html) && name.local == local_name!("html")
                 }
+                _ => false,
+            })
+            .cloned()
+    };
+    let Some(html) = html else {
+        return Vec::new();
+    };
+    let comments = html
+        .children
+        .borrow()
+        .iter()
+        .filter_map(|node| match &node.data {
+            NodeData::Comment { contents } => Some(contents.to_string()),
+            _ => None,
+        })
+        .collect();
+    comments
+}
+
+fn find_comment_from(fragment: &str, from: usize, data: &str) -> Option<(usize, usize)> {
+    let mut search = from;
+    while let Some(rel) = fragment[search..].find("<!--") {
+        let open = search + rel;
+        let inner_at = open + 4;
+        let rel_close = fragment[inner_at..].find("-->")?;
+        let inner_end = inner_at + rel_close;
+        if html_input_normalise(&fragment[inner_at..inner_end]) == data {
+            return Some((open, inner_end + 3));
+        }
+        search = inner_end + 3;
+    }
+    None
+}
+
+/// HTML preprocessor rules needed to match comment data against the source:
+/// carriage returns become line feeds, and NUL becomes U+FFFD.
+fn html_input_normalise(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
             }
-            HtmlPieceTag::Other => {}
+            '\0' => out.push('\u{FFFD}'),
+            _ => out.push(ch),
         }
     }
-}
-
-fn html_block_opens_with_a_tag(body: &str, start: usize) -> bool {
-    let rest = body[start..].trim_start_matches([' ', '\t']);
-    rest.starts_with('<')
-        && !rest.starts_with("<!--")
-        && !rest.starts_with("<?")
-        && !rest.starts_with("<!")
-}
-
-enum HtmlPieceTag {
-    Start,
-    End,
-    Empty,
-    Other,
-}
-
-/// Classify a raw HTML piece as a start, end, or empty tag, without a list of
-/// tag names. Comments, text, and declarations are `Other`.
-fn html_piece_tag_kind(piece: &str) -> HtmlPieceTag {
-    let rest = piece.trim_start_matches([' ', '\t', '\r', '\n']);
-    if !rest.starts_with('<')
-        || rest.starts_with("<!--")
-        || rest.starts_with("<?")
-        || rest.starts_with("<!")
-    {
-        return HtmlPieceTag::Other;
-    }
-    let Some(close) = rest.find('>') else {
-        return HtmlPieceTag::Other;
-    };
-    let tag = rest[..=close].trim_end();
-    if tag.starts_with("</") {
-        HtmlPieceTag::End
-    } else if tag.ends_with("/>") || tag[..tag.len() - 1].trim_end().ends_with('/') {
-        HtmlPieceTag::Empty
-    } else {
-        HtmlPieceTag::Start
-    }
+    out
 }
 
 /// Parse the whole document before slicing into records. Byte ranges from the
@@ -679,23 +759,24 @@ mod tests {
     fn a_line_start_marker_after_an_html_element_closer_is_not_hidden() {
         let begin = "<!-- mastermind:workflow:begin (managed by `mastermind init`, edits inside are replaced) -->";
         let after_div = format!("# Guide\n\n<div>\nhello\n</div>\n{begin}\nlive\n");
-        let spans = inactive_workflow_marker_spans(&after_div);
         assert!(
-            !in_code_block(&spans, after_div.find(begin).unwrap()),
+            is_live_workflow_marker(&after_div, after_div.find(begin).unwrap(), begin.len()),
             "a line-start marker after </div> must stay live"
         );
-        assert!(!in_code_block(&spans, after_div.find("live\n").unwrap()));
 
         let after_crlf = format!("# Guide\r\n\r\n<div>\r\nhello\r\n</div>\r\n{begin}\r\nlive\r\n");
-        let spans = inactive_workflow_marker_spans(&after_crlf);
         assert!(
-            !in_code_block(&spans, after_crlf.find(begin).unwrap()),
+            is_live_workflow_marker(&after_crlf, after_crlf.find(begin).unwrap(), begin.len()),
             "the same closer with CRLF must leave the next marker live"
         );
 
         let inside = format!("# Guide\n\n<div>\n{begin}\nhidden\n</div>\n");
+        assert!(!is_live_workflow_marker(
+            &inside,
+            inside.find(begin).unwrap(),
+            begin.len()
+        ));
         let spans = inactive_workflow_marker_spans(&inside);
-        assert!(in_code_block(&spans, inside.find(begin).unwrap()));
         assert!(in_code_block(&spans, inside.find("hidden\n").unwrap()));
     }
 

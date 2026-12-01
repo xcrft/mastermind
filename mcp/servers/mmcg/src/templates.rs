@@ -62,21 +62,12 @@ pub enum WorkflowBlock {
 }
 
 /// First index of `marker` that is a standalone HTML comment at the start of
-/// a line, and sits outside a fenced or indented code block, a larger HTML
-/// element, or inline code.
+/// a line, and sits outside a fenced or indented code block, a list item, a
+/// blockquote, a larger HTML element, or inline code. In an HTML block the
+/// comment must be a top-level node of the fragment. Trailing text on the
+/// same line is not live.
 fn find_unfenced(text: &str, marker: &str) -> Option<usize> {
-    let hidden = crate::document_sections::inactive_workflow_marker_spans(text);
-    let mut search = 0;
-    while let Some(at) = text[search..].find(marker) {
-        let offset = search + at;
-        if !crate::document_sections::in_code_block(&hidden, offset)
-            && crate::document_sections::standalone_comment_at_line_start(text, offset)
-        {
-            return Some(offset);
-        }
-        search = offset + marker.len();
-    }
-    None
+    crate::document_sections::first_live_workflow_marker(text, marker)
 }
 
 fn block_span(text: &str) -> Result<Option<(usize, usize)>, String> {
@@ -568,6 +559,206 @@ mod tests {
         assert!(
             with_workflow_block(&wrapped).is_err(),
             "a begin inside a wrapping comment must not leave a live end unpaired without an error"
+        );
+    }
+
+    #[test]
+    fn catching_a_same_line_html_open_and_close_leaves_the_next_marker_live() {
+        let b = WORKFLOW_BLOCK_BEGIN;
+        let e = WORKFLOW_BLOCK_END;
+        let text = format!("# Guide\n\n<div>hello</div>\n{b}\nUSERTEXT\n{e}\n");
+        assert_eq!(
+            workflow_block_state(&text).unwrap(),
+            WorkflowBlock::Outdated,
+            "a managed block after a same-line open and close should stay live"
+        );
+        let next = with_workflow_block(&text).unwrap().unwrap();
+        assert_eq!(
+            next.matches(b).count(),
+            1,
+            "init should replace the live block, not append a second copy"
+        );
+        assert!(
+            !next.contains("USERTEXT"),
+            "the outdated live body should be replaced"
+        );
+    }
+
+    #[test]
+    fn catching_a_void_hr_or_br_leaves_the_next_marker_live() {
+        let b = WORKFLOW_BLOCK_BEGIN;
+        let e = WORKFLOW_BLOCK_END;
+        for (label, html) in [("br", "<br>"), ("hr", "<hr>")] {
+            let text = format!("# Guide\n\n{html}\n{b}\nUSERTEXT\n{e}\n");
+            assert_eq!(
+                workflow_block_state(&text).unwrap(),
+                WorkflowBlock::Outdated,
+                "{label}: a managed block after a void tag should stay live"
+            );
+            let next = with_workflow_block(&text).unwrap().unwrap();
+            assert_eq!(
+                next.matches(b).count(),
+                1,
+                "{label}: init should replace the live block, not append a second copy"
+            );
+            assert!(
+                !next.contains("USERTEXT"),
+                "{label}: the outdated live body should be replaced"
+            );
+        }
+    }
+
+    #[test]
+    fn catching_an_unclosed_inner_tag_does_not_hide_a_marker_after_the_outer_closer() {
+        let b = WORKFLOW_BLOCK_BEGIN;
+        let e = WORKFLOW_BLOCK_END;
+        let text = format!("# Guide\n\n<div>\n<span>\nnote\n</div>\n{b}\nUSERTEXT\n{e}\n");
+        assert_eq!(
+            workflow_block_state(&text).unwrap(),
+            WorkflowBlock::Outdated,
+            "a managed block after the outer closer should stay live when an inner tag is left open"
+        );
+        let next = with_workflow_block(&text).unwrap().unwrap();
+        assert_eq!(
+            next.matches(b).count(),
+            1,
+            "init should replace the live block, not append a second copy"
+        );
+        assert!(
+            !next.contains("USERTEXT"),
+            "the outdated live body should be replaced"
+        );
+    }
+
+    #[test]
+    fn catching_a_mismatched_html_closer_does_not_make_example_markers_live() {
+        let b = WORKFLOW_BLOCK_BEGIN;
+        let e = WORKFLOW_BLOCK_END;
+        let text = format!("# Guide\n\n<div>\n{b}\nUSERTEXT\n{e}\n</span>\n");
+        assert_eq!(
+            workflow_block_state(&text).unwrap(),
+            WorkflowBlock::Missing { legacy: false },
+            "example markers inside an unclosed element must not go live after a mismatched closer"
+        );
+        let next = with_workflow_block(&text).unwrap().unwrap();
+        assert!(
+            next.contains("USERTEXT"),
+            "example body inside the unclosed element must be kept"
+        );
+        assert_eq!(
+            next.matches(b).count(),
+            2,
+            "init should append a live block and leave the example markers as they are"
+        );
+    }
+
+    #[test]
+    fn catching_markers_in_a_list_item_are_not_live() {
+        let b = WORKFLOW_BLOCK_BEGIN;
+        let e = WORKFLOW_BLOCK_END;
+        let text = format!("# Guide\n\n- example\n  {b}\n  USERTEXT\n  {e}\n");
+        assert_eq!(
+            workflow_block_state(&text).unwrap(),
+            WorkflowBlock::Missing { legacy: false },
+            "markers inside a list item must not be treated as the managed block"
+        );
+        let next = with_workflow_block(&text).unwrap().unwrap();
+        assert!(
+            next.contains("USERTEXT"),
+            "example body inside the list item must be kept"
+        );
+        assert_eq!(
+            next.matches(b).count(),
+            2,
+            "init should append a live block and leave the list item markers as they are"
+        );
+    }
+
+    #[test]
+    fn catching_markers_in_a_blockquote_are_not_live() {
+        let b = WORKFLOW_BLOCK_BEGIN;
+        let e = WORKFLOW_BLOCK_END;
+        let text = format!("# Guide\n\n> {b}\n> USERTEXT\n> {e}\n");
+        assert_eq!(
+            workflow_block_state(&text).unwrap(),
+            WorkflowBlock::Missing { legacy: false },
+            "markers inside a blockquote must not be treated as the managed block"
+        );
+        let next = with_workflow_block(&text).unwrap().unwrap();
+        assert!(
+            next.contains("USERTEXT"),
+            "example body inside the blockquote must be kept"
+        );
+        assert_eq!(
+            next.matches(b).count(),
+            2,
+            "init should append a live block and leave the quoted markers as they are"
+        );
+    }
+
+    #[test]
+    fn catching_trailing_text_on_a_marker_line_is_not_live() {
+        let b = WORKFLOW_BLOCK_BEGIN;
+        let e = WORKFLOW_BLOCK_END;
+        let both = format!("# Guide\n\n{b} leftover\nUSERTEXT\n{e} leftover\n");
+        assert_eq!(
+            workflow_block_state(&both).unwrap(),
+            WorkflowBlock::Missing { legacy: false },
+            "trailing text on both marker lines must leave the markers not live"
+        );
+        let next = with_workflow_block(&both).unwrap().unwrap();
+        assert!(
+            next.contains("USERTEXT"),
+            "example body after a non-live begin must be kept"
+        );
+        assert!(next.contains("leftover"));
+        assert_eq!(
+            next.matches(b).count(),
+            2,
+            "init should append a live block and leave the annotated markers as they are"
+        );
+
+        let unpaired = format!("# Guide\n\n{b} leftover\nUSERTEXT\n{e}\n");
+        assert!(
+            with_workflow_block(&unpaired).is_err(),
+            "a live end after a non-live begin with trailing text must fail closed"
+        );
+    }
+
+    #[test]
+    fn catching_a_void_img_input_or_meta_leaves_the_next_marker_live() {
+        let b = WORKFLOW_BLOCK_BEGIN;
+        let e = WORKFLOW_BLOCK_END;
+        for (label, html) in [
+            ("img", "<img src=\"x.png\">"),
+            ("input", "<input type=\"text\">"),
+            ("meta", "<meta charset=\"utf-8\">"),
+        ] {
+            let text = format!("# Guide\n\n{html}\n{b}\nUSERTEXT\n{e}\n");
+            assert_eq!(
+                workflow_block_state(&text).unwrap(),
+                WorkflowBlock::Outdated,
+                "{label}: a managed block after a void tag should stay live"
+            );
+            let next = with_workflow_block(&text).unwrap().unwrap();
+            assert_eq!(
+                next.matches(b).count(),
+                1,
+                "{label}: init should replace the live block, not append a second copy"
+            );
+            assert!(
+                !next.contains("USERTEXT"),
+                "{label}: the outdated live body should be replaced"
+            );
+        }
+    }
+
+    #[test]
+    fn catching_a_tab_before_the_begin_marker_stays_unpaired() {
+        let text = format!("# Guide\n\n\t{WORKFLOW_BLOCK_BEGIN}\n{WORKFLOW_BLOCK_END}\n");
+        assert!(
+            with_workflow_block(&text).is_err(),
+            "a tab-indented begin must leave a following live end unpaired"
         );
     }
 }

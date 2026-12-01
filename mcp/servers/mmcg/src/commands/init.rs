@@ -57,13 +57,18 @@ fn with_backup_ignore_patterns(existing: &str) -> Option<String> {
     if missing.is_empty() {
         return None;
     }
+    let eol = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut text = existing.to_string();
     if !text.ends_with('\n') {
-        text.push('\n');
+        text.push_str(eol);
     }
     for pattern in missing {
         text.push_str(pattern);
-        text.push('\n');
+        text.push_str(eol);
     }
     Some(text)
 }
@@ -1171,6 +1176,49 @@ mod tests {
             !text.contains("*\n!.gitignore"),
             "must not clobber the team file"
         );
+    }
+
+    #[test]
+    fn init_appends_backup_ignore_patterns_with_a_crlf_team_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let gitignore = dir.path().join(".mastermind/.gitignore");
+        fs::create_dir_all(gitignore.parent().unwrap()).unwrap();
+        fs::write(&gitignore, "# team rules\r\n!tasks/\r\n").unwrap();
+
+        scaffold(
+            dir.path(),
+            InitOpts {
+                index_path: None,
+                force: false,
+                index: false,
+                claude: false,
+                instruction_files: Vec::new(),
+                seed_style: false,
+            },
+        )
+        .unwrap();
+
+        let text = fs::read_to_string(&gitignore).unwrap();
+        assert!(text.starts_with("# team rules\r\n!tasks/\r\n"), "{text:?}");
+        assert!(text.contains("*.mastermind-backup\r\n"), "{text:?}");
+        assert!(text.contains("*.mastermind-backup.latest\r\n"), "{text:?}");
+        assert!(
+            !text.replace("\r\n", "").contains('\n'),
+            "must not introduce LF-only line endings: {text:?}"
+        );
+        scaffold(
+            dir.path(),
+            InitOpts {
+                index_path: None,
+                force: false,
+                index: false,
+                claude: false,
+                instruction_files: Vec::new(),
+                seed_style: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&gitignore).unwrap(), text);
     }
 
     #[test]

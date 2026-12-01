@@ -297,6 +297,35 @@ fn workflow_init_adds_and_refreshes_a_managed_block_in_client_instructions() {
 }
 
 #[test]
+fn default_init_text_names_the_backup_copies_that_were_kept() {
+    let f = Fixture::new();
+    f.client("claude");
+    fs::write(f.root.join("CLAUDE.md"), "user-owned instructions\n").unwrap();
+    let init = || f.run(&["init", "--client", "claude", "--workflow", "on", "--json"]);
+    init();
+    let claude = fs::read_to_string(f.root.join("CLAUDE.md")).unwrap();
+    let stale = claude.replace("Use the lightest mode", "Use an old mode");
+    fs::write(f.root.join("CLAUDE.md"), &stale).unwrap();
+    init();
+    let forced = f.run(&["init", "--client", "claude", "--workflow", "on", "--force"]);
+    // The cargo-built binary has no npm workflow bundle, so the global
+    // workflow step can fail after the project scaffold has already run.
+    let stdout = String::from_utf8_lossy(&forced.stdout);
+    assert!(
+        stdout.contains("(oldest)") && stdout.contains("(latest)"),
+        "default text should name both copies: {forced:?}"
+    );
+    assert!(
+        stdout.contains("CLAUDE.md.mastermind-backup"),
+        "default text should name the backup path: {forced:?}"
+    );
+    assert!(
+        !stdout.trim_start().starts_with('{'),
+        "this is the default text path, not --json: {forced:?}"
+    );
+}
+
+#[test]
 fn workflow_init_replaces_an_unmarked_section_from_an_older_release_and_says_so() {
     let f = Fixture::new();
     f.client("claude");

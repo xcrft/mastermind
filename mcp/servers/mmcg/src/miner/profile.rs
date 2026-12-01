@@ -4839,11 +4839,32 @@ diff --git a/app/bar.ts b/app/bar.ts
     fn completed_deep_capture_cleans_descendant_holding_pipes_open() {
         #[cfg(unix)]
         {
+            use std::os::unix::io::AsRawFd;
+
             let root = tempfile::tempdir().unwrap();
             let script = root.path().join("claude");
+            // Identify the descendant by a lock it holds, not by a recycled
+            // PID. After capture kills the group, a numeric `ps -p` can
+            // match a new process under the full parallel suite.
             crate::test_executable::write_executable(
                 &script,
-                "#!/bin/sh\nsleep 30 &\necho $!\nprintf '## Design patterns & tendencies (interpreted)\\n\\n- bounded\\n'\nexit 0\n",
+                concat!(
+                    "#!/usr/bin/env python3\n",
+                    "import fcntl, os, signal, sys\n",
+                    "pid = os.fork()\n",
+                    "if pid == 0:\n",
+                    "    held = open('held', 'w')\n",
+                    "    fcntl.flock(held.fileno(), fcntl.LOCK_EX)\n",
+                    "    open('ready', 'w').close()\n",
+                    "    signal.pause()\n",
+                    "    raise SystemExit(0)\n",
+                    "while not os.path.exists('ready'):\n",
+                    "    pass\n",
+                    "sys.stdout.write('%d\\n' % pid)\n",
+                    "sys.stdout.write('#' * 2 + ' Design patterns & tendencies (interpreted)\\n\\n- bounded\\n')\n",
+                    "sys.stdout.flush()\n",
+                    "raise SystemExit(0)\n",
+                ),
             );
 
             let started = Instant::now();
@@ -4855,21 +4876,19 @@ diff --git a/app/bar.ts b/app/bar.ts
             )
             .unwrap();
             let mut lines = output.lines();
-            let pid: u32 = lines.next().unwrap().parse().unwrap();
+            let pid: i32 = lines.next().unwrap().parse().unwrap();
             assert!(lines.any(|line| line == "- bounded"));
-            // Test group cleanup, not sub-second process startup under the
-            // full parallel suite. Waiting for the descendant still fails.
             assert!(started.elapsed() < Duration::from_secs(5));
-            let check = Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .unwrap();
-            assert!(
-                !check.status.success()
-                    || String::from_utf8_lossy(&check.stdout)
-                        .trim()
-                        .starts_with('Z')
-            );
+            let held = std::fs::File::open(root.path().join("held")).unwrap();
+            let got_lock =
+                unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
+            if !got_lock {
+                // SAFETY: the fixture's descendant, retained for failed-test cleanup.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            assert!(got_lock, "capture left its descendant running");
         }
     }
 

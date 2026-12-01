@@ -162,20 +162,55 @@ fn copy_index(src: &std::path::Path, dest: &std::path::Path) {
 }
 
 fn compact_index(db: &std::path::Path) {
-    let py = db.parent().unwrap().join("compact_index.py");
+    rewrite_index_without_sidecars(db, false);
+}
+
+fn sidecar(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut path = db.as_os_str().to_os_string();
+    path.push(suffix);
+    std::path::PathBuf::from(path)
+}
+
+/// Rebuild `db` as a sidecar-free DELETE-mode file by vacuuming a private
+/// copy. The original path is never opened, so this cannot leave `-wal` or
+/// `-shm` beside it, including when the source is still in WAL mode.
+fn rewrite_index_without_sidecars(db: &std::path::Path, drop_root: bool) {
+    let py = db.parent().unwrap().join("rewrite_index.py");
     std::fs::write(
         &py,
         r#"
-import sqlite3, sys
-c = sqlite3.connect(sys.argv[1])
-c.execute("PRAGMA journal_mode=DELETE")
-c.commit()
-c.close()
+import os, shutil, sqlite3, sys, tempfile
+
+src = sys.argv[1]
+drop_root = sys.argv[2] == "drop-root"
+work = tempfile.mkdtemp(prefix="rewrite-index-")
+name = os.path.basename(src)
+copy = os.path.join(work, name)
+shutil.copyfile(src, copy)
+wal = src + "-wal"
+if os.path.isfile(wal):
+    shutil.copyfile(wal, copy + "-wal")
+vacuumed = os.path.join(work, name + ".vacuum")
+connection = sqlite3.connect(copy)
+connection.execute("VACUUM INTO '{0}'".format(vacuumed.replace("'", "''")))
+connection.close()
+if drop_root:
+    cleaned = sqlite3.connect(vacuumed)
+    cleaned.execute("DELETE FROM meta WHERE key = 'index_root'")
+    cleaned.commit()
+    cleaned.close()
+os.replace(vacuumed, src)
+for suffix in ("-wal", "-shm", "-journal"):
+    sidecar = src + suffix
+    if os.path.lexists(sidecar):
+        os.remove(sidecar)
+shutil.rmtree(work)
 "#,
     )
     .unwrap();
+    let mode = if drop_root { "drop-root" } else { "keep-root" };
     let out = Command::new("python3")
-        .args([py.to_str().unwrap(), db.to_str().unwrap()])
+        .args([py.to_str().unwrap(), db.to_str().unwrap(), mode])
         .output()
         .unwrap();
     assert!(
@@ -184,32 +219,14 @@ c.close()
         String::from_utf8_lossy(&out.stderr)
     );
     let _ = std::fs::remove_file(py);
+    assert!(
+        !sidecar(db, "-wal").exists() && !sidecar(db, "-shm").exists(),
+        "rewrite must not leave journal sidecars beside the leftover"
+    );
 }
 
 fn drop_index_root(db: &std::path::Path) {
-    let py = db.parent().unwrap().join("drop_root.py");
-    std::fs::write(
-        &py,
-        r#"
-import sqlite3, sys
-c = sqlite3.connect(sys.argv[1])
-c.execute("PRAGMA journal_mode=DELETE")
-c.execute("DELETE FROM meta WHERE key = 'index_root'")
-c.commit()
-c.close()
-"#,
-    )
-    .unwrap();
-    let drop = Command::new("python3")
-        .args([py.to_str().unwrap(), db.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        drop.status.success(),
-        "{}",
-        String::from_utf8_lossy(&drop.stderr)
-    );
-    let _ = std::fs::remove_file(py);
+    rewrite_index_without_sidecars(db, true);
 }
 
 fn output_text(output: &std::process::Output) -> String {

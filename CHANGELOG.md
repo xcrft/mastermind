@@ -224,6 +224,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `doctor` and `engram` are not in that gate: they still run outside a Git
   work tree. `doctor` reports leftover or index problems in its checks, rather
   than aborting with `not_a_repository` before writing a report.
+- Inspecting a leftover still in WAL mode no longer creates `-shm` beside it
+  when the `-wal` sidecar is missing, or when only `-wal` is present. A plain
+  read-only open writes that sidecar in a writable folder. The file is
+  inspected from a private copy instead, and the leftover bytes stay as they
+  are.
 - Claiming an empty leftover now compares it with the schema a fresh index
   builds in memory. A table a fresh index does not have counts as data even
   when it is empty, with or without an index on it. A column a fresh index

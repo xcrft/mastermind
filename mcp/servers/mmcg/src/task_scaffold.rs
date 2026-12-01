@@ -214,7 +214,7 @@ fn create_backup(
             })
         }
         PublishedPath::ValidRegular => match inspect_published_path(root, &latest)? {
-            PublishedPath::Missing | PublishedPath::ValidRegular | PublishedPath::EmptyRegular => {
+            PublishedPath::Missing | PublishedPath::ValidRegular => {
                 write_atomic_regular_file_expected_with_capability(
                     root,
                     &latest,
@@ -228,6 +228,10 @@ fn create_backup(
                     latest: Some(latest),
                 })
             }
+            PublishedPath::EmptyRegular => Err(unusable_backup_error(format!(
+                "refusing to use {} as a backup: it is empty or incomplete",
+                latest.display()
+            ))),
             PublishedPath::Unusable(message) => Err(unusable_backup_error(message)),
         },
         PublishedPath::EmptyRegular => Err(unusable_backup_error(format!(
@@ -838,6 +842,49 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "project\n");
         assert_eq!(std::fs::read_to_string(&oldest).unwrap(), "");
+    }
+
+    #[test]
+    fn an_empty_or_incomplete_latest_backup_fails_without_overwriting_the_original() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("CONTEXT.md");
+        std::fs::write(&path, "project\n").unwrap();
+        let oldest = root.path().join(".mastermind/CONTEXT.md.mastermind-backup");
+        let latest = root
+            .path()
+            .join(".mastermind/CONTEXT.md.mastermind-backup.latest");
+        std::fs::create_dir_all(oldest.parent().unwrap()).unwrap();
+        std::fs::write(&oldest, "first\n").unwrap();
+        std::fs::write(&latest, "").unwrap();
+        let error = write_project_file(root.path(), &path, "replacement\n", true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("empty or incomplete"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "project\n");
+        assert_eq!(std::fs::read_to_string(&oldest).unwrap(), "first\n");
+        assert_eq!(std::fs::read_to_string(&latest).unwrap(), "");
+    }
+
+    #[test]
+    fn a_hard_link_at_the_oldest_path_is_kept_and_its_target_is_not_rewritten() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("CONTEXT.md");
+        std::fs::write(&path, "project\n").unwrap();
+        let target = root.path().join("outside-oldest.txt");
+        std::fs::write(&target, "linked oldest\n").unwrap();
+        std::fs::create_dir_all(root.path().join(".mastermind")).unwrap();
+        let oldest = root.path().join(".mastermind/CONTEXT.md.mastermind-backup");
+        std::fs::hard_link(&target, &oldest).unwrap();
+        write_project_file(root.path(), &path, "replacement\n", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&oldest).unwrap(), "linked oldest\n");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "linked oldest\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "replacement\n");
+        let latest = root
+            .path()
+            .join(".mastermind/CONTEXT.md.mastermind-backup.latest");
+        assert_eq!(std::fs::read_to_string(latest).unwrap(), "project\n");
     }
 
     #[test]

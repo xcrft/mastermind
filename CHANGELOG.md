@@ -148,6 +148,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Updated `sha2` from the yanked 0.11.2 release to 0.11.3.
 - `just test-linux` builds outside temporary directories, so the launcher
   trust tests exercise installed paths instead of refusing their own fixtures.
 - `mastermind doctor` now audits the source workflow layout and the installed

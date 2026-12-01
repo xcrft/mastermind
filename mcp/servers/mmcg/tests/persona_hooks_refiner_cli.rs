@@ -10,7 +10,15 @@ use std::io::{Seek, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+// These fixtures launch native hooks with a fixed delivery deadline. Other
+// scenarios must not consume that budget through competing process startups.
+fn native_scenario() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 const LITERAL_ARG: &str = "--fixture=keep $HOME 'quotes' `literal`";
 const PROCESSOR: &str = r#"import json
@@ -75,6 +83,7 @@ print(json.dumps(response, ensure_ascii=False))
 
 #[test]
 fn profile_uses_only_the_explicit_continuation_scope_and_stays_separate_from_refinement() {
+    let _scenario = native_scenario();
     for client in ["claude", "codex"] {
         let f = Fixture::new("activation");
         f.setup(client, "8");
@@ -197,6 +206,7 @@ fn profile_uses_only_the_explicit_continuation_scope_and_stays_separate_from_ref
 
 #[test]
 fn bound_intake_survives_tool_events_and_routes_only_its_session() {
+    let _scenario = native_scenario();
     let f = Fixture::new("activation");
     f.setup("claude", "8");
     f.start("claude", "bound");
@@ -302,6 +312,7 @@ fn bound_intake_survives_tool_events_and_routes_only_its_session() {
 
 #[test]
 fn refiner_exposure_is_event_scoped_and_recovery_cannot_erase_it() {
+    let _scenario = native_scenario();
     let f = Fixture::new("ordinary");
     f.setup("codex", "8");
     f.start("codex", "influence");
@@ -367,6 +378,7 @@ fn refiner_exposure_is_event_scoped_and_recovery_cannot_erase_it() {
 
 #[test]
 fn marker_loss_or_a_conflicting_event_blocks_the_first_preflight() {
+    let _scenario = native_scenario();
     let f = Fixture::new("activation");
     f.setup("codex", "8");
     f.start("codex", "source");
@@ -412,6 +424,7 @@ struct Fixture {
 
 #[test]
 fn binding_rejects_ordinary_stale_and_cross_project_sources() {
+    let _scenario = native_scenario();
     let f = Fixture::new("ordinary");
     f.setup("codex", "8");
     f.start("codex", "admission");
@@ -454,6 +467,7 @@ fn binding_rejects_ordinary_stale_and_cross_project_sources() {
 
 #[test]
 fn prepared_handoff_blocks_run_and_allows_exact_cas_recovery() {
+    let _scenario = native_scenario();
     let f = Fixture::new("activation");
     f.setup("codex", "8");
     f.start("codex", "before-crash");
@@ -538,6 +552,7 @@ fn prepared_handoff_blocks_run_and_allows_exact_cas_recovery() {
 
 #[test]
 fn missing_intake_marker_exact_recovery_requires_latest_cas_without_changing_session() {
+    let _scenario = native_scenario();
     let f = Fixture::new("activation");
     f.setup("codex", "8");
     f.start("codex", "missing-marker");
@@ -644,6 +659,7 @@ fn missing_intake_marker_exact_recovery_requires_latest_cas_without_changing_ses
 
 #[test]
 fn missing_intake_marker_replacement_requires_cas_and_rejects_superseded_intakes() {
+    let _scenario = native_scenario();
     let f = Fixture::new("activation");
     f.setup("claude", "8");
     f.start("claude", "replace-marker");
@@ -773,6 +789,7 @@ fn missing_intake_marker_replacement_requires_cas_and_rejects_superseded_intakes
 
 #[test]
 fn a_changed_active_spec_withholds_an_inflight_continuation() {
+    let _scenario = native_scenario();
     let f = Fixture::new("activation");
     f.setup("claude", "8");
     f.start("claude", "binding");
@@ -1146,6 +1163,7 @@ fn wait_for(path: &Path) {
 
 #[test]
 fn setup_budgets_both_clients_preserves_refiner_and_disable_keeps_capture() {
+    let _scenario = native_scenario();
     for client in ["codex", "claude"] {
         let f = Fixture::new("ordinary");
         for timeout in ["0", "21"] {
@@ -1223,6 +1241,7 @@ fn setup_budgets_both_clients_preserves_refiner_and_disable_keeps_capture() {
 
 #[test]
 fn ordinary_unicode_prompt_is_durably_preserved_and_only_advisory_context_is_offered() {
+    let _scenario = native_scenario();
     let original =
         "  Привет, Алина 👩‍💻.\nCompare café and cafe\u{301}.\tKeep $HOME; 'quotes' literal.  ";
     for client in ["codex", "claude"] {
@@ -1283,6 +1302,7 @@ fn ordinary_unicode_prompt_is_durably_preserved_and_only_advisory_context_is_off
 
 #[test]
 fn fixture_classifications_route_activation_to_planning_and_uncertainty_to_questions() {
+    let _scenario = native_scenario();
     // The fake supplies the intent label. These examples test transport and
     // routing, not whether any model understands English or Russian correctly.
     for (original, mode, route) in [
@@ -1326,6 +1346,7 @@ fn fixture_classifications_route_activation_to_planning_and_uncertainty_to_quest
 
 #[test]
 fn malformed_binding_and_timeout_failures_preserve_original_without_workflow_handoff() {
+    let _scenario = native_scenario();
     let original = "Keep this exact request unchanged if refinement fails: café, пример.";
     for mode in [
         "invalid_json",
@@ -1360,6 +1381,7 @@ fn malformed_binding_and_timeout_failures_preserve_original_without_workflow_han
 
 #[test]
 fn replay_closed_turn_and_conflicting_native_identity_never_repeat_the_processor() {
+    let _scenario = native_scenario();
     let f = Fixture::new("activation");
     f.setup("codex", "8");
     f.start("codex", "replay");
@@ -1392,6 +1414,7 @@ fn replay_closed_turn_and_conflicting_native_identity_never_repeat_the_processor
 
 #[test]
 fn incomplete_closed_and_automated_sessions_skip_processing_and_generated_guards_skip_capture() {
+    let _scenario = native_scenario();
     for mode in ["missing_start", "ended_session", "automated"] {
         let f = Fixture::new("activation");
         f.setup("codex", "8");
@@ -1445,6 +1468,7 @@ fn incomplete_closed_and_automated_sessions_skip_processing_and_generated_guards
 
 #[test]
 fn revocation_or_a_new_prompt_withholds_a_blocked_processors_old_result() {
+    let _scenario = native_scenario();
     for invalidation in ["revoke", "new_prompt"] {
         let f = Fixture::new("blocked");
         f.setup("codex", "20");
@@ -1483,6 +1507,7 @@ fn revocation_or_a_new_prompt_withholds_a_blocked_processors_old_result() {
 
 #[test]
 fn forgetting_an_episode_removes_its_durable_intake_and_raw_prompt() {
+    let _scenario = native_scenario();
     let f = Fixture::new("ordinary");
     f.setup("codex", "8");
     f.start("codex", "forget");
@@ -1516,6 +1541,7 @@ fn forgetting_an_episode_removes_its_durable_intake_and_raw_prompt() {
 
 #[test]
 fn durable_capture_fences_block_refinement_before_processing_and_before_publication() {
+    let _scenario = native_scenario();
     let f = Fixture::new("ordinary");
     f.setup("codex", "8");
     f.start("codex", "prior-fence");
@@ -1571,6 +1597,7 @@ fn durable_capture_fences_block_refinement_before_processing_and_before_publicat
 
 #[test]
 fn disabling_refiner_revokes_processing_even_when_native_configuration_is_malformed() {
+    let _scenario = native_scenario();
     let f = Fixture::new("activation");
     f.setup("codex", "8");
     let broken = b"{invalid native config";
@@ -1610,6 +1637,7 @@ fn disabling_refiner_revokes_processing_even_when_native_configuration_is_malfor
 
 #[test]
 fn another_sessions_delivery_in_flight_does_not_degrade_this_prompt() {
+    let _scenario = native_scenario();
     let f = Fixture::new("activation");
     f.setup("codex", "8");
     f.start("codex", "first");

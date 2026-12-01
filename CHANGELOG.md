@@ -134,6 +134,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The eval harnesses now refuse JSON nested deeper than 512 levels before they
+  parse it. They used to rely on the interpreter's recursion guard, and from
+  Python 3.14 that guard follows the real C stack, so a 10,000-level trace
+  event was accepted on 3.14 and newer but refused on 3.13 and older.
 - An acknowledged function removal no longer turns Broken with
   `baseline_parse_failed` because of an unrelated file. A `Pre-edit Snapshot`
   bullet with no matching `touches[].symbols` entry, as with `scope: file` or

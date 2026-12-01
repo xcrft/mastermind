@@ -205,10 +205,39 @@ fn active_native_lease_survives_pruning_and_process_exit_releases_it() {
     });
     active.kill().unwrap();
     active.wait().unwrap();
+    drop(active);
     result.unwrap();
+    let executable = Path::new(first["executable"].as_str().unwrap());
+    // Windows can release file locks after the terminated process becomes signaled.
+    let lease = fs::File::open(executable.parent().unwrap().join(".lease")).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match lease.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "terminated process retained its runtime lease"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("runtime lease probe failed: {error}"),
+        }
+    }
+    lease.unlock().unwrap();
+    drop(lease);
     f.version("5.1.5");
-    f.prepare("5.1.5");
-    assert!(!Path::new(first["executable"].as_str().unwrap()).exists());
+    let prepared = f.prepare_output("5.1.5");
+    assert!(
+        prepared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
+    assert!(
+        !executable.exists(),
+        "inactive entry remained after observed lease release; helper stderr: {}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
 }
 
 #[test]

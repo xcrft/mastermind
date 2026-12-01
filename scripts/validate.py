@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import sys
 from dataclasses import dataclass
@@ -2778,6 +2779,93 @@ def validate_rust_toolchain_source() -> list[Issue]:
     return issues
 
 
+
+# Paths build.rs reads relative to CARGO_MANIFEST_DIR, typically via
+# `manifest_dir.join("...")`. Docker must copy at least one of those trees to
+# the matching destination under WORKDIR, or the build script panics.
+CARGO_MANIFEST_DIR_JOIN_RE = re.compile(
+    r"""manifest_dir\.join\(\s*["']([^"']+)["']\s*\)"""
+)
+MMCG_MANIFEST_DIR = "mcp/servers/mmcg"
+
+
+def cargo_manifest_join_paths(build_rs_text: str) -> list[str]:
+    """Return the relative paths `build.rs` joins onto CARGO_MANIFEST_DIR."""
+    return CARGO_MANIFEST_DIR_JOIN_RE.findall(build_rs_text)
+
+
+def repo_path_from_manifest_join(relative: str) -> str:
+    """Normalise a CARGO_MANIFEST_DIR join to a repo-root-relative POSIX path."""
+    return posixpath.normpath(posixpath.join(MMCG_MANIFEST_DIR, relative))
+
+
+def builder_stage_copy_paths(docker_text: str) -> list[tuple[list[str], str]]:
+    """Return (sources, dest) for COPY instructions in the first Docker stage."""
+    copies: list[tuple[list[str], str]] = []
+    stages = 0
+    for line in docker_text.splitlines():
+        if re.match(r"^[ \t]*from\b", line, flags=re.IGNORECASE):
+            stages += 1
+            if stages > 1:
+                break
+            continue
+        match = re.match(r"^[ \t]*COPY\b(.*)$", line, flags=re.IGNORECASE)
+        if match is None:
+            continue
+        tokens = match.group(1).split()
+        while tokens and tokens[0].startswith("--"):
+            tokens.pop(0)
+        if len(tokens) < 2:
+            continue
+        dest = posixpath.normpath(tokens[-1].lstrip("./") or ".")
+        sources = [posixpath.normpath(token.lstrip("./") or ".") for token in tokens[:-1]]
+        copies.append((sources, dest))
+    return copies
+
+
+def docker_copy_covers_repo_path(sources: list[str], dest: str, repo_path: str) -> bool:
+    """True when a COPY plants `repo_path` at the same path under WORKDIR."""
+
+    def is_prefix(prefix: str, path: str) -> bool:
+        return prefix in {".", path} or path.startswith(prefix + "/")
+
+    if not is_prefix(dest, repo_path):
+        return False
+    return any(is_prefix(source, repo_path) for source in sources)
+
+
+def dockerfile_covers_build_rs_path(docker_text: str, repo_path: str) -> bool:
+    return any(
+        docker_copy_covers_repo_path(sources, dest, repo_path)
+        for sources, dest in builder_stage_copy_paths(docker_text)
+    )
+
+
+def issues_for_dockerfile_build_rs_paths(
+    docker_path: Path,
+    docker_text: str,
+    build_rs_text: str,
+) -> list[Issue]:
+    """Fail when the Dockerfile copies none of the trees `build.rs` reads."""
+    candidates = [
+        repo_path_from_manifest_join(relative)
+        for relative in cargo_manifest_join_paths(build_rs_text)
+    ]
+    if not candidates:
+        return [Issue(
+            docker_path,
+            "error",
+            "mcp/servers/mmcg/build.rs must join CARGO_MANIFEST_DIR onto the bundled agent trees",
+        )]
+    if any(dockerfile_covers_build_rs_path(docker_text, path) for path in candidates):
+        return []
+    return [Issue(
+        docker_path,
+        "error",
+        "Docker Action must copy a path that mcp/servers/mmcg/build.rs reads for bundled workflow agents",
+    )]
+
+
 def validate_audit_action_security() -> list[Issue]:
     issues: list[Issue] = []
     parsed: dict[str, dict] = {}
@@ -2900,6 +2988,12 @@ def validate_audit_action_security() -> list[Issue]:
             issues.append(Issue(docker_path, "error", "Docker runtime must prove Git exists and provide a private HOME"))
         if re.search(r"\b(?:apt|apk|yum|dnf)(?:-get)?\b", docker_text):
             issues.append(Issue(docker_path, "error", "Docker Action must not perform an unpinned package install"))
+        try:
+            build_rs_text = (REPO_ROOT / "mcp/servers/mmcg/build.rs").read_text(encoding="utf-8")
+        except OSError as error:
+            issues.append(Issue(docker_path, "error", f"cannot read mcp/servers/mmcg/build.rs: {error}"))
+        else:
+            issues.extend(issues_for_dockerfile_build_rs_paths(docker_path, docker_text, build_rs_text))
 
     entrypoint_path = REPO_ROOT / "scripts/audit-action-entrypoint.sh"
     try:

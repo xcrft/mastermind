@@ -134,6 +134,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The audit Action Docker image now copies `mcp/servers/mmcg/embedded`, so
+  `build.rs` can find the bundled workflow agents when the repo
+  `agents/subagents` tree is not in the image. Without that copy the image
+  build panicked with `bundled workflow agents were not found`, and Validate
+  artifacts failed. `validate.py` now derives the required paths from the
+  `manifest_dir.join` calls in `build.rs` and fails when the Dockerfile
+  copies none of them.
 - An acknowledged function removal no longer turns Broken with
   `baseline_parse_failed` because of an unrelated file. A `Pre-edit Snapshot`
   bullet with no matching `touches[].symbols` entry, as with `scope: file` or

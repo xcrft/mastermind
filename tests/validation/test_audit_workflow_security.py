@@ -721,6 +721,63 @@ class RepositoryDeliveryContractTests(unittest.TestCase):
             "COPY mcp/servers/mmcg/assets ./mcp/servers/mmcg/assets", dockerfile
         )
 
+    def test_docker_action_copies_a_path_build_rs_reads_for_bundled_agents(self):
+        dockerfile = (ROOT / "Dockerfile.audit-action").read_text(encoding="utf-8")
+        build_rs = (ROOT / "mcp/servers/mmcg/build.rs").read_text(encoding="utf-8")
+        docker_path = ROOT / "Dockerfile.audit-action"
+        self.assertEqual(
+            validator.issues_for_dockerfile_build_rs_paths(docker_path, dockerfile, build_rs),
+            [],
+        )
+        # Drop every COPY that covers a tree build.rs joins onto CARGO_MANIFEST_DIR.
+        stripped_lines = []
+        for line in dockerfile.splitlines():
+            match = re.match(r"^[ \t]*COPY\b(.*)$", line, flags=re.IGNORECASE)
+            if match is None:
+                stripped_lines.append(line)
+                continue
+            tokens = match.group(1).split()
+            while tokens and tokens[0].startswith("--"):
+                tokens.pop(0)
+            if len(tokens) >= 2:
+                dest = tokens[-1]
+                sources = tokens[:-1]
+                covers = any(
+                    validator.docker_copy_covers_repo_path(
+                        [src.lstrip("./") or "." for src in sources],
+                        dest.lstrip("./") or ".",
+                        validator.repo_path_from_manifest_join(relative),
+                    )
+                    for relative in validator.cargo_manifest_join_paths(build_rs)
+                )
+                if covers:
+                    continue
+            stripped_lines.append(line)
+        mutated = "\n".join(stripped_lines) + "\n"
+        issues = validator.issues_for_dockerfile_build_rs_paths(docker_path, mutated, build_rs)
+        self.assertTrue(
+            issues,
+            "removing the COPY of every build.rs agent tree must fail validation",
+        )
+        self.assertTrue(
+            any("build.rs" in issue.msg for issue in issues),
+            issues,
+        )
+        # A Dockerfile that copies none of the joined trees must fail even if
+        # it still copies unrelated crate paths.
+        self.assertTrue(
+            validator.issues_for_dockerfile_build_rs_paths(
+                docker_path,
+                dockerfile.replace(
+                    "COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/embedded\n",
+                    "",
+                    1,
+                ),
+                build_rs,
+            )
+        )
+
+
     def test_docker_from_detector_fails_closed_on_every_stage_form(self):
         dockerfile = (ROOT / "Dockerfile.audit-action").read_text(encoding="utf-8")
         approved = validator.dockerfile_from_images(dockerfile)

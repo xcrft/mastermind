@@ -19,6 +19,7 @@ import sqlite3
 import sys
 
 from evals.shared.process import run_bounded
+from evals.shared.strict_json import strict_json
 
 
 def digest(value: bytes) -> str:
@@ -99,17 +100,19 @@ def view(binary: Path, repo: Path, home: Path) -> dict:
     ]
     output = run([str(binary), "serve"], repo, home,
                  b"\n".join(encoded(r) for r in requests) + b"\n")
-    response = next(json.loads(line) for line in output.splitlines()
-                    if json.loads(line).get("id") == 1)
+    response = next((message for message in map(strict_json, output.splitlines())
+                     if isinstance(message, dict) and message.get("id") == 1), None)
+    if response is None:
+        raise ValueError("profile MCP request got no response")
     if "error" in response or response["result"].get("isError"):
         raise ValueError("profile MCP request failed")
-    return json.loads(response["result"]["content"][0]["text"])
+    return strict_json(response["result"]["content"][0]["text"])
 
 
 def corpus(source: Path, output: Path, home: Path, anchor: str,
            frozen_manifest: Path | None = None) -> tuple[Path, list[dict], dict]:
     if frozen_manifest:
-        frozen = json.loads(frozen_manifest.read_text())
+        frozen = strict_json(frozen_manifest.read_bytes())
         if frozen["source"] != str(source):
             raise ValueError("frozen manifest belongs to a different source")
         refs, head, anchor_sha = frozen["refs"], frozen["head"], frozen["anchor"]

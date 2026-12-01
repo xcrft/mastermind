@@ -710,9 +710,6 @@ class RepositoryDeliveryContractTests(unittest.TestCase):
         self.assertIn(
             "COPY mcp/servers/mmcg/build.rs ./mcp/servers/mmcg/build.rs", dockerfile
         )
-        self.assertIn(
-            "COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/embedded", dockerfile
-        )
         self.assertIsNone(
             re.search(r"^USER\s+", dockerfile, flags=re.MULTILINE),
             "GitHub Docker Actions must use the default root user for GITHUB_WORKSPACE",
@@ -723,6 +720,141 @@ class RepositoryDeliveryContractTests(unittest.TestCase):
         self.assertIn(
             "COPY mcp/servers/mmcg/assets ./mcp/servers/mmcg/assets", dockerfile
         )
+
+    def test_docker_action_copies_a_path_build_rs_reads_for_bundled_agents(self):
+        dockerfile = (ROOT / "Dockerfile.audit-action").read_text(encoding="utf-8")
+        build_rs = (ROOT / "mcp/servers/mmcg/build.rs").read_text(encoding="utf-8")
+        docker_path = ROOT / "Dockerfile.audit-action"
+        self.assertEqual(
+            validator.issues_for_dockerfile_build_rs_paths(docker_path, dockerfile, build_rs),
+            [],
+        )
+        # Drop every COPY that covers a tree build.rs joins onto CARGO_MANIFEST_DIR.
+        stripped_lines = []
+        for line in dockerfile.splitlines():
+            match = re.match(r"^[ \t]*COPY\b(.*)$", line, flags=re.IGNORECASE)
+            if match is None:
+                stripped_lines.append(line)
+                continue
+            tokens = match.group(1).split()
+            while tokens and tokens[0].startswith("--"):
+                tokens.pop(0)
+            if len(tokens) >= 2:
+                dest = tokens[-1]
+                sources = tokens[:-1]
+                covers = any(
+                    validator.docker_copy_covers_repo_path(
+                        [src.lstrip("./") or "." for src in sources],
+                        dest.lstrip("./") or ".",
+                        validator.repo_path_from_manifest_join(relative),
+                    )
+                    for relative in validator.cargo_manifest_join_paths(build_rs)
+                )
+                if covers:
+                    continue
+            stripped_lines.append(line)
+        mutated = "\n".join(stripped_lines) + "\n"
+        issues = validator.issues_for_dockerfile_build_rs_paths(docker_path, mutated, build_rs)
+        self.assertTrue(
+            issues,
+            "removing the COPY of every build.rs agent tree must fail validation",
+        )
+        self.assertTrue(
+            any("build.rs" in issue.msg for issue in issues),
+            issues,
+        )
+        # A Dockerfile that copies none of the joined trees must fail even if
+        # it still copies unrelated crate paths. Drop the covering line by
+        # content, not by a single newline spelling, so a CRLF checkout cannot
+        # leave the line in place.
+        without_embed = (
+            "\n".join(
+                line
+                for line in dockerfile.splitlines()
+                if not re.match(
+                    r"^[ \t]*COPY\s+mcp/servers/mmcg/embedded\s+",
+                    line,
+                    flags=re.IGNORECASE,
+                )
+            )
+            + "\n"
+        )
+        self.assertNotEqual(without_embed, dockerfile)
+        issues_without_embed = validator.issues_for_dockerfile_build_rs_paths(
+            docker_path,
+            without_embed,
+            build_rs,
+        )
+        self.assertTrue(
+            issues_without_embed,
+            "removing only the embedded COPY must fail validation",
+        )
+
+    def _dockerfile_and_build_rs(self):
+        return (
+            (ROOT / "Dockerfile.audit-action").read_text(encoding="utf-8"),
+            (ROOT / "mcp/servers/mmcg/build.rs").read_text(encoding="utf-8"),
+            ROOT / "Dockerfile.audit-action",
+        )
+
+    def test_dockerfile_build_rs_paths_reject_wrong_source_d1(self):
+        # D1: a builder COPY to the right destination from the wrong source.
+        dockerfile, build_rs, docker_path = self._dockerfile_and_build_rs()
+        mutated = "\n".join(
+            "COPY mcp/servers/mmcg/templates ./mcp/servers/mmcg/embedded"
+            if re.match(
+                r"^[ \t]*COPY\s+mcp/servers/mmcg/embedded\s+",
+                line,
+                flags=re.IGNORECASE,
+            )
+            else line
+            for line in dockerfile.splitlines()
+        ) + "\n"
+        issues = validator.issues_for_dockerfile_build_rs_paths(docker_path, mutated, build_rs)
+        self.assertTrue(
+            issues,
+            "a COPY from the wrong source to the embed destination must fail validation",
+        )
+
+    def test_dockerfile_build_rs_paths_reject_wrong_stage_d2(self):
+        # D2: the right source and destination, but only in the runtime stage.
+        dockerfile, build_rs, docker_path = self._dockerfile_and_build_rs()
+        embed = "COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/embedded"
+        without = "\n".join(
+            line
+            for line in dockerfile.splitlines()
+            if not re.match(
+                r"^[ \t]*COPY\s+mcp/servers/mmcg/embedded\s+",
+                line,
+                flags=re.IGNORECASE,
+            )
+        )
+        mutated = without + "\n" + embed + "\n"
+        issues = validator.issues_for_dockerfile_build_rs_paths(docker_path, mutated, build_rs)
+        self.assertTrue(
+            issues,
+            "a COPY of the embed tree only in the runtime stage must fail validation",
+        )
+
+    def test_dockerfile_build_rs_paths_reject_wrong_destination_s2(self):
+        # S2: the right source, but planted at the wrong destination in the builder stage.
+        dockerfile, build_rs, docker_path = self._dockerfile_and_build_rs()
+        mutated = "\n".join(
+            "COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/templates"
+            if re.match(
+                r"^[ \t]*COPY\s+mcp/servers/mmcg/embedded\s+",
+                line,
+                flags=re.IGNORECASE,
+            )
+            else line
+            for line in dockerfile.splitlines()
+        ) + "\n"
+        issues = validator.issues_for_dockerfile_build_rs_paths(docker_path, mutated, build_rs)
+        self.assertTrue(
+            issues,
+            "a COPY of the embed tree to the wrong destination must fail validation",
+        )
+
 
     def test_docker_from_detector_fails_closed_on_every_stage_form(self):
         dockerfile = (ROOT / "Dockerfile.audit-action").read_text(encoding="utf-8")

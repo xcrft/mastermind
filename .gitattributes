@@ -3,3 +3,5 @@
 mcp/servers/mmcg/templates/*.md text eol=lf
 agents/claude-md/mastermind-context.md text eol=lf
 agents/claude-md/mastermind-workflow.md text eol=lf
+agents/subagents/*.md text eol=lf
+mcp/servers/mmcg/embedded/workflow-agents/*.md text eol=lf

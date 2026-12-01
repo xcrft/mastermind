@@ -146,10 +146,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mastermind doctor` now audits the source workflow layout and the installed
+  `.claude` tree in one run, so a source checkout no longer hides a project or
+  user install. An unmanifested `.claude` tree is audited only when it contains
+  an official bundled agent. Otherwise doctor falls through to `CLAUDE_CONFIG_DIR`
+  when that is set, or to `~/.claude`. An unchanged official agent in the
+  source tree is reported as info, not a failure, and that info line is still
+  shown when other warnings are present. When an installed agent shares a
+  bundled name but its bytes differ from this binary, the warning says it
+  differs from the official role, reinstall if you didn't edit it.
+- Agent markdown under `agents/subagents` and
+  `mcp/servers/mmcg/embedded/workflow-agents` is forced to LF in
+  `.gitattributes`. A Windows checkout with `core.autocrlf=true` used to
+  store those files as CRLF, so an official LF install no longer matched
+  the bytes in the binary and `readonly_bash_capability` was raised. A
+  checkout that already has CRLF in the index should run
+  `git add --renormalize` so the stored files become LF.
+- The audit Action Docker image now copies `mcp/servers/mmcg/embedded`, so
+  `build.rs` can find the bundled workflow agents when the repo
+  `agents/subagents` tree is not in the image. Without that copy the image
+  build panicked with `bundled workflow agents were not found`, and Validate
+  artifacts failed. `validate.py` derives the required paths from the
+  `manifest_dir.join` calls in `build.rs` and requires a builder-stage COPY
+  with both the right source and the right destination for at least one of
+  those trees.
 - The eval harnesses now refuse JSON nested deeper than 512 levels before they
   parse it. They used to rely on the interpreter's recursion guard, and from
   Python 3.14 that guard follows the real C stack, so a 10,000-level trace
   event was accepted on 3.14 and newer but refused on 3.13 and older.
+- Every JSON the evals read from outside the process now goes through the same
+  strict parser: the judge CLI stream and its reply, the behaviour runner's
+  Claude stream, case files and reports, `concept` output in the relevance
+  check, and persona replay and delivery input. They refuse duplicate keys,
+  `NaN` and nesting past 512 levels, and a deep reply is now an invalid
+  judge output instead of an uncaught `RecursionError` on Python 3.13 and
+  older.
 - An acknowledged function removal no longer turns Broken with
   `baseline_parse_failed` because of an unrelated file. A `Pre-edit Snapshot`
   bullet with no matching `touches[].symbols` entry, as with `scope: file` or
@@ -235,13 +266,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.mastermind/<relative-path>.mastermind-backup.latest` with the
   previous file, so a repeated `--force` does not lose the last edit.
   Slashes in the relative path are encoded, so two files with the same
-  basename keep separate backups. A symlink, a directory, or an empty or
-  incomplete file at a backup path, including a leftover
+  basename keep separate backups. A symlink, a directory, or an empty file
+  at a backup path, including a leftover empty
   `.mastermind-backup.latest` file, is an error, and the original file is
   left as it is. A hard link already present at the oldest backup path is
   kept as the oldest copy, and the file it points to is not rewritten.
-  Markers inside a CommonMark fenced code block, a larger HTML block such
-  as `<pre>`, or inline code are not treated as the managed block. If
+  Markers inside a CommonMark fenced or indented code block, a list item, a
+  blockquote, a larger HTML element, inline code, a link, an autolink, or an
+  image are not treated as the managed block. A marker is live only when it
+  is a top-level HTML comment in its document block, and a standalone
+  comment on its line, with nothing else on that line except whitespace. A
+  line-start marker after an HTML element, including a void tag or a
+  same-line open and close, stays live even without a blank line. A marker
+  after a mismatched closer stays inside the still-open element and is not
+  live. If
   `.mastermind/.gitignore` already exists, `init` appends the backup ignore
   patterns, keeps the file's existing line endings, and does not replace
   the file. Without `--json`, the init report names the backup copies that

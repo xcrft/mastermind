@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-12-01
+
 ### Breaking
 
 - Inside a Git work tree, an unrooted leftover that still holds data now
@@ -1517,7 +1519,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give each Mastermind native hook an event-specific label in the client review
   screen. Re-running hook setup updates previous labels without duplicate hooks.
 
-[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.0.0...HEAD
+[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.1.0...HEAD
+[5.1.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.0
 [5.0.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.0.0
 [4.0.1]: https://github.com/xcrft/mastermind/releases/tag/npm-v4.0.1
 [4.0.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v4.0.0

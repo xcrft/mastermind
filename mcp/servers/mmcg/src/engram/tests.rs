@@ -1181,19 +1181,11 @@ fn twelve_spellings_that_reach_one_file_share_its_cap() {
 }
 
 #[test]
-fn hashed_anchors_only_reach_source_files_the_indexer_reads() {
+fn hashed_anchors_refuse_a_secret_path_by_its_name() {
     for path in [
-        "config/secrets.yml",
-        ".pgpass",
-        "infra/terraform.tfstate",
-        "service-account.json",
-        "kubeconfig",
-        ".gitconfig",
-        ".htpasswd",
-        "token.txt",
         "deploy/id_ed25519_ci",
-        "keys/id_deploy",
         ".env.local",
+        ".aws/config",
         // Source files under a secret path are refused for the path alone.
         ".git/hooks/check.rs",
     ] {
@@ -1207,4 +1199,69 @@ fn hashed_anchors_only_reach_source_files_the_indexer_reads() {
     }
     assert!(parse_target("src/limits.rs#L1-L3").is_ok());
     assert!(parse_target("web/app.tsx#App").is_ok());
+    // Any other text file is judged by what it holds, when it is read.
+    assert!(parse_target("docs/guide.md#L1-L2").is_ok());
+    assert!(parse_target("config/settings.yml#L1").is_ok());
+}
+
+#[test]
+fn a_hashed_anchor_reaches_any_text_file_the_repository_keeps_and_nothing_else() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, bytes: &[u8]| {
+        let path = root.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    };
+    write(".gitignore", b"local/\n");
+    write("docs/guide.md", b"Keep the limit in step.\nSee the code.\n");
+    write("config/settings.yml", b"retries: 3\n");
+    write("local/notes.md", b"Keep the limit in step.\n");
+    write("config/db.yml", b"retries: 3\npassword: Zq8vR2pL9xK4\n");
+    write("assets/logo.bin", b"Keep\0the limit\n");
+    write("assets/latin1.txt", b"caf\xe9\n");
+    let mut checker = AnchorChecker::new(Some(root.path()), None);
+    for kept in ["docs/guide.md", "config/settings.yml"] {
+        assert!(!checker.refused(kept), "{kept}");
+        let anchor = anchor_for(
+            root.path(),
+            None,
+            &AnchorTarget::Lines {
+                path: kept.to_owned(),
+                start: 1,
+                end: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(checker.check(&anchor), AnchorStatus::Verified, "{kept}");
+    }
+    // Ignored by the repository, a line that looks like a secret anywhere
+    // in the file, a NUL or bytes that are not UTF-8: no hash is taken.
+    for refused in [
+        "local/notes.md",
+        "config/db.yml",
+        "assets/logo.bin",
+        "assets/latin1.txt",
+    ] {
+        assert!(checker.refused(refused), "{refused}");
+        assert_eq!(
+            anchor_for(
+                root.path(),
+                None,
+                &AnchorTarget::Lines {
+                    path: refused.to_owned(),
+                    start: 1,
+                    end: 1,
+                },
+            ),
+            Err("engram_anchor_path_refused"),
+            "{refused}"
+        );
+        let anchor = Anchor::Lines {
+            path: refused.to_owned(),
+            start: 1,
+            end: 1,
+            hash: hash_lines(&["retries: 3"]),
+        };
+        assert_eq!(checker.check(&anchor), AnchorStatus::Unchecked, "{refused}");
+    }
 }

@@ -465,9 +465,10 @@ fn read_verdict(
 /// refused anchor path ends the check at once, before any file is read or
 /// any hash compared, so the answer is the same whatever the file holds.
 fn gate(body: &str, entries: &[Entry], entry: &Entry, context: &Context<'_>) -> Vec<&'static str> {
+    let mut checker = AnchorChecker::new(Some(context.repo_root), context.store);
     if entry.anchors.iter().any(|anchor| match anchor {
         Anchor::Selector { pattern } => crate::secrets::secret_path(pattern),
-        Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => hashed_target_refused(path),
+        Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => checker.refused(path),
     }) {
         return vec!["anchor_path_refused"];
     }
@@ -489,7 +490,7 @@ fn gate(body: &str, entries: &[Entry], entry: &Entry, context: &Context<'_>) -> 
     if pending(&entry.lesson) {
         failures.push("lesson_pending");
     }
-    failures.extend(anchor_failures(entry, context.repo_root, context.store));
+    failures.extend(anchor_failures(entry, &mut checker));
     if served_text_secret_like(entry) {
         failures.push("secret_like");
     }
@@ -516,13 +517,12 @@ fn gate(body: &str, entries: &[Entry], entry: &Entry, context: &Context<'_>) -> 
 
 /// At least one hashed anchor, and every one of them verified against the
 /// current files.
-fn anchor_failures(entry: &Entry, repo_root: &Path, store: Option<&Store>) -> Vec<&'static str> {
+fn anchor_failures(entry: &Entry, checker: &mut AnchorChecker<'_>) -> Vec<&'static str> {
     let mut failures = Vec::new();
     let hashed: Vec<&Anchor> = entry.anchors.iter().filter(|a| a.hashed()).collect();
     if hashed.is_empty() {
         failures.push("no_hashed_anchor");
     }
-    let mut checker = AnchorChecker::new(Some(repo_root), store);
     let mut worst = None;
     for anchor in hashed {
         let code = match checker.check(anchor) {
@@ -577,8 +577,8 @@ fn source_files_reached(entry: &Entry, repo_root: &Path) -> Result<BTreeSet<Stri
     Ok(files)
 }
 
-/// Source files the indexer would read under `repo_root`, by its own walk
-/// and its own source test, at most [`MAX_SOURCE_FILES`].
+/// Files the indexer's walk reaches under `repo_root`, with its own ignore
+/// rules, less secret paths, at most [`MAX_SOURCE_FILES`].
 fn repository_sources(repo_root: &Path) -> Result<Vec<String>, &'static str> {
     let mut sources = Vec::new();
     for item in crate::indexer::source_walk_builder(repo_root).build() {

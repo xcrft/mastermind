@@ -224,6 +224,36 @@ pub(crate) fn in_code_block(spans: &[(usize, usize)], offset: usize) -> bool {
         .any(|&(start, end)| offset >= start && offset < end)
 }
 
+/// Byte ranges where a workflow marker is not live document structure:
+/// a CommonMark fenced code block, a larger HTML block, or inline code.
+/// A marker that is itself an HTML comment stays live, because that is how
+/// the managed block is written.
+pub(crate) fn inactive_workflow_marker_spans(body: &str) -> Vec<(usize, usize)> {
+    let mut spans = code_block_spans(body);
+    let parsed = parser_input(body);
+    let mut open_html = Vec::new();
+    for (event, range) in Parser::new(&parsed).into_offset_iter() {
+        match event {
+            Event::Start(Tag::HtmlBlock) => open_html.push(range.start),
+            Event::End(TagEnd::HtmlBlock) => {
+                if let Some(start) = open_html.pop() {
+                    // Exclusive start: the managed markers are HTML comments
+                    // and would otherwise be hidden as their own block.
+                    if start < range.end {
+                        spans.push((start + 1, range.end));
+                    }
+                }
+            }
+            Event::Code(_) => spans.push((range.start, range.end)),
+            _ => {}
+        }
+    }
+    if let Some(start) = open_html.pop() {
+        spans.push((start + 1, body.len()));
+    }
+    spans
+}
+
 /// Parse the whole document before slicing into records. Byte ranges from the
 /// Markdown parser keep comments, raw HTML, code, and quotes from creating
 /// headings or decision fields. A comment anywhere on a line hides that line.
@@ -497,5 +527,39 @@ mod tests {
         assert!(!hidden("live\n"));
         assert!(!hidden("live-again"));
         assert!(!hidden("not-a-fence"));
+    }
+
+    #[test]
+    fn workflow_markers_inside_html_blocks_and_inline_code_are_hidden() {
+        let pre = concat!(
+            "# Guide\n",
+            "<pre>\n",
+            "<!-- mastermind:workflow:begin (managed by `mastermind init`, edits inside are replaced) -->\n",
+            "hidden-pre\n",
+            "<!-- mastermind:workflow:end -->\n",
+            "</pre>\n",
+            "live\n",
+        );
+        let spans = inactive_workflow_marker_spans(pre);
+        let hidden = |needle: &str| in_code_block(&spans, pre.find(needle).unwrap());
+        assert!(hidden("hidden-pre"));
+        assert!(hidden("mastermind:workflow:begin"));
+        assert!(!hidden("live\n"));
+        assert!(!hidden("# Guide"));
+
+        let quoted = concat!(
+            "See ``",
+            "<!-- mastermind:workflow:begin (managed by `mastermind init`, edits inside are replaced) -->",
+            "`` and `",
+            "<!-- mastermind:workflow:end -->",
+            "` here.\n",
+            "live\n",
+        );
+        let spans = inactive_workflow_marker_spans(quoted);
+        let begin = "<!-- mastermind:workflow:begin (managed by `mastermind init`, edits inside are replaced) -->";
+        let end = "<!-- mastermind:workflow:end -->";
+        assert!(in_code_block(&spans, quoted.find(begin).unwrap()));
+        assert!(in_code_block(&spans, quoted.find(end).unwrap()));
+        assert!(!in_code_block(&spans, quoted.find("live\n").unwrap()));
     }
 }

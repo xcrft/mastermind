@@ -764,17 +764,30 @@ class RepositoryDeliveryContractTests(unittest.TestCase):
             issues,
         )
         # A Dockerfile that copies none of the joined trees must fail even if
-        # it still copies unrelated crate paths.
-        self.assertTrue(
-            validator.issues_for_dockerfile_build_rs_paths(
-                docker_path,
-                dockerfile.replace(
-                    "COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/embedded\n",
-                    "",
-                    1,
-                ),
-                build_rs,
+        # it still copies unrelated crate paths. Drop the covering line by
+        # content, not by a single newline spelling, so a CRLF checkout cannot
+        # leave the line in place.
+        without_embed = (
+            "\n".join(
+                line
+                for line in dockerfile.splitlines()
+                if not re.match(
+                    r"^[ \t]*COPY\s+mcp/servers/mmcg/embedded\s+",
+                    line,
+                    flags=re.IGNORECASE,
+                )
             )
+            + "\n"
+        )
+        self.assertNotEqual(without_embed, dockerfile)
+        issues_without_embed = validator.issues_for_dockerfile_build_rs_paths(
+            docker_path,
+            without_embed,
+            build_rs,
+        )
+        self.assertTrue(
+            issues_without_embed,
+            "removing only the embedded COPY must fail validation",
         )
 
 

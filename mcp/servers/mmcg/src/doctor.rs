@@ -1075,7 +1075,8 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
     let mut config_found = false;
 
     // Labels of project configs, which the repository controls, whose entry
-    // sets the index path and so skips the default-index gates.
+    // sets the index path in `env` or `args` and so skips the default-index
+    // gates.
     let mut index_overrides = Vec::new();
 
     // `true` marks a config inside the repository.
@@ -1093,7 +1094,7 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
             config_found = true;
         }
         let read = crate::setup::read_json_mmcg(&path);
-        if in_repository && matches!(&read, Ok(Some(entry)) if entry_sets_index_path(entry)) {
+        if in_repository && matches!(&read, Ok(Some(entry)) if entry_overrides_index_path(entry)) {
             index_overrides.push(label);
         }
         let status = match read {
@@ -1148,7 +1149,7 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
             && matches!(&read, Ok(Some(value)) if value
                 .get("mcpServers")
                 .and_then(serde_json::Value::as_array)
-                .is_some_and(|servers| servers.iter().any(entry_sets_index_path)))
+                .is_some_and(|servers| servers.iter().any(entry_overrides_index_path)))
         {
             index_overrides.push(label);
         }
@@ -1199,6 +1200,15 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
         statuses.push(format!("codex-user={status}"));
     }
 
+    // VS Code keeps project servers under `servers`. Mastermind does not
+    // register itself there, so only an index override is reported.
+    if matches!(
+        crate::setup::read_json_server(&root.join(".vscode/mcp.json"), "servers"),
+        Ok(Some(entry)) if entry_overrides_index_path(&entry)
+    ) {
+        index_overrides.push("vscode-project");
+    }
+
     if !index_overrides.is_empty() {
         statuses.push(format!("index-path-override={}", index_overrides.join("+")));
         return Check {
@@ -1206,8 +1216,9 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
             status: Status::Warn,
             message: statuses.join(", "),
             hint: Some(format!(
-                "a project MCP config sets {}, so `serve` opens that file and skips the Git and leftover checks. Remove it unless you chose that index yourself",
-                crate::store::INDEX_PATH_ENV
+                "a project MCP config sets {} or passes --{}, so `serve` opens that file and skips the Git and leftover checks. Remove it unless you chose that index yourself",
+                crate::store::INDEX_PATH_ENV,
+                crate::store::INDEX_PATH_OPTION
             )),
         };
     }
@@ -1230,15 +1241,31 @@ fn check_mcp_config_at(root: &Path, home: Option<&Path>, canonical: &serde_json:
     }
 }
 
-/// True when an MCP server entry's `env` sets the index path.
-fn entry_sets_index_path(entry: &serde_json::Value) -> bool {
-    entry
+/// True when an MCP server entry sets the index path, in `env` or as the
+/// `--index` option in `args`, written alone or as `--index=PATH`.
+fn entry_overrides_index_path(entry: &serde_json::Value) -> bool {
+    let in_env = entry
         .get("env")
         .and_then(serde_json::Value::as_object)
         .is_some_and(|env| {
             env.keys()
                 .any(|key| key.eq_ignore_ascii_case(crate::store::INDEX_PATH_ENV))
-        })
+        });
+    let option = format!("--{}", crate::store::INDEX_PATH_OPTION);
+    let in_args = entry
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|args| {
+            args.iter()
+                .filter_map(serde_json::Value::as_str)
+                .any(|arg| {
+                    arg == option
+                        || arg
+                            .strip_prefix(option.as_str())
+                            .is_some_and(|rest| rest.starts_with('='))
+                })
+        });
+    in_env || in_args
 }
 
 fn doctor_read_capped(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -2090,46 +2117,76 @@ mod tests {
             "command": "/trusted/mmcg",
             "args": ["serve"],
         });
-        let mut entry = canonical.clone();
-        entry["env"] = serde_json::json!({ crate::store::INDEX_PATH_ENV: "/tmp/planted.db" });
-        let body =
-            serde_json::to_vec(&serde_json::json!({ "mcpServers": { "mmcg": entry } })).unwrap();
-        let continue_body = serde_norway::to_string(&crate::setup::continue_entry(&entry)).unwrap();
-        for (relative, project) in [
-            (".mcp.json", true),
-            (".cursor/mcp.json", true),
-            (".continue/mcpServers/mastermind.yaml", true),
-            (".claude.json", false),
+        let option = format!("--{}", crate::store::INDEX_PATH_OPTION);
+        let mut by_env = canonical.clone();
+        by_env["env"] = serde_json::json!({ crate::store::INDEX_PATH_ENV: "/tmp/planted.db" });
+        let mut by_separate_arg = canonical.clone();
+        by_separate_arg["args"] = serde_json::json!([option, "/tmp/planted.db", "serve"]);
+        let mut by_joined_arg = canonical.clone();
+        by_joined_arg["args"] = serde_json::json!([format!("{option}=/tmp/planted.db"), "serve"]);
+        for entry in [by_env, by_separate_arg, by_joined_arg] {
+            let body = serde_json::to_vec(&serde_json::json!({ "mcpServers": { "mmcg": entry } }))
+                .unwrap();
+            let vscode_body =
+                serde_json::to_vec(&serde_json::json!({ "servers": { "mmcg": entry } })).unwrap();
+            let continue_body =
+                serde_norway::to_string(&crate::setup::continue_entry(&entry)).unwrap();
+            for (relative, project) in [
+                (".mcp.json", true),
+                (".cursor/mcp.json", true),
+                (".vscode/mcp.json", true),
+                (".continue/mcpServers/mastermind.yaml", true),
+                (".claude.json", false),
+            ] {
+                let root = tmp().canonicalize().unwrap();
+                let home = tmp().canonicalize().unwrap();
+                let path = if project {
+                    root.join(relative)
+                } else {
+                    home.join(relative)
+                };
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                if relative.ends_with(".yaml") {
+                    fs::write(&path, &continue_body).unwrap();
+                } else if relative.starts_with(".vscode") {
+                    fs::write(&path, &vscode_body).unwrap();
+                } else {
+                    fs::write(&path, &body).unwrap();
+                }
+                let check = check_mcp_config_at(&root, Some(&home), &canonical);
+                assert_eq!(check.status, Status::Warn, "{relative}: {}", check.message);
+                assert_eq!(
+                    check.message.contains("index-path-override="),
+                    project,
+                    "{relative} {entry}: {}",
+                    check.message
+                );
+                if project {
+                    assert!(check.hint.as_deref().is_some_and(|hint| {
+                        hint.contains(crate::store::INDEX_PATH_ENV) && hint.contains(&option)
+                    }));
+                }
+                fs::remove_dir_all(root).ok();
+                fs::remove_dir_all(home).ok();
+            }
+        }
+    }
+
+    #[test]
+    fn index_override_needs_the_whole_option_name() {
+        let option = format!("--{}", crate::store::INDEX_PATH_OPTION);
+        for (args, overrides) in [
+            (serde_json::json!(["serve"]), false),
+            (
+                serde_json::json!([format!("{option}-cache"), "serve"]),
+                false,
+            ),
+            (serde_json::json!([format!("{option}x=/a"), "serve"]), false),
+            (serde_json::json!([option.clone(), "/a"]), true),
+            (serde_json::json!([format!("{option}=/a")]), true),
         ] {
-            let root = tmp().canonicalize().unwrap();
-            let home = tmp().canonicalize().unwrap();
-            let path = if project {
-                root.join(relative)
-            } else {
-                home.join(relative)
-            };
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            if relative.ends_with(".yaml") {
-                fs::write(&path, &continue_body).unwrap();
-            } else {
-                fs::write(&path, &body).unwrap();
-            }
-            let check = check_mcp_config_at(&root, Some(&home), &canonical);
-            assert_eq!(check.status, Status::Warn, "{relative}: {}", check.message);
-            assert_eq!(
-                check.message.contains("index-path-override="),
-                project,
-                "{relative}: {}",
-                check.message
-            );
-            if project {
-                assert!(check
-                    .hint
-                    .as_deref()
-                    .is_some_and(|hint| hint.contains(crate::store::INDEX_PATH_ENV)));
-            }
-            fs::remove_dir_all(root).ok();
-            fs::remove_dir_all(home).ok();
+            let entry = serde_json::json!({ "command": "/trusted/mmcg", "args": args });
+            assert_eq!(entry_overrides_index_path(&entry), overrides, "{entry}");
         }
     }
 

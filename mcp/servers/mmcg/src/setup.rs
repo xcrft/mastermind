@@ -615,6 +615,12 @@ pub(crate) fn user_registration_path(
 }
 
 pub(crate) fn read_json_mmcg(path: &Path) -> Result<Option<Value>, String> {
+    read_json_server(path, "mcpServers")
+}
+
+/// The `mmcg` entry under `container` in a JSON MCP config. Most clients
+/// use `mcpServers`, VS Code uses `servers`.
+pub(crate) fn read_json_server(path: &Path, container: &str) -> Result<Option<Value>, String> {
     let Some(bytes) = read_capped(path)? else {
         return Ok(None);
     };
@@ -625,7 +631,7 @@ pub(crate) fn read_json_mmcg(path: &Path) -> Result<Option<Value>, String> {
     if !value.is_object() {
         return Err("invalid_json_root".into());
     }
-    let servers = match value.get("mcpServers") {
+    let servers = match value.get(container) {
         Some(servers) if !servers.is_object() => return Err("invalid_mcp_servers".into()),
         Some(servers) => servers,
         None => return Ok(None),

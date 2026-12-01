@@ -62,10 +62,14 @@ or `--root`. It creates that file only inside a Git work tree. `serve --root`
 through a symlink to a work tree follows that directory as `cd` would. In a
 Git work tree it migrates and refreshes the index when the index records the
 same root, or records no root and holds no graph rows. Emptiness is checked
-against the schema a fresh index builds. Only `meta` and shadow tables of real
-FTS5 virtual tables may hold rows. A table or column a fresh index does not
-have, a planted trigger or a planted view means the leftover is not empty,
-even when that table is empty. An index that records another root is not
+against the whole schema a fresh index builds in memory: tables, column types,
+defaults and keys, indexes, `WITHOUT ROWID`, `STRICT`, foreign keys, triggers,
+views and virtual table arguments. Only `meta` and shadow tables of real FTS5
+virtual tables may hold rows. Any difference means the leftover is not empty,
+even when every table is empty. A leftover from another schema version, or
+with another `user_version` or `application_id`, answers
+`schema_incompatible` with both versions in the guidance. An older one is
+migrated in memory first, and an empty one is still claimed. An index that records another root is not
 opened, not even read-only. Every index tool, `mmcg_status` included, answers
 `index_stale` and returns no counts or graph from it. An unrooted leftover that
 still holds graph rows is not claimed and not served. The answer is

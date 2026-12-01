@@ -3701,6 +3701,10 @@ fn encode_sqlite_uri_path(path: &[u8]) -> Vec<u8> {
 /// skip the default-index Git and leftover checks.
 pub const INDEX_PATH_ENV: &str = "MMCG_INDEX_PATH";
 
+/// Long option that selects the index path, written `--index` on a command
+/// line.
+pub const INDEX_PATH_OPTION: &str = "index";
+
 /// Why `serve` or the CLI declined a leftover or missing work tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeRefusal {

@@ -3697,15 +3697,22 @@ fn encode_sqlite_uri_path(path: &[u8]) -> Vec<u8> {
     encoded
 }
 
+/// Environment variable that selects the index path, like `--index`. Both
+/// skip the default-index Git and leftover checks.
+pub const INDEX_PATH_ENV: &str = "MMCG_INDEX_PATH";
+
 /// Why `serve` or the CLI declined a leftover or missing work tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeRefusal {
     /// Git ran and this folder is not a work tree.
     OutsideGitWorkTree,
-    /// Git is missing, or the work-tree probe timed out.
+    /// Git is missing, the work-tree probe timed out, or Git failed beside
+    /// a `.git` entry.
     GitUnavailable,
     /// The leftover index holds data, or journal sidecars, and has no root.
     LeftoverUnrooted,
+    /// The leftover index records another repository root.
+    OtherRoot,
 }
 
 impl ServeRefusal {
@@ -3714,6 +3721,7 @@ impl ServeRefusal {
             Self::OutsideGitWorkTree => "not_a_repository",
             Self::GitUnavailable => "git_unavailable",
             Self::LeftoverUnrooted => "leftover_unrooted",
+            Self::OtherRoot => "index_stale",
         }
     }
 
@@ -3723,10 +3731,13 @@ impl ServeRefusal {
                 "outside a Git work tree. Start from a repository, or pass --root PATH to one. A leftover .mastermind/mmcg.db in this folder is left as it is."
             }
             Self::GitUnavailable => {
-                "git unavailable. The git command is missing or timed out. Install git, or retry when it can run."
+                "git unavailable. The git command is missing, timed out, or failed on a repository it found. Install git, fix the repository, or retry when it can run."
             }
             Self::LeftoverUnrooted => {
                 "leftover index has data but no root. The file is left as it is."
+            }
+            Self::OtherRoot => {
+                "this folder's leftover index records another repository root, so it is not used. The file is left as it is."
             }
         }
     }
@@ -3744,14 +3755,15 @@ pub enum IndexTrustIssue {
 }
 
 impl IndexTrustIssue {
-    pub fn cli_error(self) -> String {
+    pub fn serve_refusal(self) -> ServeRefusal {
         match self {
-            Self::LeftoverUnrooted => ServeRefusal::LeftoverUnrooted.cli_error(),
-            Self::OtherRoot => {
-                "index_stale: this folder's leftover index records another repository root, so it is not used. The file is left as it is."
-                    .to_string()
-            }
+            Self::LeftoverUnrooted => ServeRefusal::LeftoverUnrooted,
+            Self::OtherRoot => ServeRefusal::OtherRoot,
         }
+    }
+
+    pub fn cli_error(self) -> String {
+        self.serve_refusal().cli_error()
     }
 }
 
@@ -3991,10 +4003,16 @@ fn fts5_shadow_table_names(connection: &Connection) -> SqlResult<HashSet<String>
     Ok(shadows)
 }
 
-fn load_official_trigger_and_view_sql() -> SqlResult<HashMap<(String, String), String>> {
-    let store = Store::open_ephemeral()?;
-    let mut statement = store.conn.prepare(
-        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'view') AND name NOT LIKE 'sqlite_%'",
+/// The schema a fresh index has, read back from SQLite so it never drifts
+/// from `init_schema`. Leftovers are compared to it structurally.
+struct OfficialSchema {
+    triggers_and_views: HashMap<(String, String), String>,
+    table_columns: HashMap<String, HashSet<String>>,
+}
+
+fn schema_objects(connection: &Connection) -> SqlResult<Vec<(String, String, String)>> {
+    let mut statement = connection.prepare(
+        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'trigger', 'view') AND name NOT LIKE 'sqlite_%'",
     )?;
     let rows = statement
         .query_map([], |row| {
@@ -4005,56 +4023,74 @@ fn load_official_trigger_and_view_sql() -> SqlResult<HashMap<(String, String), S
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .map(|(kind, name, sql)| ((kind, name), sql))
-        .collect())
+    Ok(rows)
 }
 
-fn official_trigger_and_view_sql() -> SqlResult<&'static HashMap<(String, String), String>> {
-    static OBJECTS: OnceLock<HashMap<(String, String), String>> = OnceLock::new();
-    if let Some(existing) = OBJECTS.get() {
+/// Every column SQLite reports for `table`, hidden ones included.
+fn table_column_names(connection: &Connection, table: &str) -> SqlResult<HashSet<String>> {
+    let mut statement = connection.prepare("SELECT name FROM pragma_table_xinfo(?1)")?;
+    let columns = statement
+        .query_map([table], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    Ok(columns)
+}
+
+fn load_official_schema() -> SqlResult<OfficialSchema> {
+    let store = Store::open_ephemeral()?;
+    let mut triggers_and_views = HashMap::new();
+    let mut table_columns = HashMap::new();
+    for (kind, name, sql) in schema_objects(&store.conn)? {
+        if kind == "table" {
+            let columns = table_column_names(&store.conn, &name)?;
+            table_columns.insert(name, columns);
+        } else {
+            triggers_and_views.insert((kind, name), sql);
+        }
+    }
+    Ok(OfficialSchema {
+        triggers_and_views,
+        table_columns,
+    })
+}
+
+fn official_schema() -> SqlResult<&'static OfficialSchema> {
+    static SCHEMA: OnceLock<OfficialSchema> = OnceLock::new();
+    if let Some(existing) = SCHEMA.get() {
         return Ok(existing);
     }
-    let loaded = load_official_trigger_and_view_sql()?;
-    Ok(OBJECTS.get_or_init(|| loaded))
+    let loaded = load_official_schema()?;
+    Ok(SCHEMA.get_or_init(|| loaded))
 }
 
-/// Rows, extra tables, and planted triggers or views the indexer and `serve`
-/// refuse to bind to a root. `meta` and FTS5 shadow tables are ignored
-/// because they can hold module config without project data. Official schema
-/// triggers and views that match a fresh index are ignored too. A planted
-/// trigger or view, or any other table with rows, means the leftover is not
-/// empty. A table an older schema lacks counts as empty.
+/// Rows, extra tables, extra columns, and planted triggers or views the
+/// indexer and `serve` refuse to bind to a root. Everything is compared with
+/// the schema a fresh index builds. A table a fresh index lacks counts as
+/// data even when it is empty. A table with a column a fresh index lacks
+/// counts as data too, FTS5 shadow tables included. `meta` and real FTS5
+/// shadow tables may hold rows, because they keep module config without
+/// project data. Any other table with rows means the leftover is not empty.
+/// A table or column an older schema lacks counts as empty.
 fn connection_has_unbound_data(connection: &Connection) -> SqlResult<bool> {
-    let official = official_trigger_and_view_sql()?;
-    let mut extras = connection.prepare(
-        "SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'view') AND name NOT LIKE 'sqlite_%'",
-    )?;
-    let extra_rows = extras
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (kind, name, sql) in extra_rows {
-        match official.get(&(kind, name)) {
+    let official = official_schema()?;
+    let shadows = fts5_shadow_table_names(connection)?;
+    let mut tables = Vec::new();
+    for (kind, name, sql) in schema_objects(connection)? {
+        if kind == "table" {
+            tables.push(name);
+            continue;
+        }
+        match official.triggers_and_views.get(&(kind, name)) {
             Some(expected) if expected == &sql => {}
             _ => return Ok(true),
         }
     }
-
-    let shadows = fts5_shadow_table_names(connection)?;
-    let mut statement = connection.prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-    )?;
-    let names = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for name in names {
+    for name in tables {
+        let Some(expected_columns) = official.table_columns.get(&name) else {
+            return Ok(true);
+        };
+        if !table_column_names(connection, &name)?.is_subset(expected_columns) {
+            return Ok(true);
+        }
         if name == "meta" || shadows.contains(&name) {
             continue;
         }
@@ -4261,33 +4297,16 @@ impl Store {
                 return Self::open_non_repository_serve(root.canonical_root(), outside_reason);
             }
             // Inspect without a write-capable open, so declining a leftover
-            // cannot create `-wal` or `-shm`.
-            let inspect = open_inspect_connection(&expected)?;
-            let stored_root = connection_index_root(&inspect)?;
-            let unbound = connection_has_unbound_data(&inspect)?;
-            drop(inspect);
-            let authorized = match stored_root.as_deref() {
-                Some(stored) => PathBuf::from(stored)
-                    .canonicalize()
-                    .is_ok_and(|stored| stored == root.canonical_root()),
-                // A session that stopped before its first index finished
-                // leaves the file with a schema and no root. Only a file
-                // with no graph rows and no journal sidecars is claimed,
-                // so leftover symbol or concept rows cannot be adopted.
-                None => !unbound && !unrooted_index_has_sidecars(&expected),
-            };
-            if !authorized {
-                if stored_root.is_none() {
-                    // Unrooted leftover with graph rows, or journal sidecars.
-                    // Do not serve it, even read-only.
-                    return Self::open_non_repository_serve(
-                        root.canonical_root(),
-                        ServeRefusal::LeftoverUnrooted,
-                    );
-                }
-                let mut store = Self::open_read_only(&expected)?;
-                store.serve_root = Some(root.canonical_root().to_path_buf());
-                return Ok(store);
+            // cannot create `-wal` or `-shm`. The CLI uses the same check, so
+            // an unrooted leftover with data, or one that records another
+            // root, is never opened, not even read-only.
+            if let Some(issue) =
+                Self::inspect_managed_index_trust(&expected, root.canonical_root())?
+            {
+                return Self::open_non_repository_serve(
+                    root.canonical_root(),
+                    issue.serve_refusal(),
+                );
             }
         }
         let (connection, expected_identity) =
@@ -11321,14 +11340,10 @@ mod tests {
         let before = directory_bytes(&state);
 
         let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
-        let canonical_root = root.path().canonicalize().unwrap();
-        assert!(!served.not_a_repository());
+        assert_eq!(served.serve_refusal(), Some(ServeRefusal::OtherRoot));
+        assert!(served.not_a_repository());
         assert!(served.managed_root().is_none());
-        assert_eq!(served.serve_root(), Some(canonical_root.as_path()));
-        assert_eq!(served.symbol_count().unwrap(), 1);
-        assert!(served
-            .insert_symbol("forbidden", "function", "src/lib.rs", 3, 4, None, None)
-            .is_err());
+        assert_eq!(served.symbol_count().unwrap(), 0);
         drop(served);
 
         assert_eq!(directory_bytes(&state), before);
@@ -11558,6 +11573,70 @@ mod tests {
         assert!(served.managed_root().is_none());
         drop(served);
         assert_eq!(directory_bytes(&state), before);
+    }
+
+    /// Build an unrooted leftover in a Git work tree, change it with `sql`, and
+    /// check that `serve` declines it and leaves every byte as it was.
+    fn assert_serve_declines_unrooted_leftover(sql: &str) {
+        let root = tempfile::tempdir().unwrap();
+        git_init(root.path());
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let expected = state.join("mmcg.db");
+        {
+            let source = Store::open(&expected).unwrap();
+            source
+                .conn
+                .execute_batch(&format!(
+                    "{sql}; DELETE FROM meta WHERE key = 'index_root';"
+                ))
+                .unwrap();
+            source
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap();
+            source
+                .conn
+                .query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))
+                .unwrap();
+        }
+        assert!(!unrooted_index_has_sidecars(&expected), "{sql}");
+        let before = directory_bytes(&state);
+        let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
+        assert_eq!(
+            served.serve_refusal(),
+            Some(ServeRefusal::LeftoverUnrooted),
+            "{sql}"
+        );
+        assert!(served.managed_root().is_none(), "{sql}");
+        drop(served);
+        assert_eq!(directory_bytes(&state), before, "{sql}");
+        assert!(!unrooted_index_has_sidecars(&expected), "{sql}");
+        let inspect = open_inspect_connection(&expected).unwrap();
+        assert!(connection_index_root(&inspect).unwrap().is_none(), "{sql}");
+    }
+
+    #[test]
+    fn managed_serve_open_does_not_claim_an_empty_planted_table() {
+        assert_serve_declines_unrooted_leftover(
+            "CREATE TABLE evil_empty(id INTEGER PRIMARY KEY, name TEXT)",
+        );
+        assert_serve_declines_unrooted_leftover(
+            "CREATE TABLE evil_empty(id INTEGER PRIMARY KEY, name TEXT);
+             CREATE INDEX evil_empty_name ON evil_empty(name)",
+        );
+    }
+
+    #[test]
+    fn managed_serve_open_does_not_claim_an_extra_column_on_an_official_table() {
+        assert_serve_declines_unrooted_leftover(
+            "ALTER TABLE symbol_concepts_fts_data ADD COLUMN planted_name TEXT;
+             UPDATE symbol_concepts_fts_data SET planted_name = 'payload'",
+        );
+        assert_serve_declines_unrooted_leftover(
+            "ALTER TABLE symbol_concepts_fts_data ADD COLUMN planted_name TEXT",
+        );
+        assert_serve_declines_unrooted_leftover("ALTER TABLE files ADD COLUMN planted_name TEXT");
     }
 
     #[test]

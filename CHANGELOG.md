@@ -11,7 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Inside a Git work tree, an unrooted leftover that still holds data now
   answers `leftover_unrooted` instead of `not_a_repository`. When Git is
-  missing or the work-tree probe times out, the answer is `git_unavailable`.
+  missing, the work-tree probe times out, or Git fails in a folder that has a
+  `.git` entry in it or above it, the answer is `git_unavailable`.
+  `not_a_repository` is left for a folder with no `.git` entry above it.
+- `serve` in a Git work tree no longer opens a leftover index that records
+  another root, not even read-only. Every index tool, `mmcg_status` included,
+  answers `index_stale` and shows no file or symbol counts from that index,
+  the same as the CLI.
 - `impact` no longer reports every index it cannot use as `index_stale`. A
   missing or empty index, or one that never indexed a repository, is
   `index_missing`. An older or newer schema is `schema_incompatible`, the code
@@ -179,6 +185,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `doctor` and `engram` are not in that gate: they still run outside a Git
   work tree. `doctor` reports leftover or index problems in its checks, rather
   than aborting with `not_a_repository` before writing a report.
+- Claiming an empty leftover now compares it with the schema a fresh index
+  builds in memory. A table a fresh index does not have counts as data even
+  when it is empty, with or without an index on it. A column a fresh index
+  does not have counts as data too, on FTS5 shadow tables as well. An older
+  schema that lacks a table or column still counts as empty.
+- `mastermind doctor` no longer marks `symbols indexed` as ok with counts from
+  an index that belongs to another root. It skips that check, as `index
+  freshness` already did. The `MCP config` check warns with
+  `index-path-override` when a project config, which the repository controls,
+  sets `MMCG_INDEX_PATH` for `mmcg`, because that path skips the Git and
+  leftover checks.
 - `mastermind doctor` treats the `mmcg` entry `init` writes, with
   `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical when that
   id is the client that owns the config file (`.mcp.json` and the Claude user

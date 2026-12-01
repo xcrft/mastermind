@@ -103,8 +103,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repository is refused. A process running as the user can still read the
   key. An accepted lesson gets `Accepted by: auto-review engram-auto-v2`. A
   refused one stays a candidate and the JSON outcome names each failed check.
-  The planner skill now promotes lessons this way and lists each one it
-  accepted in its report.
+  The planner skill now writes the lesson with `engram lesson`, promotes it
+  this way and lists each one it accepted in its report. The reviewer checks
+  a lesson against anchored code, documentation or configuration.
 - `.mts` and `.cts` files are indexed as TypeScript.
 - The TypeScript extractor records enums, type aliases (kind `type`) and
   namespaces (`namespace A.B { }` and `module A { }`), with their members as

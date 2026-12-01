@@ -791,8 +791,8 @@ fn run_internal(
             verification.push_error(crate::verify_spec::declared_file_finding(&issue));
         }
         findings.push(Finding::DeclaredFileUnavailable {
+            reason: issue.detail(),
             file: issue.file,
-            reason: issue.reason.into(),
         });
     }
     if let Ok(expected) = &receipt_evidence {

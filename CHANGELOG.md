@@ -184,8 +184,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `symbols: []`, made the removal check parse every tracked source file, and
   any file with a syntax error failed every acknowledgement. Such a bullet is
   now looked up in the touched files only. An acknowledgement without `file`
-  still checks every tracked file. The reason is no longer printed as
-  `baseline_baseline_parse_failed`.
+  still checks every tracked file.
+- A declared file whose spelling differs from the stored path, such as
+  `Lib.py` for `lib.py` on a case-insensitive file system, is refused in
+  preflight and postflight with `target_spelling_mismatch` and the stored path.
+  Before, preflight passed, and post-flight reported a removed symbol as
+  `snapshot_symbol_gone` even when its removal was acknowledged, because Git
+  and the diff only know the stored path.
 - `serve` no longer creates `.mastermind/mmcg.db` when it is started outside a
   Git work tree. A leftover index in that folder is left as it is, and index
   tools answer `not_a_repository` instead of `schema_incompatible` after an
@@ -322,6 +327,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A snapshot finding for a baseline parse failure now gives the reason as
+  `baseline_parse_failed`. It was `baseline_baseline_parse_failed`, so a script
+  that matches the old name needs the new one.
 - The extractor contract is `mmcg-extractors-v12`. The next `index` after an
   upgrade rebuilds the codegraph.
 - `impact` exits 1 with `index_stale` when any source file was changed, added

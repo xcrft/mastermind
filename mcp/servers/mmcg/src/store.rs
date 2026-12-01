@@ -4117,8 +4117,16 @@ fn unrooted_index_has_sidecars(db_path: &Path) -> bool {
     index_sidecar_exists(db_path, "-wal") || index_sidecar_exists(db_path, "-shm")
 }
 
+/// A leftover inspect handle. The optional snapshot keeps a private copy
+/// alive when the original file cannot be opened immutably, so SQLite can
+/// create sidecars only under that temporary directory.
+struct InspectConnection {
+    connection: Connection,
+    _snapshot: Option<tempfile::TempDir>,
+}
+
 /// Inspect a leftover index without creating `-wal` or `-shm` beside it.
-fn open_inspect_connection(db_path: &Path) -> SqlResult<Connection> {
+fn open_inspect_connection(db_path: &Path) -> SqlResult<InspectConnection> {
     // Canonicalise so a macOS path through `/var` (a symlink to `/private/var`)
     // still opens with `SQLITE_OPEN_NOFOLLOW`.
     let canonical = db_path
@@ -4130,19 +4138,97 @@ fn open_inspect_connection(db_path: &Path) -> SqlResult<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let open = |immutable: bool| -> SqlResult<Connection> {
-        Connection::open_with_flags(&sqlite_readonly_uri(db_path, immutable)?, flags)
-    };
-    if unrooted_index_has_sidecars(db_path) {
-        return open(false);
+    // Immutable open never creates sidecars, but it also ignores a `-wal`
+    // beside the file, so a leftover whose latest root or rows exist only in
+    // that journal would look empty. Use it only when there is no `-wal`.
+    if !index_sidecar_exists(db_path, "-wal") {
+        if let Ok(connection) =
+            Connection::open_with_flags(&sqlite_readonly_uri(db_path, true)?, flags)
+        {
+            return Ok(InspectConnection {
+                connection,
+                _snapshot: None,
+            });
+        }
     }
-    // A copied file can be in WAL mode without its `-wal` beside it.
-    // Immutable open fails then. A plain read-only URI still must not
-    // create sidecars.
-    match open(true) {
-        Ok(connection) => Ok(connection),
-        Err(_) => open(false),
+    // A WAL-mode file with a missing or hot `-wal`, or a `-wal` without
+    // `-shm`, cannot be opened with `mode=ro` on the original path: SQLite
+    // would create `-shm` in a writable directory. Inspect a private copy
+    // instead, so any sidecars stay in the temporary directory.
+    open_inspect_connection_from_private_copy(db_path)
+}
+
+fn open_inspect_connection_from_private_copy(db_path: &Path) -> SqlResult<InspectConnection> {
+    let parent = db_path
+        .parent()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(db_path.to_path_buf()))?;
+    let root = crate::bounded_fs::RootCapability::open(parent)
+        .map_err(|error| sqlite_bounded_error("open inspect index parent", error))?;
+    let file_name = db_path
+        .file_name()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(db_path.to_path_buf()))?;
+    let snapshot_dir = tempfile::Builder::new()
+        .prefix("mastermind-inspect-index-")
+        .tempdir()
+        .map_err(|error| sqlite_io_error("create private inspect snapshot", error))?;
+    // Canonicalise so a macOS path through `/var` still opens with NOFOLLOW.
+    let snapshot_path = snapshot_dir
+        .path()
+        .canonicalize()
+        .map_err(|error| sqlite_io_error("resolve private inspect snapshot", error))?
+        .join(file_name);
+    copy_inspect_snapshot_file(&root, db_path, &snapshot_path, "copy inspect index")?;
+    let wal = sqlite_sidecar_path(db_path, "-wal");
+    match crate::bounded_fs::inspect_direct_regular_file_identity_with_capability(
+        &root,
+        &wal,
+        crate::bounded_fs::ReadControl::default(),
+    ) {
+        Ok(Some(_)) => {
+            copy_inspect_snapshot_file(
+                &root,
+                &wal,
+                &sqlite_sidecar_path(&snapshot_path, "-wal"),
+                "copy inspect index wal",
+            )?;
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Err(sqlite_bounded_error("inspect inspect index wal", error));
+        }
     }
+    // The copy is private, so a writable open is safe: SQLite can create
+    // `-shm` here and apply a copied `-wal`. The original path is untouched.
+    let connection = Connection::open_with_flags(
+        &snapshot_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    Ok(InspectConnection {
+        connection,
+        _snapshot: Some(snapshot_dir),
+    })
+}
+
+fn copy_inspect_snapshot_file(
+    root: &crate::bounded_fs::RootCapability,
+    source: &Path,
+    destination: &Path,
+    label: &str,
+) -> SqlResult<()> {
+    let mut file =
+        std::fs::File::create(destination).map_err(|error| sqlite_io_error(label, error))?;
+    crate::bounded_fs::copy_regular_file_with_capability(
+        root,
+        source,
+        READ_ONLY_SNAPSHOT_MAX_BYTES,
+        crate::bounded_fs::ReadControl::default(),
+        None,
+        &mut file,
+    )
+    .map_err(|error| sqlite_bounded_error(label, error))?;
+    Ok(())
 }
 
 /// Open the index file beneath `parent` without following links, creating it
@@ -4383,8 +4469,8 @@ impl Store {
             return Ok(None);
         }
         let inspect = open_inspect_connection(db_path)?;
-        let stored_root = connection_index_root(&inspect)?;
-        let unbound = connection_has_unbound_data(&inspect)?;
+        let stored_root = connection_index_root(&inspect.connection)?;
+        let unbound = connection_has_unbound_data(&inspect.connection)?;
         drop(inspect);
         match stored_root.as_deref() {
             None if unbound || unrooted_index_has_sidecars(db_path) => {
@@ -11613,7 +11699,12 @@ mod tests {
         assert_eq!(directory_bytes(&state), before, "{sql}");
         assert!(!unrooted_index_has_sidecars(&expected), "{sql}");
         let inspect = open_inspect_connection(&expected).unwrap();
-        assert!(connection_index_root(&inspect).unwrap().is_none(), "{sql}");
+        assert!(
+            connection_index_root(&inspect.connection)
+                .unwrap()
+                .is_none(),
+            "{sql}"
+        );
     }
 
     #[test]
@@ -11637,6 +11728,83 @@ mod tests {
             "ALTER TABLE symbol_concepts_fts_data ADD COLUMN planted_name TEXT",
         );
         assert_serve_declines_unrooted_leftover("ALTER TABLE files ADD COLUMN planted_name TEXT");
+    }
+
+    #[test]
+    fn inspect_does_not_create_shm_when_a_wal_leftover_has_no_shm_sidecar() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let source_db = state.join("mmcg.db");
+        let source = Store::open(&source_db).unwrap();
+        let recorded = root.path().canonicalize().unwrap();
+        source
+            .set_meta("index_root", recorded.to_str().unwrap())
+            .unwrap();
+        let source_wal = sqlite_sidecar_path(&source_db, "-wal");
+        assert!(
+            source_wal.is_file(),
+            "a live WAL writer must have a -wal sidecar"
+        );
+
+        let dest_dir = tempfile::tempdir().unwrap();
+        let dest = dest_dir.path().join("mmcg.db");
+        std::fs::copy(&source_db, &dest).unwrap();
+        std::fs::copy(&source_wal, sqlite_sidecar_path(&dest, "-wal")).unwrap();
+        assert!(
+            !index_sidecar_exists(&dest, "-shm"),
+            "the planted leftover must not already have -shm"
+        );
+
+        let inspect = open_inspect_connection(&dest).unwrap();
+        assert_eq!(
+            connection_index_root(&inspect.connection)
+                .unwrap()
+                .as_deref()
+                .map(std::path::Path::new)
+                .and_then(|path| path.canonicalize().ok()),
+            Some(recorded)
+        );
+        drop(inspect);
+        assert!(
+            !index_sidecar_exists(&dest, "-shm"),
+            "inspect must not create -shm beside a leftover that only has -wal"
+        );
+        assert!(index_sidecar_exists(&dest, "-wal"));
+        drop(source);
+    }
+
+    #[test]
+    fn inspect_does_not_create_sidecars_for_a_checkpointed_wal_file() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(".mastermind");
+        std::fs::create_dir(&state).unwrap();
+        let source_db = state.join("mmcg.db");
+        {
+            let source = Store::open(&source_db).unwrap();
+            source
+                .set_meta(
+                    "index_root",
+                    root.path().canonicalize().unwrap().to_str().unwrap(),
+                )
+                .unwrap();
+            source
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap();
+        }
+        assert!(!unrooted_index_has_sidecars(&source_db));
+        let dest_dir = tempfile::tempdir().unwrap();
+        let dest = dest_dir.path().join("mmcg.db");
+        std::fs::copy(&source_db, &dest).unwrap();
+        let before = std::fs::read(&dest).unwrap();
+        let inspect = open_inspect_connection(&dest).unwrap();
+        assert!(connection_index_root(&inspect.connection)
+            .unwrap()
+            .is_some());
+        drop(inspect);
+        assert_eq!(std::fs::read(&dest).unwrap(), before);
+        assert!(!unrooted_index_has_sidecars(&dest));
     }
 
     #[test]

@@ -24,7 +24,7 @@ function updateFixture(t, mode) {
   fs.mkdirSync(caller);
   fs.mkdirSync(path.join(packageRoot, "bin"), { recursive: true });
   fs.copyFileSync(path.join(SOURCE, "package.json"), path.join(packageRoot, "package.json"));
-  for (const file of ["mastermind.js", "install.js", "update.js", "help.js", "resolve.js"]) {
+  for (const file of ["mastermind.js", "install.js", "update.js", "help.js", "resolve.js", "runtime.js"]) {
     fs.copyFileSync(path.join(SOURCE, "bin", file), path.join(packageRoot, "bin", file));
   }
   if (mode === "project") {
@@ -72,7 +72,7 @@ test("public help works without a native package or a client installation", () =
     fs.mkdirSync(path.join(packageRoot, "bin"), { recursive: true });
     const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     fs.copyFileSync(path.join(source, "package.json"), path.join(packageRoot, "package.json"));
-    for (const file of ["mastermind.js", "install.js", "help.js", "resolve.js"]) {
+    for (const file of ["mastermind.js", "install.js", "help.js", "resolve.js", "runtime.js"]) {
       fs.copyFileSync(path.join(source, "bin", file), path.join(packageRoot, "bin", file));
     }
     for (const [entry, args, expected] of [

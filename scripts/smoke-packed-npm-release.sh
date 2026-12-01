@@ -69,13 +69,14 @@ assert.ok(d.package.command.argv.includes("--save-dev"));
 NODE
 
 ./node_modules/.bin/mmcg setup claude --scope project --root "$SMOKE_ROOT/compat" --write
-node - "$SMOKE_ROOT/compat/.mcp.json" "@xcraftmind/mmcg-$VARIANT" <<'NODE'
+node - "$SMOKE_ROOT/compat/.mcp.json" <<'NODE'
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const entry = JSON.parse(fs.readFileSync(process.argv[2], "utf8")).mcpServers.mmcg;
-const executable = process.platform === "win32" ? "mmcg.exe" : "mmcg";
-const binary = fs.realpathSync(require.resolve(`${process.argv[3]}/bin/${executable}`));
-assert.deepEqual(entry, { command: binary, args: ["serve"] });
+assert.deepEqual(entry, {
+  command: process.execPath,
+  args: [fs.realpathSync("node_modules/@xcraftmind/mastermind/bin/mastermind.js"), "serve"],
+});
 NODE
 
 printf 'pub fn release_smoke() {}\n' >src/lib.rs

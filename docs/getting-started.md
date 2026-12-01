@@ -140,6 +140,54 @@ mkdir -p ~/.claude/.mastermind-preserved
 mv ~/.claude/skills/mastermind-task-planning ~/.claude/.mastermind-preserved/
 ```
 
+### Native processes during an update
+
+The npm `mastermind` and `mmcg` launchers run a short native preparation process,
+then start the command from an immutable copy under
+`~/.mastermind/runtimes/v1/`. This applies on macOS, Linux and Windows. The copy
+is bound to the installed platform package, its version and the native file's
+SHA-256 digest. Long-running MCP servers and their native background workers
+hold operating-system shared locks on their copies, so an npm update can replace
+`node_modules` while those sessions keep running. A new session uses the updated
+installation.
+
+Preparation also removes inactive copies, keeping every active copy and the two
+newest inactive copies per platform. Locks are released when a process exits,
+including after a crash. Cleanup reports files it could not remove and retries
+on later launches. Do not remove runtime files by hand while sessions use them.
+
+A launch can still overlap npm replacing the installation during its short
+preparation step. If that launch fails, wait for the update to finish and run it
+again. Unsafe cache paths, damaged copies and permission failures stop startup
+with an error. Fix the reported path or permissions before retrying. The launcher
+does not continue by running a long-lived command from `node_modules`.
+
+### Move existing direct-native registrations to the launcher
+
+On the first Windows upgrade, stop MCP sessions started by an older release if
+npm reports that the old executable is in use, then retry the update. Those
+processes still use the executable inside `node_modules`.
+
+Existing MCP registrations that point straight to a native executable also need
+the package launcher. From your repository root, preview the entry for each
+client and scope you use, then apply it. For example:
+
+```bash
+mastermind setup claude --scope user
+mastermind setup claude --scope user --write
+mastermind setup codex --scope user
+mastermind setup codex --scope user --write
+```
+
+For Claude project scope, use `--scope project --root .`. The preview shows the
+command and arguments setup will write. If setup reports a customized entry,
+compare it with your saved configuration before adding `--write --force`.
+That option replaces the `mmcg` entry and saves a backup under
+`~/.mastermind/setup-backups/`. Keep custom arguments or environment settings
+unless you choose to replace them. Setup leaves other servers unchanged.
+Restart the client and run `mastermind doctor` to check the registration and MCP
+handshake. Later updates preserve sessions started through the package launcher.
+
 ## Other installation methods
 
 | Method | Commands | Needs |
@@ -161,6 +209,7 @@ managed miner.
 | `.mastermind/mmcg.db` | Code and documentation index, rebuildable from the files |
 | `.mastermind/tasks/` | Specs, checks, execution, audit and review records, and `_lessons.md` with reusable lessons |
 | `CONTEXT.md` | Project decisions you maintain |
+| `~/.mastermind/runtimes/v1/` | Private immutable npm native copies, active-process locks and automatic inactive cleanup |
 | `~/.mastermind/` | Optional personal profile (`style.db` and a readable `style.md`), capture journal and worker records |
 
 `init` writes `.mastermind/.gitignore`, so your own `.gitignore` needs no

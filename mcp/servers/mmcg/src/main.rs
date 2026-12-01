@@ -3945,6 +3945,25 @@ fn absolute_path(value: &str) -> Result<PathBuf, String> {
 
 fn main() -> ExitCode {
     std::hint::black_box(BUILD_VERSION_MARKER);
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "__runtime_prepare")
+    {
+        return render_exit(mmcg::runtime_cache::prepare_cli(), &mut std::io::stderr());
+    }
+    let _runtime = match mmcg::runtime_cache::admit() {
+        Ok(lease) => lease,
+        Err(error) => {
+            if mmcg::runtime_cache::retryable(error.as_ref()) {
+                let _ = mmcg::runtime_cache::startup(false);
+                return ExitCode::from(mmcg::runtime_cache::RETRY_EXIT);
+            }
+            return render_exit(Err(error), &mut std::io::stderr());
+        }
+    };
+    if let Err(error) = mmcg::runtime_cache::startup(true) {
+        return render_exit(Err(error.into()), &mut std::io::stderr());
+    }
     render_exit(run(), &mut std::io::stderr())
 }
 

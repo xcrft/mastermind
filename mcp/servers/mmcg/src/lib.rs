@@ -55,6 +55,7 @@ pub mod repo_map;
 pub mod review_invocation;
 pub mod review_package;
 pub mod run_task;
+pub mod runtime_cache;
 pub mod sarif_export;
 pub mod scip_overlay;
 mod secrets;

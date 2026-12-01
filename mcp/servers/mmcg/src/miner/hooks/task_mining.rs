@@ -6,7 +6,7 @@ use super::{
 };
 use serde_json::{json, Value};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub(super) fn enabled(root: &Path, client: &str) -> Result<bool, Error> {
@@ -80,8 +80,29 @@ fn finalizer_lock(blocking: bool) -> Result<Option<crate::bounded_fs::StableFile
     }
 }
 
+fn wait_for_finalizer(
+    child: &mut Child,
+    mut ready: impl FnMut() -> Result<bool, Error>,
+    deadline: Instant,
+) -> Result<(), Error> {
+    loop {
+        if child.try_wait()?.is_some() {
+            return Err("local task finalizer exited before readiness".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("local task finalizer readiness timed out".into());
+        }
+        if ready()? && Instant::now() < deadline {
+            return Ok(());
+        }
+        std::thread::sleep(
+            Duration::from_millis(20).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
 fn spawn_finalizer(db: &Journal, episode: &str, owner: &str) -> Result<(), Error> {
-    let result = std::env::current_exe().and_then(|exe| {
+    let child = std::env::current_exe().and_then(|exe| {
         Command::new(exe)
             .args(["miner", "hooks", "finish-task", "--episode", episode])
             .env("MASTERMIND_MINER", "1")
@@ -91,13 +112,37 @@ fn spawn_finalizer(db: &Journal, episode: &str, owner: &str) -> Result<(), Error
             .stderr(Stdio::null())
             .spawn()
     });
-    if result.is_err() {
-        db.record_task_finalizer(
+    let mut child = match child {
+        Ok(child) => child,
+        Err(error) => {
+            db.record_task_finalizer(
+                episode,
+                owner,
+                FinalizerState::Pending("finalizer_start_failed"),
+            )?;
+            return Err(error.into());
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let result = wait_for_finalizer(
+        &mut child,
+        || {
+            db.wait_until(deadline)?;
+            db.task_finalizer_ready(episode, owner, now())
+        },
+        deadline,
+    );
+    if let Err(error) = result {
+        let _ = child.kill();
+        let reaped = child.wait();
+        let pending = db.record_task_finalizer(
             episode,
             owner,
             FinalizerState::Pending("finalizer_start_failed"),
-        )?;
-        return Err("local task finalizer unavailable".into());
+        );
+        reaped?;
+        pending?;
+        return Err(error);
     }
     Ok(())
 }
@@ -222,22 +267,37 @@ fn run_owned(db: &mut Journal, episode: &str, owner: &str, wait: bool) -> Result
 pub(super) fn finish(episode: &str) -> Result<(), Error> {
     super::check_id(episode)?;
     let mut db = Journal::open(true)?;
+    let inherited_owner = match std::env::var("MASTERMIND_FINALIZER_OWNER") {
+        Ok(owner) => {
+            super::check_id(&owner)?;
+            if !db.owns_task_finalizer(episode, &owner, now())? {
+                return Err("task finalizer ownership expired".into());
+            }
+            // The parent holds the finalizer lock until it observes this owner.
+            db.record_task_finalizer(
+                episode,
+                &owner,
+                FinalizerState::Waiting("runtime_ready", now()),
+            )?;
+            Some(owner)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
     // Hook admission never waits for this lock. The worker holds it through
     // optional profile I/O, whose duration can exceed the binding lease.
     let lock = finalizer_lock(true)?.ok_or("task finalizer lock unavailable")?;
-    let owner = match std::env::var("MASTERMIND_FINALIZER_OWNER") {
-        Ok(owner) => {
-            super::check_id(&owner)?;
+    let owner = match inherited_owner {
+        Some(owner) => {
             db.renew_task_finalizer(episode, &owner, now())?;
             owner
         }
-        Err(std::env::VarError::NotPresent) => {
+        None => {
             let Some(owner) = claim(&db, episode)? else {
                 return Ok(());
             };
             owner
         }
-        Err(error) => return Err(error.into()),
     };
     if run_owned(&mut db, episode, &owner, true)? {
         let captured = db.episode(episode)?;
@@ -299,4 +359,101 @@ pub(super) fn status() -> Value {
         "separate_model_invocations":0,"agent_adherence":"not_established_by_configuration",
         "submission":"required_including_empty_result","stop_retry_limit":1,
         "output":"unreviewed_drafts_only","local_finalizer":"Stop"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct WaitingChild(Child);
+
+    impl WaitingChild {
+        fn start() -> Self {
+            Self(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "miner::hooks::task_mining::tests::finalizer_child_fixture",
+                    ])
+                    .env("MMCG_FINALIZER_TEST_CHILD", "1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+    }
+
+    impl Drop for WaitingChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn finalizer_child_fixture() {
+        if std::env::var_os("MMCG_FINALIZER_TEST_CHILD").is_some() {
+            use std::io::Read;
+            let mut byte = [0];
+            let _ = std::io::stdin().read(&mut byte).unwrap();
+        }
+    }
+
+    #[test]
+    fn readiness_wait_keeps_the_child_alive_until_the_owner_is_ready() {
+        let mut child = WaitingChild::start();
+        let mut polls = 0;
+        wait_for_finalizer(
+            &mut child.0,
+            || {
+                polls += 1;
+                Ok(polls == 2)
+            },
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(polls, 2);
+        assert!(child.0.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn readiness_wait_rejects_an_exited_child_even_with_a_ready_record() {
+        let mut child = WaitingChild::start();
+        drop(child.0.stdin.take());
+        assert!(child.0.wait().unwrap().success());
+        let error = wait_for_finalizer(
+            &mut child.0,
+            || Ok(true),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "local task finalizer exited before readiness"
+        );
+    }
+
+    #[test]
+    fn readiness_wait_rejects_an_expired_deadline() {
+        let mut child = WaitingChild::start();
+        let error = wait_for_finalizer(&mut child.0, || Ok(true), Instant::now()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "local task finalizer readiness timed out"
+        );
+    }
+
+    #[test]
+    fn readiness_wait_propagates_owner_replacement() {
+        let mut child = WaitingChild::start();
+        let error = wait_for_finalizer(
+            &mut child.0,
+            || Err("task finalizer ownership changed".into()),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "task finalizer ownership changed");
+    }
 }

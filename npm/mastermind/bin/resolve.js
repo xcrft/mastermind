@@ -1,4 +1,6 @@
-import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { runCached } from "./runtime.js";
 import { createRequire } from "node:module";
 import process from "node:process";
 
@@ -33,7 +35,14 @@ export function resolveBinary() {
   const pkgName = packageName();
   const exe = process.platform === "win32" ? "mmcg.exe" : "mmcg";
   try {
-    return require.resolve(`${pkgName}/bin/${exe}`);
+    for (const modules of require.resolve.paths(pkgName) ?? []) {
+      const directory = path.join(modules, ...pkgName.split("/"));
+      if (!fs.existsSync(path.join(directory, "package.json"))) continue;
+      packageMetadata(path.join(directory, "package.json"));
+      const binary = path.join(directory, "bin", exe);
+      if (fs.statSync(binary).isFile()) return binary;
+    }
+    throw new Error(`package ${pkgName} is missing`);
   } catch (err) {
     const lines = [
       `Could not locate the native mmcg binary for ${process.platform}-${process.arch}.`,
@@ -53,26 +62,47 @@ export function resolveBinary() {
   }
 }
 
-// Long-running watch/serve commands need asynchronous signal propagation.
-export function runBinary(bin, args, env) {
-  const child = spawn(bin, args, env ? { stdio: "inherit", env } : { stdio: "inherit" });
-  // An MCP client stops the server by signalling this process. The child owns
-  // the work and decides how to exit, and the wrapper reports that exit.
-  const forwarded = ["SIGTERM", "SIGINT", "SIGHUP"];
-  const forward = (signal) => child.kill(signal);
-  for (const signal of forwarded) process.on(signal, forward);
-
-  child.on("error", (err) => {
-    console.error(`failed to launch mmcg binary at ${bin}: ${err.message}`);
-    process.exit(1);
-  });
-
-  child.on("exit", (code, signal) => {
-    for (const name of forwarded) process.off(name, forward);
-    if (signal) {
-      process.kill(process.pid, signal);
-    } else {
-      process.exit(code ?? 1);
+function packageMetadata(filename) {
+  const entry = fs.lstatSync(filename);
+  if (!entry.isFile() || entry.isSymbolicLink() || entry.size > 8192) throw new Error("native package metadata is not a bounded regular file");
+  const fd = fs.openSync(filename, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.size > 8192) throw new Error("native package metadata is not a bounded regular file");
+    const buffer = Buffer.alloc(8193);
+    let size = 0;
+    while (size < buffer.length) {
+      const count = fs.readSync(fd, buffer, size, buffer.length - size, null);
+      if (!count) break;
+      size += count;
     }
+    const after = fs.fstatSync(fd);
+    const current = fs.lstatSync(filename);
+    if (!current.isFile() || current.isSymbolicLink() || current.ino !== after.ino || current.dev !== after.dev
+      || size > 8192 || before.size !== after.size || before.mtimeMs !== after.mtimeMs || size !== after.size) {
+      throw new Error("native package metadata changed while reading");
+    }
+    return JSON.parse(buffer.subarray(0, size).toString("utf8"));
+  } finally { fs.closeSync(fd); }
+}
+
+// The source helper exits before the immutable runtime starts.
+export function runBinary(bin, args, env = process.env) {
+  void Promise.resolve().then(() => {
+    const metadata = packageMetadata(path.resolve(path.dirname(bin), "..", "package.json"));
+    const root = packageMetadata(new URL("../package.json", import.meta.url));
+    const expected = packageName();
+    if (metadata.name !== expected || typeof metadata.version !== "string"
+      || typeof root.optionalDependencies?.[expected] !== "string" || root.optionalDependencies[expected] !== metadata.version
+      || (env.MASTERMIND_VERSION && env.MASTERMIND_VERSION !== root.version)) {
+      throw new Error("native package version does not match the launcher snapshot");
+    }
+    return runCached(bin, { package: metadata.name, version: metadata.version }, args, env);
+  }).then(({ code, signal }) => {
+    if (signal) process.kill(process.pid, signal);
+    else process.exit(code ?? 1);
+  }).catch((error) => {
+    if (error.signal) process.kill(process.pid, error.signal);
+    else { console.error(`failed to launch native runtime: ${error.message}`); process.exit(1); }
   });
 }

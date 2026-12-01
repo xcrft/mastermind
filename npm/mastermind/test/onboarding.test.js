@@ -94,7 +94,8 @@ test("one npm init installs workflows, mines in the task and delivers the profil
   const nativePackage = path.join(modules, "@xcraftmind", `mmcg-${platform}`);
   fs.mkdirSync(path.join(nativePackage, "bin"), { recursive: true });
   fs.writeFileSync(path.join(nativePackage, "package.json"), JSON.stringify({ name: `@xcraftmind/mmcg-${platform}`, version: pkg.version }));
-  fs.symlinkSync(fs.realpathSync(NATIVE), path.join(nativePackage, "bin", "mmcg"));
+  fs.copyFileSync(NATIVE, path.join(nativePackage, "bin", "mmcg"));
+  fs.chmodSync(path.join(nativePackage, "bin", "mmcg"), 0o755);
   const share = path.join(packageRoot, "share");
   fs.mkdirSync(path.join(share, "agents"), { recursive: true });
   fs.writeFileSync(path.join(share, "agents", "mastermind-fixture.md"), "Synthetic agent fixture.\n");

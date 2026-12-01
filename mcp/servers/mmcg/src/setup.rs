@@ -272,11 +272,8 @@ pub enum Outcome {
 ///    - `project` → `npm install -D`. Use the project-local bin path so the
 ///      version pin is honored.
 ///    - `unknown` → couldn't classify; treat as `global` (safest default).
-/// 2. No env var → cargo-installed `mmcg` (original path). Use the running
-///    binary's absolute path, same as before npm support.
-///
-/// Two-mode design keeps `cargo install mmcg` unchanged while giving npm users a
-/// config that travels with their install method.
+/// 2. Without an install mode, the npm compatibility wrapper supplies its Node
+///    and launcher paths. Direct native invocations use the running binary.
 fn mmcg_entry(mmcg_binary: &Path) -> Result<Value, &'static str> {
     #[cfg(test)]
     if let Some(entry) = TEST_CANONICAL_ENTRY.with(|slot| slot.borrow().clone()) {
@@ -350,8 +347,8 @@ fn npm_launcher_entry(platform: NpmLauncherPlatform, command: &str, args: Vec<St
     }
 }
 
-/// The `node <launcher> serve` entry setup writes for a project-local npm
-/// install. Doctor accepts a registration through the same rule.
+/// The `node <launcher> serve` entry setup writes for npm installs.
+/// Doctor accepts a registration through the same rule.
 pub(crate) fn npm_project_launcher(node: &Path, launcher: &Path) -> bool {
     let plain = |path: &Path| {
         path.is_absolute()
@@ -442,9 +439,18 @@ fn mmcg_entry_for_platform(
             Ok(npm_launcher_entry(platform, command, vec!["serve".into()]))
         }
         _ => {
-            // No env var → invoked directly (cargo install, manual build, etc.).
-            // Absolute path of the running binary guarantees the MCP client
-            // launches the exact binary the user just ran.
+            if install_mode.is_none() {
+                let launcher = std::env::var_os("MASTERMIND_LAUNCHER_JS");
+                let node = std::env::var_os("MASTERMIND_NODE");
+                if launcher.is_some() || node.is_some() {
+                    let launcher = PathBuf::from(launcher.ok_or("npm_launcher_path_invalid")?);
+                    let node = PathBuf::from(node.ok_or("node_path_missing")?);
+                    if !npm_project_launcher(&node, &launcher) {
+                        return Err("npm_launcher_path_invalid");
+                    }
+                    return Ok(json!({"command":node,"args":[launcher,"serve"]}));
+                }
+            }
             let command = mmcg_binary.to_str().ok_or("mmcg_binary_path_not_utf8")?;
             Ok(json!({
                 "command": command,
@@ -3004,6 +3010,8 @@ mod tests {
             "MASTERMIND_INSTALL_MODE",
             "MASTERMIND_VERSION",
             "MASTERMIND_PACKAGE",
+            "MASTERMIND_LAUNCHER_JS",
+            "MASTERMIND_NODE",
         ]);
         let entry = mmcg_entry(Path::new("/opt/cargo/bin/mmcg")).unwrap();
         assert_eq!(
@@ -3011,6 +3019,77 @@ mod tests {
             Some("/opt/cargo/bin/mmcg")
         );
         assert_eq!(entry.get("args"), Some(&serde_json::json!(["serve"])));
+    }
+
+    #[test]
+    fn compatibility_setup_uses_the_npm_launcher_without_an_install_mode() {
+        let _guard = EnvGuard::clear(&[
+            "MASTERMIND_INSTALL_MODE",
+            "MASTERMIND_LAUNCHER_JS",
+            "MASTERMIND_NODE",
+        ]);
+        let root = if cfg!(windows) {
+            "C:/project"
+        } else {
+            "/project"
+        };
+        let launcher =
+            Path::new(root).join("node_modules/@xcraftmind/mastermind/bin/mastermind.js");
+        let node = Path::new(root).join("bin/node");
+        std::env::set_var("MASTERMIND_LAUNCHER_JS", &launcher);
+        std::env::set_var("MASTERMIND_NODE", &node);
+
+        for platform in [NpmLauncherPlatform::Other, NpmLauncherPlatform::Windows] {
+            let entry = mmcg_entry_for_platform(Path::new("/cached/mmcg"), platform).unwrap();
+            assert_eq!(entry, json!({"command":node,"args":[launcher,"serve"]}));
+            assert!(crate::workflow_audit::valid_mmcg_registration_entry(&entry));
+        }
+        assert_eq!(
+            hook_entry(Path::new("/cached/mmcg")).unwrap(),
+            vec![node.to_str().unwrap(), launcher.to_str().unwrap()]
+        );
+        assert!(std::env::var_os("MASTERMIND_INSTALL_MODE").is_none());
+    }
+
+    #[test]
+    fn compatibility_setup_rejects_incomplete_or_invalid_launcher_hints() {
+        let _guard = EnvGuard::clear(&[
+            "MASTERMIND_INSTALL_MODE",
+            "MASTERMIND_LAUNCHER_JS",
+            "MASTERMIND_NODE",
+        ]);
+        let root = if cfg!(windows) {
+            "C:/project"
+        } else {
+            "/project"
+        };
+        let launcher = Path::new(root).join("bin/mastermind.js");
+        let node = Path::new(root).join("bin/node");
+        std::env::set_var("MASTERMIND_LAUNCHER_JS", &launcher);
+        assert_eq!(
+            mmcg_entry(Path::new("/cached/mmcg")),
+            Err("node_path_missing")
+        );
+        std::env::set_var("MASTERMIND_NODE", &node);
+        std::env::remove_var("MASTERMIND_LAUNCHER_JS");
+        assert_eq!(
+            mmcg_entry(Path::new("/cached/mmcg")),
+            Err("npm_launcher_path_invalid")
+        );
+        std::env::set_var(
+            "MASTERMIND_LAUNCHER_JS",
+            Path::new(root).join("bin/other.js"),
+        );
+        assert_eq!(
+            mmcg_entry(Path::new("/cached/mmcg")),
+            Err("npm_launcher_path_invalid")
+        );
+        std::env::set_var("MASTERMIND_LAUNCHER_JS", &launcher);
+        std::env::set_var("MASTERMIND_NODE", Path::new(root).join("bin/sh"));
+        assert_eq!(
+            mmcg_entry(Path::new("/cached/mmcg")),
+            Err("npm_launcher_path_invalid")
+        );
     }
 
     #[cfg(unix)]
@@ -3022,6 +3101,8 @@ mod tests {
             "MASTERMIND_INSTALL_MODE",
             "MASTERMIND_VERSION",
             "MASTERMIND_PACKAGE",
+            "MASTERMIND_LAUNCHER_JS",
+            "MASTERMIND_NODE",
         ]);
         let root = tmp("non_utf8_binary");
         let binary = PathBuf::from(std::ffi::OsString::from_vec(

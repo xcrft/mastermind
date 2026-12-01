@@ -122,7 +122,9 @@ npm-smoke-native:
         *) echo "unsupported native npm smoke target: $target" >&2; exit 2 ;;
     esac
     cargo build --release --manifest-path {{MMCG}}/Cargo.toml --locked
-    ./scripts/build-npm-packages.sh "$target" "{{MMCG}}/target/release/$executable"
+    native="${CARGO_TARGET_DIR:-{{MMCG}}/target}/release/$executable"
+    native="$(cd "$(dirname "$native")" && pwd)/$(basename "$native")"
+    ./scripts/build-npm-packages.sh "$target" "$native"
     bash scripts/stage-npm-share.sh
 
     smoke_root=$(mktemp -d)
@@ -133,6 +135,7 @@ npm-smoke-native:
     (cd "npm/platforms/$variant" && npm pack --pack-destination "$pack_dir")
 
     bash scripts/smoke-packed-npm-release.sh "$pack_dir" npm/mastermind/package.json "$variant"
+    MMCG_TEST_BINARY="$native" node --test npm/mastermind/test/runtime-native.test.js
 
 # Test audit publication, document snapshots, eval harnesses and the selection case list, without a model or build.
 eval-harness:

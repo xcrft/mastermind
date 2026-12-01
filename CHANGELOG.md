@@ -148,6 +148,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- npm launchers prepare immutable native copies under
+  `~/.mastermind/runtimes/v1/` on every supported platform, so established MCP
+  sessions no longer keep the executable inside `node_modules` open during an
+  update. Operating-system locks protect active copies and background workers.
+  Automatic cleanup keeps all active copies and two inactive copies per
+  platform. The first Windows upgrade may still need old sessions stopped,
+  and existing direct-native MCP registrations need migration through `setup`.
+  A new launch can still overlap npm replacement during preparation.
+- The npm `mmcg` compatibility entrypoint registers the package launcher for MCP
+  and hooks, so setup no longer saves a native path that cleanup can remove. Direct cargo
+  setup and the compatibility entrypoint's `init` workflow defaults stay the same.
 - Updated `sha2` from the yanked 0.11.2 release to 0.11.3.
 - `just test-linux` builds outside temporary directories and reaps orphaned
   child processes through an init process. Launcher trust tests now exercise

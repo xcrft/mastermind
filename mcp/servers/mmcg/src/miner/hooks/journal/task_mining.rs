@@ -407,6 +407,23 @@ impl Journal {
         )?)
     }
 
+    pub fn task_finalizer_ready(
+        &self,
+        episode: &str,
+        owner: &str,
+        now: i64,
+    ) -> Result<bool, Error> {
+        self.conn
+            .query_row(
+                "SELECT reason='runtime_ready' FROM hook_task_finalization
+                WHERE episode=?1 AND owner=?2 AND lease_until>?3 AND completed=0",
+                params![episode, owner, now],
+                |row| Ok(row.get::<_, Option<bool>>(0)?.unwrap_or(false)),
+            )
+            .optional()?
+            .ok_or_else(|| "task finalizer ownership changed".into())
+    }
+
     pub fn renew_task_finalizer(&self, episode: &str, owner: &str, now: i64) -> Result<(), Error> {
         if self.conn.execute(
             "UPDATE hook_task_finalization SET lease_until=?3
@@ -689,5 +706,77 @@ mod finalizer_tests {
         .unwrap();
         assert!(!db.claim_task_finalizer("episode", "other", 111).unwrap());
         assert!(db.claim_task_finalizer("episode", "other", 119).unwrap());
+    }
+
+    #[test]
+    fn readiness_requires_the_current_owner_episode_reason_and_live_lease() {
+        let (_directory, db) = submitted_episode();
+        assert!(db.claim_task_finalizer("episode", "first", 100).unwrap());
+        assert!(!db.task_finalizer_ready("episode", "first", 100).unwrap());
+        db.record_task_finalizer(
+            "episode",
+            "first",
+            FinalizerState::Waiting("transcript_pending", 101),
+        )
+        .unwrap();
+        assert!(!db.task_finalizer_ready("episode", "first", 101).unwrap());
+        db.record_task_finalizer(
+            "episode",
+            "first",
+            FinalizerState::Waiting("runtime_ready", 102),
+        )
+        .unwrap();
+        assert!(db.task_finalizer_ready("episode", "first", 102).unwrap());
+        assert!(db.task_finalizer_ready("other", "first", 102).is_err());
+        assert!(db.task_finalizer_ready("episode", "other", 102).is_err());
+        assert!(db.task_finalizer_ready("episode", "first", 112).is_err());
+        assert!(db
+            .claim_task_finalizer("episode", "replacement", 112)
+            .unwrap());
+        assert!(db.task_finalizer_ready("episode", "first", 112).is_err());
+        assert!(db
+            .record_task_finalizer(
+                "episode",
+                "first",
+                FinalizerState::Waiting("runtime_ready", 112),
+            )
+            .is_err());
+        assert!(!db
+            .task_finalizer_ready("episode", "replacement", 112)
+            .unwrap());
+        db.record_task_finalizer("episode", "replacement", FinalizerState::Completed(None))
+            .unwrap();
+        assert!(db
+            .task_finalizer_ready("episode", "replacement", 112)
+            .is_err());
+    }
+
+    #[test]
+    fn failed_start_releases_only_its_owner_for_recovery() {
+        let (_directory, db) = submitted_episode();
+        assert!(db.claim_task_finalizer("episode", "first", 100).unwrap());
+        assert!(db
+            .claim_task_finalizer("episode", "replacement", 110)
+            .unwrap());
+        assert!(db
+            .record_task_finalizer(
+                "episode",
+                "first",
+                FinalizerState::Pending("finalizer_start_failed"),
+            )
+            .is_err());
+        assert!(db
+            .owns_task_finalizer("episode", "replacement", 110)
+            .unwrap());
+        db.record_task_finalizer(
+            "episode",
+            "replacement",
+            FinalizerState::Pending("finalizer_start_failed"),
+        )
+        .unwrap();
+        let record = task_finalization(&db.conn, "episode").unwrap().unwrap();
+        assert_eq!(record["status"], "pending");
+        assert_eq!(record["reason"], "finalizer_start_failed");
+        assert!(db.claim_task_finalizer("episode", "retry", 110).unwrap());
     }
 }

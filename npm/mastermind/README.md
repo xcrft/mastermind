@@ -41,6 +41,29 @@ the hook definitions in `/hooks`.
 The platform binaries are separate packages, listed in the
 [package manifest](https://github.com/xcrft/mastermind/blob/main/npm/mastermind/package.json).
 
+## Native runtime storage and updates
+
+Both npm launchers run a short native preparation process, then execute an
+immutable native copy under `~/.mastermind/runtimes/v1/`, outside `node_modules`.
+This works on every supported platform. Each copy is bound to the platform
+package, version and native file digest. Operating-system shared locks keep
+active copies, including those used by native background workers, out of
+automatic cleanup. Each launch keeps all active copies and the two newest
+inactive copies per platform.
+
+Sessions started through these launchers keep running during npm updates. New
+sessions use the updated installation. A new launch can still overlap package
+replacement during preparation. If it fails, finish the update and retry the
+launch. Unsafe paths, damaged copies and permission failures stop startup with an
+error instead of running a long-lived command from the npm installation.
+
+The first Windows upgrade may need old MCP sessions stopped once because older
+launchers run the executable inside `node_modules`. Existing direct-native MCP
+registrations need migration too. Preview the appropriate `mastermind setup`
+command, then apply it with `--write`. If setup reports a customized entry,
+review it before using `--write --force`, which saves a backup and replaces the
+`mmcg` entry. See [update and migration steps](https://github.com/xcrft/mastermind/blob/main/docs/getting-started.md#native-processes-during-an-update).
+
 ## Documentation
 
 | Guide | Covers |

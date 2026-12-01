@@ -163,19 +163,24 @@ inventory.
 | Command without a root | `.mastermind/mmcg.db` in the current directory |
 | `serve` | `.mastermind/mmcg.db` in the current directory, or that of `serve --root PATH`. The path is not moved up to the Git top level. `serve` creates that file only inside a Git work tree |
 | `concept`, `concept-review` | `<repository root>/.mastermind/mmcg.db` |
-| Override | `--index <path>` or `MMCG_INDEX_PATH`. Both skip the Git and leftover checks, so `mastermind doctor` warns when a project MCP config sets `MMCG_INDEX_PATH` |
+| Override | `--index <path>` or `MMCG_INDEX_PATH`. Both skip the Git and leftover checks, so `mastermind doctor` warns when a project MCP config, `.vscode/mcp.json` included, sets `MMCG_INDEX_PATH` or passes `--index` in `args` |
 
 The index records its canonical project root on the first run and rejects any
 other root before a write, so use a separate `--index` for another root. In a
 Git work tree, an index with no recorded root and no graph rows, as a `serve`
 session that ended before its first index finished leaves it, is bound by the
 next run on that root, `serve` included. Emptiness compares the file with the
-schema a fresh index builds in memory. Every user table may hold no rows,
-except `meta` and the shadow tables of real FTS5 virtual tables, which are
-found from their `CREATE VIRTUAL TABLE ... USING fts5` entries, not from a
-name pattern. A table or column a fresh index does not have counts as data
-even when the table is empty, and so does a planted trigger or view, so that
-leftover is not claimed. An unrooted file that still holds graph rows or such planted
+whole schema a fresh index builds in memory, read from `sqlite_master` and
+SQLite's pragmas: tables, column types, defaults and keys, indexes, `WITHOUT
+ROWID`, `STRICT`, foreign keys, triggers, views and virtual table arguments.
+Every user table may hold no rows, except `meta` and the shadow tables of real
+FTS5 virtual tables, which are found from their `CREATE VIRTUAL TABLE ...
+USING fts5` entries, not from a name pattern. Any difference counts as data
+even when every table is empty, so that leftover is not claimed. A leftover
+from another schema version, or with another `user_version` or
+`application_id`, answers `schema_incompatible` and names its schema version
+and the one this mastermind uses. An older one is migrated in memory first,
+and an empty one is still claimed. An unrooted file that still holds graph rows or such planted
 objects is not claimed and not served. The answer is `leftover_unrooted`
 (leftover index has data but no root). In a Git work tree, a leftover that
 records another root stays unread. CLI index commands (`status`, `query`,
@@ -278,7 +283,7 @@ for a source that differs from the recorded commit and
 | Code | Meaning | Fix |
 |---|---|---|
 | `index_missing` | No index file, an empty one, or one that never indexed a repository | `mastermind index .` |
-| `schema_incompatible` | The index has an older or newer schema than this binary. A newer extractor or concept contract prints the same sentence as `query` instead, which names the contract | `mastermind index .` for an older one, a newer mastermind for a newer one |
+| `schema_incompatible` | The index has an older or newer schema than this binary. A newer extractor or concept contract prints the same sentence as `query` instead, which names the contract. For an unrooted leftover from another schema version, the guidance names both versions | `mastermind index .` for an older one, a newer mastermind for a newer one. Move an unrooted leftover away first |
 | `index_unavailable` | The file exists but does not open as an index | Move it away and run `mastermind index .` |
 | `index_stale` | A source file differs from the index, the index was built by an older extractor and could not be rebuilt, a leftover in a Git work tree records another root, or another case in the list below | `mastermind index .` for a stale repository index. For a leftover that records another root, leave that file as it is and index a new database |
 | `index_rebuild_required` | The index was built by an older extractor and its rebuild did not fit `MMCG_QUERY_BUDGET_MS` | `mastermind index .` or a larger `MMCG_QUERY_BUDGET_MS` |

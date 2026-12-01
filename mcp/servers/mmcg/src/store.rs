@@ -3701,6 +3701,10 @@ fn encode_sqlite_uri_path(path: &[u8]) -> Vec<u8> {
 /// skip the default-index Git and leftover checks.
 pub const INDEX_PATH_ENV: &str = "MMCG_INDEX_PATH";
 
+/// Long option that selects the index path, written `--index` on a command
+/// line.
+pub const INDEX_PATH_OPTION: &str = "index";
+
 /// Why `serve` or the CLI declined a leftover or missing work tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServeRefusal {
@@ -3713,6 +3717,9 @@ pub enum ServeRefusal {
     LeftoverUnrooted,
     /// The leftover index records another repository root.
     OtherRoot,
+    /// The leftover index has no root and another schema version wrote it.
+    /// `found` is its recorded schema version when that is a number.
+    LeftoverOtherVersion { found: Option<u64> },
 }
 
 impl ServeRefusal {
@@ -3722,11 +3729,21 @@ impl ServeRefusal {
             Self::GitUnavailable => "git_unavailable",
             Self::LeftoverUnrooted => "leftover_unrooted",
             Self::OtherRoot => "index_stale",
+            Self::LeftoverOtherVersion { .. } => "schema_incompatible",
         }
     }
 
-    pub fn guidance(self) -> &'static str {
-        match self {
+    pub fn guidance(self) -> String {
+        let text = match self {
+            Self::LeftoverOtherVersion { found } => {
+                let found = found.map_or_else(
+                    || "an unknown schema version".to_string(),
+                    |found| format!("schema version {found}"),
+                );
+                return format!(
+                    "leftover index has no root and was written with {found}, but this mastermind uses schema version {SCHEMA_VERSION}, so it is not claimed or migrated. The file is left as it is. Move it away, then run `mastermind index .`."
+                );
+            }
             Self::OutsideGitWorkTree => {
                 "outside a Git work tree. Start from a repository, or pass --root PATH to one. A leftover .mastermind/mmcg.db in this folder is left as it is."
             }
@@ -3739,7 +3756,8 @@ impl ServeRefusal {
             Self::OtherRoot => {
                 "this folder's leftover index records another repository root, so it is not used. The file is left as it is."
             }
-        }
+        };
+        text.to_string()
     }
 
     pub fn cli_error(self) -> String {
@@ -3752,6 +3770,7 @@ impl ServeRefusal {
 pub enum IndexTrustIssue {
     LeftoverUnrooted,
     OtherRoot,
+    LeftoverOtherVersion { found: Option<u64> },
 }
 
 impl IndexTrustIssue {
@@ -3759,6 +3778,7 @@ impl IndexTrustIssue {
         match self {
             Self::LeftoverUnrooted => ServeRefusal::LeftoverUnrooted,
             Self::OtherRoot => ServeRefusal::OtherRoot,
+            Self::LeftoverOtherVersion { found } => ServeRefusal::LeftoverOtherVersion { found },
         }
     }
 
@@ -4003,14 +4023,166 @@ fn fts5_shadow_table_names(connection: &Connection) -> SqlResult<HashSet<String>
     Ok(shadows)
 }
 
+/// What an unrooted leftover holds, compared with a fresh index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftoverContent {
+    /// The same schema as a fresh index, or part of it, and no project rows.
+    Empty,
+    /// Rows, or a schema object that differs from a fresh index.
+    Data,
+    /// Another schema version wrote it, so it cannot be compared. `found` is
+    /// the recorded `schema_version` when it is a number.
+    OtherVersion { found: Option<u64> },
+}
+
 /// The schema a fresh index has, read back from SQLite so it never drifts
 /// from `init_schema`. Leftovers are compared to it structurally.
 struct OfficialSchema {
-    triggers_and_views: HashMap<(String, String), String>,
-    table_columns: HashMap<String, HashSet<String>>,
+    schema_version: Option<String>,
+    pragmas: (i64, i64),
+    used_bytes: i64,
+    objects: HashMap<(String, String), String>,
 }
 
-fn schema_objects(connection: &Connection) -> SqlResult<Vec<(String, String, String)>> {
+/// Collapse whitespace outside quotes and lowercase everything outside
+/// quotes, so two spellings of the same statement compare equal.
+fn normalise_sql(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut quote: Option<char> = None;
+    let mut pending_space = false;
+    for c in sql.chars() {
+        if let Some(close) = quote {
+            out.push(c);
+            if c == close {
+                quote = None;
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            let joins = out
+                .chars()
+                .last()
+                .is_some_and(|last| last == '(' || last == ',')
+                || c == ')'
+                || c == ',';
+            if !joins {
+                out.push(' ');
+            }
+            pending_space = false;
+        }
+        match c {
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            '[' => {
+                quote = Some(']');
+                out.push(c);
+            }
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+/// One line per row of a table-valued pragma, so a whole pragma compares as
+/// text. Values keep their SQLite type.
+fn pragma_rows(connection: &Connection, sql: &str, arguments: &[&str]) -> SqlResult<Vec<String>> {
+    let mut statement = connection.prepare(sql)?;
+    let columns = statement.column_count();
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(arguments), |row| {
+            let mut line = Vec::with_capacity(columns);
+            for index in 0..columns {
+                let value = match row.get_ref(index)? {
+                    rusqlite::types::ValueRef::Null => "null".to_string(),
+                    rusqlite::types::ValueRef::Integer(value) => value.to_string(),
+                    rusqlite::types::ValueRef::Real(value) => value.to_string(),
+                    rusqlite::types::ValueRef::Text(value) => {
+                        format!("'{}'", String::from_utf8_lossy(value))
+                    }
+                    rusqlite::types::ValueRef::Blob(value) => format!("x{}", value.len()),
+                };
+                line.push(value);
+            }
+            Ok(line.join("|"))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// A normalised description of one table: its kind, column count, `WITHOUT
+/// ROWID` and `STRICT` flags, every column with its type, default, `NOT NULL`
+/// and key position, every index with its columns, sort order and collation,
+/// and every foreign key. Columns are sorted by name, because a column added
+/// by `ALTER TABLE` lands at the end. A virtual table also keeps its
+/// normalised `CREATE` statement, which holds the module arguments.
+fn describe_table(connection: &Connection, name: &str, sql: &str) -> SqlResult<String> {
+    let mut parts = pragma_rows(
+        connection,
+        "SELECT type, ncol, wr, strict FROM pragma_table_list WHERE schema = 'main' AND name = ?1",
+        &[name],
+    )?;
+    let mut columns = pragma_rows(
+        connection,
+        "SELECT name, upper(type), \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(?1)",
+        &[name],
+    )?;
+    columns.sort();
+    parts.extend(columns);
+    let mut statement =
+        connection.prepare("SELECT name FROM pragma_index_list(?1) ORDER BY name")?;
+    let index_names = statement
+        .query_map([name], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for index_name in index_names {
+        parts.extend(pragma_rows(
+            connection,
+            "SELECT name, \"unique\", origin, partial FROM pragma_index_list(?1) WHERE name = ?2",
+            &[name, &index_name],
+        )?);
+        parts.extend(pragma_rows(
+            connection,
+            "SELECT seqno, cid, name, \"desc\", coll, key FROM pragma_index_xinfo(?1)",
+            &[&index_name],
+        )?);
+        let index_sql = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                [&index_name],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(index_sql) = index_sql {
+            parts.push(normalise_sql(&index_sql));
+        }
+    }
+    parts.extend(pragma_rows(
+        connection,
+        "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete, \"match\" FROM pragma_foreign_key_list(?1)",
+        &[name],
+    )?);
+    // A virtual table keeps its module arguments only in its statement.
+    if parts
+        .first()
+        .is_some_and(|kind| kind.starts_with("'virtual'|"))
+    {
+        parts.push(normalise_sql(sql));
+    }
+    Ok(parts.join(
+        "
+",
+    ))
+}
+
+/// Every table, trigger and view in `main`, keyed by kind and name, with a
+/// normalised description. Indexes are part of the table they belong to.
+fn describe_schema(connection: &Connection) -> SqlResult<HashMap<(String, String), String>> {
     let mut statement = connection.prepare(
         "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'trigger', 'view') AND name NOT LIKE 'sqlite_%'",
     )?;
@@ -4023,33 +4195,62 @@ fn schema_objects(connection: &Connection) -> SqlResult<Vec<(String, String, Str
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+    let mut objects = HashMap::new();
+    for (kind, name, sql) in rows {
+        let description = if kind == "table" {
+            describe_table(connection, &name, &sql)?
+        } else {
+            normalise_sql(&sql)
+        };
+        objects.insert((kind, name), description);
+    }
+    Ok(objects)
 }
 
-/// Every column SQLite reports for `table`, hidden ones included.
-fn table_column_names(connection: &Connection, table: &str) -> SqlResult<HashSet<String>> {
-    let mut statement = connection.prepare("SELECT name FROM pragma_table_xinfo(?1)")?;
-    let columns = statement
-        .query_map([table], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
-    Ok(columns)
+/// The `user_version` and `application_id` header fields, which a writer
+/// uses to mark its file format.
+fn version_pragmas(connection: &Connection) -> SqlResult<(i64, i64)> {
+    let user_version = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let application_id = connection.query_row("PRAGMA application_id", [], |row| row.get(0))?;
+    Ok((user_version, application_id))
+}
+
+/// Bytes in pages that hold something, free pages left out.
+fn used_bytes(connection: &Connection) -> SqlResult<i64> {
+    connection.query_row(
+        "SELECT (page_count - freelist_count) * page_size FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Copy a leftover into memory and run this binary's migration on the copy.
+/// The file itself is not changed.
+fn migrated_in_memory(connection: &Connection) -> SqlResult<Store> {
+    let mut memory = Connection::open_in_memory()?;
+    rusqlite::backup::Backup::new(connection, &mut memory)?.run_to_completion(
+        256,
+        std::time::Duration::ZERO,
+        None,
+    )?;
+    let store = Store::from_connection(
+        memory,
+        PathBuf::from(":memory:"),
+        None,
+        None,
+        Arc::new(AtomicU8::new(INTERRUPT_NONE)),
+    )?;
+    store.init_schema()?;
+    Ok(store)
 }
 
 fn load_official_schema() -> SqlResult<OfficialSchema> {
     let store = Store::open_ephemeral()?;
-    let mut triggers_and_views = HashMap::new();
-    let mut table_columns = HashMap::new();
-    for (kind, name, sql) in schema_objects(&store.conn)? {
-        if kind == "table" {
-            let columns = table_column_names(&store.conn, &name)?;
-            table_columns.insert(name, columns);
-        } else {
-            triggers_and_views.insert((kind, name), sql);
-        }
-    }
     Ok(OfficialSchema {
-        triggers_and_views,
-        table_columns,
+        schema_version: stored_schema_version(&store.conn)?,
+        pragmas: version_pragmas(&store.conn)?,
+        used_bytes: used_bytes(&store.conn)?,
+        objects: describe_schema(&store.conn)?,
     })
 }
 
@@ -4062,36 +4263,86 @@ fn official_schema() -> SqlResult<&'static OfficialSchema> {
     Ok(SCHEMA.get_or_init(|| loaded))
 }
 
-/// Rows, extra tables, extra columns, and planted triggers or views the
-/// indexer and `serve` refuse to bind to a root. Everything is compared with
-/// the schema a fresh index builds. A table a fresh index lacks counts as
-/// data even when it is empty. A table with a column a fresh index lacks
-/// counts as data too, FTS5 shadow tables included. `meta` and real FTS5
-/// shadow tables may hold rows, because they keep module config without
+/// Compare a leftover with the schema a fresh index builds in memory. A file
+/// with no schema objects is empty. A different `schema_version`,
+/// `user_version` or `application_id` means another version wrote it. An
+/// older schema is migrated in memory first and counts as empty when the
+/// copy is. Anything else from another version is `OtherVersion`.
+/// Otherwise every table, trigger and view must match the fresh one exactly
+/// after normalising, indexes, column types and `WITHOUT ROWID` included. An
+/// object a fresh index has and the leftover lacks is fine. `meta` and real
+/// FTS5 shadow tables may hold rows, because they keep module config without
 /// project data. Any other table with rows means the leftover is not empty.
-/// A table or column an older schema lacks counts as empty.
-fn connection_has_unbound_data(connection: &Connection) -> SqlResult<bool> {
+fn inspect_leftover_content(connection: &Connection) -> SqlResult<LeftoverContent> {
     let official = official_schema()?;
-    let shadows = fts5_shadow_table_names(connection)?;
-    let mut tables = Vec::new();
-    for (kind, name, sql) in schema_objects(connection)? {
-        if kind == "table" {
-            tables.push(name);
-            continue;
+    // A table SQLite cannot describe, such as a virtual table whose module is
+    // not built in, is not something a fresh index has.
+    let Ok(objects) = describe_schema(connection) else {
+        return Ok(LeftoverContent::Data);
+    };
+    let any_object: bool =
+        connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master)", [], |row| {
+            row.get(0)
+        })?;
+    if !any_object {
+        return Ok(LeftoverContent::Empty);
+    }
+    if tables_hold_rows(connection, &objects).unwrap_or(true) {
+        return Ok(LeftoverContent::Data);
+    }
+    let pragmas_match = version_pragmas(connection)? == official.pragmas;
+    let stored = stored_schema_version(connection)?;
+    if stored != official.schema_version || !pragmas_match {
+        let found = stored.and_then(|value| value.parse::<u64>().ok());
+        let current = official
+            .schema_version
+            .as_deref()
+            .and_then(|value| value.parse::<u64>().ok());
+        // An older schema can only be compared after this binary migrates
+        // it, so migrate a copy in memory. An empty older schema is never
+        // bigger than twice a fresh one, so a bigger file is not copied.
+        let older = matches!((found, current), (Some(found), Some(current)) if found < current);
+        if older && pragmas_match && used_bytes(connection)? <= official.used_bytes * 2 {
+            if let Ok(migrated) = migrated_in_memory(connection) {
+                if inspect_leftover_content(&migrated.conn)? == LeftoverContent::Empty {
+                    return Ok(LeftoverContent::Empty);
+                }
+            }
         }
-        match official.triggers_and_views.get(&(kind, name)) {
-            Some(expected) if expected == &sql => {}
-            _ => return Ok(true),
+        return Ok(LeftoverContent::OtherVersion { found });
+    }
+    for (key, description) in &objects {
+        if official.objects.get(key) != Some(description) {
+            return Ok(LeftoverContent::Data);
         }
     }
-    for name in tables {
-        let Some(expected_columns) = official.table_columns.get(&name) else {
-            return Ok(true);
-        };
-        if !table_column_names(connection, &name)?.is_subset(expected_columns) {
-            return Ok(true);
-        }
-        if name == "meta" || shadows.contains(&name) {
+    if tables_hold_rows(connection, &objects).unwrap_or(true) {
+        return Ok(LeftoverContent::Data);
+    }
+    // An index on no known table, such as one left after its table changed.
+    let mut statement = connection.prepare(
+        "SELECT tbl_name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'",
+    )?;
+    let owners = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if owners
+        .iter()
+        .any(|owner| !objects.contains_key(&("table".to_string(), owner.clone())))
+    {
+        return Ok(LeftoverContent::Data);
+    }
+    Ok(LeftoverContent::Empty)
+}
+
+/// True when a table other than `meta` or a real FTS5 shadow table has a row.
+fn tables_hold_rows(
+    connection: &Connection,
+    objects: &HashMap<(String, String), String>,
+) -> SqlResult<bool> {
+    let shadows = fts5_shadow_table_names(connection)?;
+    for (kind, name) in objects.keys() {
+        if kind != "table" || name == "meta" || shadows.contains(name) {
             continue;
         }
         let escaped = name.replace('"', "\"\"");
@@ -4105,6 +4356,10 @@ fn connection_has_unbound_data(connection: &Connection) -> SqlResult<bool> {
         }
     }
     Ok(false)
+}
+
+fn connection_has_unbound_data(connection: &Connection) -> SqlResult<bool> {
+    Ok(inspect_leftover_content(connection)? != LeftoverContent::Empty)
 }
 
 fn index_sidecar_exists(db_path: &Path, suffix: &str) -> bool {
@@ -4476,18 +4731,23 @@ impl Store {
         if !db_path.is_file() {
             return Ok(None);
         }
-        let (stored_root, unbound) = with_inspect_connection(db_path, |inspect| {
-            Ok((
-                connection_index_root(inspect)?,
-                connection_has_unbound_data(inspect)?,
-            ))
+        let (stored_root, content) = with_inspect_connection(db_path, |inspect| {
+            let stored_root = connection_index_root(inspect)?;
+            let content = match stored_root {
+                Some(_) => None,
+                None => Some(inspect_leftover_content(inspect)?),
+            };
+            Ok((stored_root, content))
         })?;
-        match stored_root.as_deref() {
-            None if unbound || unrooted_index_has_sidecars(db_path) => {
-                Ok(Some(IndexTrustIssue::LeftoverUnrooted))
+        match (stored_root.as_deref(), content) {
+            (None, Some(LeftoverContent::OtherVersion { found })) => {
+                Ok(Some(IndexTrustIssue::LeftoverOtherVersion { found }))
             }
-            None => Ok(None),
-            Some(stored) => {
+            (None, Some(LeftoverContent::Empty)) if !unrooted_index_has_sidecars(db_path) => {
+                Ok(None)
+            }
+            (None, _) => Ok(Some(IndexTrustIssue::LeftoverUnrooted)),
+            (Some(stored), _) => {
                 let stored = PathBuf::from(stored).canonicalize().ok();
                 let work_tree = work_tree.canonicalize().ok();
                 match (stored, work_tree) {
@@ -11674,6 +11934,17 @@ mod tests {
     /// Build an unrooted leftover in a Git work tree, change it with `sql`, and
     /// check that `serve` declines it and leaves every byte as it was.
     fn assert_serve_declines_unrooted_leftover(sql: &str) {
+        assert_eq!(
+            serve_refusal_for_unrooted_leftover(sql),
+            Some(ServeRefusal::LeftoverUnrooted),
+            "{sql}"
+        );
+    }
+
+    /// Build an unrooted leftover in a Git work tree, change it with `sql`,
+    /// open it for `serve`, check that no byte changed and no root was
+    /// written, and return the refusal.
+    fn serve_refusal_for_unrooted_leftover(sql: &str) -> Option<ServeRefusal> {
         let root = tempfile::tempdir().unwrap();
         git_init(root.path());
         let state = root.path().join(".mastermind");
@@ -11699,11 +11970,7 @@ mod tests {
         assert!(!unrooted_index_has_sidecars(&expected), "{sql}");
         let before = directory_bytes(&state);
         let served = Store::open_for_serve(&expected, Some(root.path())).unwrap();
-        assert_eq!(
-            served.serve_refusal(),
-            Some(ServeRefusal::LeftoverUnrooted),
-            "{sql}"
-        );
+        let refusal = served.serve_refusal();
         assert!(served.managed_root().is_none(), "{sql}");
         drop(served);
         assert_eq!(directory_bytes(&state), before, "{sql}");
@@ -11713,6 +11980,91 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        refusal
+    }
+
+    #[test]
+    fn managed_serve_open_compares_the_whole_schema_with_a_fresh_index() {
+        let fresh = Store::open_ephemeral().unwrap();
+        let (table, column): (String, String) = fresh
+            .conn
+            .query_row(
+                "SELECT m.name, c.name FROM sqlite_master m, pragma_table_xinfo(m.name) c
+                 WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND m.name <> 'meta'
+                   AND m.sql NOT LIKE 'CREATE VIRTUAL%' AND c.pk = 0
+                   AND m.name NOT IN (SELECT name FROM pragma_table_list WHERE type <> 'table')
+                   AND m.name NOT IN (SELECT tbl_name FROM sqlite_master WHERE type = 'trigger')
+                 ORDER BY m.name, c.cid LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let rowid_table: String = fresh
+            .conn
+            .query_row(
+                "SELECT name FROM pragma_table_list WHERE schema = 'main' AND wr = 1
+                 AND name NOT IN (SELECT tbl_name FROM sqlite_master WHERE type = 'trigger')
+                 ORDER BY name LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(fresh);
+        for sql in [
+            format!("CREATE INDEX planted_index ON \"{table}\"(\"{column}\")"),
+            format!(
+                "PRAGMA legacy_alter_table = ON;
+                 ALTER TABLE \"{table}\" RENAME TO planted_copy;
+                 CREATE TABLE \"{table}\" AS SELECT * FROM planted_copy WHERE 0;
+                 DROP TABLE planted_copy"
+            ),
+            format!(
+                "PRAGMA legacy_alter_table = ON;
+                 ALTER TABLE \"{rowid_table}\" RENAME TO planted_copy;
+                 CREATE TABLE \"{rowid_table}\" AS SELECT * FROM planted_copy WHERE 0;
+                 DROP TABLE planted_copy"
+            ),
+        ] {
+            assert_serve_declines_unrooted_leftover(&sql);
+        }
+    }
+
+    #[test]
+    fn managed_serve_open_names_the_version_of_a_leftover_from_another_schema() {
+        for (sql, found) in [
+            (
+                "PRAGMA user_version = 7".to_string(),
+                Some(SCHEMA_VERSION.parse::<u64>().unwrap()),
+            ),
+            (
+                format!(
+                    "UPDATE meta SET value = '{}' WHERE key = 'schema_version'",
+                    SCHEMA_VERSION.parse::<u64>().unwrap() + 1
+                ),
+                Some(SCHEMA_VERSION.parse::<u64>().unwrap() + 1),
+            ),
+            (
+                format!(
+                    "UPDATE meta SET value = '{}' WHERE key = 'schema_version';
+                     CREATE TABLE planted_empty(id INTEGER PRIMARY KEY)",
+                    SCHEMA_VERSION.parse::<u64>().unwrap() - 1
+                ),
+                Some(SCHEMA_VERSION.parse::<u64>().unwrap() - 1),
+            ),
+        ] {
+            let refusal = serve_refusal_for_unrooted_leftover(&sql);
+            assert_eq!(
+                refusal,
+                Some(ServeRefusal::LeftoverOtherVersion { found }),
+                "{sql}"
+            );
+            let message = refusal.unwrap().cli_error();
+            assert!(message.starts_with("schema_incompatible: "), "{message}");
+            assert!(
+                message.contains(&format!("uses schema version {SCHEMA_VERSION}")),
+                "{message}"
+            );
+        }
     }
 
     #[test]

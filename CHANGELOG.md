@@ -232,17 +232,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read-only open writes that sidecar in a writable folder. The file is
   inspected from a private copy instead, and the leftover bytes stay as they
   are.
-- Claiming an empty leftover now compares it with the schema a fresh index
-  builds in memory. A table a fresh index does not have counts as data even
-  when it is empty, with or without an index on it. A column a fresh index
-  does not have counts as data too, on FTS5 shadow tables as well. An older
-  schema that lacks a table or column still counts as empty.
+- Claiming an empty leftover now compares its whole schema with the one a
+  fresh index builds in memory, read from `sqlite_master` and SQLite's own
+  pragmas after normalising the SQL text. Tables, columns and their types,
+  defaults and keys, indexes, `WITHOUT ROWID`, `STRICT`, foreign keys,
+  triggers, views and virtual table arguments all count. Any difference is
+  data, so the leftover is not claimed, even when every table is empty. An
+  object a fresh index has and the leftover lacks is still fine.
+- An unrooted leftover from another schema version, or with another
+  `user_version` or `application_id`, answers `schema_incompatible` with a
+  message that names its schema version and the one this mastermind uses. An
+  older leftover is migrated in memory first, so an empty one is still
+  claimed and migrated as before.
 - `mastermind doctor` no longer marks `symbols indexed` as ok with counts from
   an index that belongs to another root. It skips that check, as `index
   freshness` already did. The `MCP config` check warns with
   `index-path-override` when a project config, which the repository controls,
-  sets `MMCG_INDEX_PATH` for `mmcg`, because that path skips the Git and
-  leftover checks.
+  sets `MMCG_INDEX_PATH` for `mmcg` or passes `--index` in its `args`, alone
+  or as `--index=PATH`, because that path skips the Git and leftover checks.
+  `.vscode/mcp.json` is read for this too.
 - `mastermind doctor` treats the `mmcg` entry `init` writes, with
   `env` set to `{"MMCG_PROFILE_CLIENT": <client id>}`, as canonical when that
   id is the client that owns the config file (`.mcp.json` and the Claude user

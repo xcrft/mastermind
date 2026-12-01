@@ -546,8 +546,12 @@ fn prune(cache: &Cache) -> Result<()> {
                     let lease = Lease(lease);
                     let tombstone = format!(".tombstone-{}", nonce()?);
                     drop(dir);
-                    cache.rename(key, &tombstone)?;
+                    // Windows requires closed child handles for directory renames. The global
+                    // admission lock prevents new lease holders after this exclusive probe.
                     drop(lease);
+                    cache.rename(key, &tombstone).map_err(|error| {
+                        format!("runtime prune rename {key} to {tombstone} failed: {error}")
+                    })?;
                     remove_staging(cache, &tombstone)?;
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {}

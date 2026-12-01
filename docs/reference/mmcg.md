@@ -677,6 +677,14 @@ writer wiring without running any agent instructions. It prints one
 `complete` and `context_estimates`. Node IDs are prefixed by kind: `agent:`,
 `skill:`, `model:`, `server:`, `tool:`, `artifact:`, `writer:`.
 
+`mastermind doctor` runs this audit on the source layout (`agents/subagents`
+plus `skills`) and on the project's `.claude` tree, or on `~/.claude` when
+the project has no `.claude` install. A source checkout does not hide the
+installed tree, and a `.claude` directory is still audited when it has no
+`.mastermind-workflow.json`. An unchanged official agent in the source tree
+is an info item. An installed agent that shares a bundled name but not the
+bytes in this binary is a warning that says to reinstall or update.
+
 It exits 0 for complete input with no error diagnostic, 1 for an error
 diagnostic or incomplete input, and 2 for a usage error. Symlinks, non-regular
 files, path escapes, non-UTF-8 Markdown, YAML aliases, anchors, tags, merge
@@ -703,7 +711,8 @@ be the installed binary with `["serve"]`, the `mastermind` launcher, or
 | Diagnostic codes | Kind |
 |---|---|
 | `layout_ambiguous`, `mmcg_server_scope_missing`, `mmcg_registration_missing`, `mcp_registration_entry_invalid`, `mmcg_wildcard_grant`, `mmcg_tool_unknown`, `mmcg_prompt_grant_missing`, `model_unsupported`, `effort_invalid`, `max_turns_invalid`, `tool_allowlist_invalid`, `required_skill_missing`, `readonly_mutation_capability`, `artifact_definition_conflict`, `workflow_declaration_limit_exceeded`, `writer_conflict` | Errors |
-| `tool_grant_unreferenced`, `tools_unreachable`, `role_unconditional` | Informational |
+| `installed_bundled_agent_stale`, `installed_manifest_missing`, `readonly_bash_capability` | Warnings |
+| `tool_grant_unreferenced`, `tools_unreachable`, `role_unconditional`, `official_bundled_agent_copy` | Informational |
 
 ## Optional SCIP semantic overlay
 

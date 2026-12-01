@@ -134,6 +134,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `mastermind doctor` now audits the source workflow layout and the installed
+  `.claude` tree in one run, so a source checkout no longer hides a project or
+  user install. It also audits a `.claude` directory that has no ownership
+  manifest. An unchanged official agent in the source tree is reported as info,
+  not a failure. When an installed agent shares a bundled name but its bytes
+  differ from this binary, the warning says to reinstall or update Mastermind.
 - Agent markdown under `agents/subagents` and
   `mcp/servers/mmcg/embedded/workflow-agents` is forced to LF in
   `.gitattributes`. A Windows checkout with `core.autocrlf=true` used to

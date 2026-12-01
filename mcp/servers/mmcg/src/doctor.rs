@@ -254,8 +254,8 @@ pub fn run_with_index(root: &Path, mmcg_binary: &Path, index_path: &Path) -> Rep
         crate::permission_lint::check(&locations),
         crate::permission_lint::hooks::check(&hooks),
         check_mcp_handshake(index_path, mmcg_binary, &index),
-        check_workflow_mcp_contract(workflow_audit.as_ref()),
-        check_workflow_runtime_contract(workflow_audit.as_ref()),
+        check_workflow_mcp_contract(&workflow_audit),
+        check_workflow_runtime_contract(&workflow_audit),
         check_style_profile(root),
         check_profile_budget(root),
         hook_readiness_check(
@@ -1468,12 +1468,10 @@ fn format_bytes(n: u64) -> String {
     }
 }
 
-fn check_workflow_mcp_contract(
-    report: Option<&crate::workflow_audit::WorkflowAuditReport>,
-) -> Check {
+fn check_workflow_mcp_contract(reports: &[crate::workflow_audit::WorkflowAuditReport]) -> Check {
     workflow_diagnostic_check(
         "subagent MCP scoping",
-        report,
+        reports,
         |code| {
             matches!(
                 code,
@@ -1491,11 +1489,11 @@ fn check_workflow_mcp_contract(
 }
 
 fn check_workflow_runtime_contract(
-    report: Option<&crate::workflow_audit::WorkflowAuditReport>,
+    reports: &[crate::workflow_audit::WorkflowAuditReport],
 ) -> Check {
     workflow_diagnostic_check(
         "subagent runtime contract",
-        report,
+        reports,
         |code| {
             !matches!(
                 code,
@@ -1517,44 +1515,66 @@ fn check_workflow_runtime_contract(
 
 fn workflow_diagnostic_check(
     name: &'static str,
-    report: Option<&crate::workflow_audit::WorkflowAuditReport>,
+    reports: &[crate::workflow_audit::WorkflowAuditReport],
     includes: impl Fn(&str) -> bool,
     ok_message: &str,
 ) -> Check {
-    let Some(report) = report else {
+    if reports.is_empty() {
         return Check {
             name,
             status: Status::Ok,
             message: "no owned Mastermind workflow layout found — nothing to verify".into(),
             hint: None,
         };
-    };
-    let findings = report
-        .diagnostics
-        .iter()
-        .filter(|diagnostic| {
-            includes(&diagnostic.code)
-                && matches!(diagnostic.severity.as_str(), "error" | "warning")
-        })
-        .collect::<Vec<_>>();
-    if findings.is_empty() && report.complete {
+    }
+    let prefix_layout = reports.len() > 1;
+    let mut findings = Vec::new();
+    let mut official_copies = Vec::new();
+    let mut failed = reports.iter().any(|report| !report.complete);
+    for report in reports {
+        for diagnostic in &report.diagnostics {
+            if !includes(&diagnostic.code) {
+                continue;
+            }
+            let line = if prefix_layout {
+                format!(
+                    "{}: {}: {}",
+                    report.layout, diagnostic.code, diagnostic.message
+                )
+            } else {
+                format!("{}: {}", diagnostic.code, diagnostic.message)
+            };
+            match diagnostic.severity.as_str() {
+                "error" => {
+                    failed = true;
+                    findings.push(line);
+                }
+                "warning" => findings.push(line),
+                "info" if diagnostic.code == "official_bundled_agent_copy" => {
+                    official_copies.push(line);
+                }
+                _ => {}
+            }
+        }
+    }
+    if findings.is_empty() && reports.iter().all(|report| report.complete) {
+        let message = if official_copies.is_empty() {
+            ok_message.to_string()
+        } else {
+            official_copies
+                .into_iter()
+                .take(8)
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
         return Check {
             name,
             status: Status::Ok,
-            message: ok_message.into(),
+            message,
             hint: None,
         };
     }
-    let failed = !report.complete
-        || findings
-            .iter()
-            .any(|diagnostic| diagnostic.severity == "error");
-    let summary = findings
-        .iter()
-        .take(8)
-        .map(|diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message))
-        .collect::<Vec<_>>()
-        .join("; ");
+    let summary = findings.into_iter().take(8).collect::<Vec<_>>().join("; ");
     Check {
         name,
         status: if failed { Status::Fail } else { Status::Warn },
@@ -2676,10 +2696,41 @@ mod tests {
             context_estimates: Vec::new(),
         };
 
-        let mcp = check_workflow_mcp_contract(Some(&report));
-        let runtime = check_workflow_runtime_contract(Some(&report));
+        let mcp = check_workflow_mcp_contract(std::slice::from_ref(&report));
+        let runtime = check_workflow_runtime_contract(std::slice::from_ref(&report));
         assert_eq!(mcp.status, Status::Fail);
         assert!(mcp.message.contains("mmcg_server_scope_missing"));
         assert_eq!(runtime.status, Status::Ok);
+    }
+
+    #[test]
+    fn doctor_reports_an_official_source_copy_as_info_not_a_failure() {
+        let report = crate::workflow_audit::WorkflowAuditReport {
+            schema_version: 1,
+            root: "/tmp/workflow".into(),
+            layout: "source".into(),
+            client: None,
+            profile: None,
+            limits: crate::workflow_audit::WorkflowAuditLimits::default(),
+            complete: true,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+            diagnostics: vec![crate::workflow_audit::WorkflowDiagnostic {
+                code: "official_bundled_agent_copy".into(),
+                severity: "info".into(),
+                message: "agents/subagents/mastermind-feedback-collector.md is an unchanged copy of the official bundled agent shipped in this binary".into(),
+                component_id: Some("mastermind-feedback-collector".into()),
+                path: Some("agents/subagents/mastermind-feedback-collector.md".into()),
+                evidence_relation: None,
+            }],
+            context_estimates: Vec::new(),
+        };
+        let runtime = check_workflow_runtime_contract(std::slice::from_ref(&report));
+        assert_eq!(runtime.status, Status::Ok);
+        assert!(
+            runtime.message.contains("official_bundled_agent_copy"),
+            "{}",
+            runtime.message
+        );
     }
 }

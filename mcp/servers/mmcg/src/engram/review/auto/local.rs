@@ -180,14 +180,24 @@ impl Seal {
         private_dir(&home.join(".mastermind"))?;
         let mut key = [0_u8; 32];
         getrandom::fill(&mut key).map_err(|error| std::io::Error::other(error.to_string()))?;
-        match private_file(&home.join(KEY)) {
-            Ok(mut file) => {
-                file.write_all(crate::hex::encode(&key).as_bytes())?;
-                file.sync_all()?;
-            }
-            // Another process created it first. Use that one.
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+        let target = home.join(KEY);
+        // An empty or short file is what a writer that died left. Remove it.
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
+            let _ = std::fs::remove_file(&target);
+        }
+        let staged = home.join(format!(
+            ".mastermind/engram-review.key.{}",
+            crate::hex::encode(&key[..8])
+        ));
+        let mut file = private_file(&staged)?;
+        file.write_all(crate::hex::encode(&key).as_bytes())?;
+        file.sync_all()?;
+        // Whole or absent: the link fails if another process got there first.
+        let linked = std::fs::hard_link(&staged, &target);
+        let _ = std::fs::remove_file(&staged);
+        match linked {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
         }
         self.read_key()
             .ok_or_else(|| std::io::Error::other("the review key is unreadable"))
@@ -207,10 +217,20 @@ impl Seal {
         private_dir(&dir)?;
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
-                let stale = std::fs::read_to_string(entry.path())
+                let expired = std::fs::read_to_string(entry.path())
                     .ok()
                     .and_then(|text| text.trim().parse::<u64>().ok())
-                    .is_none_or(|expires| expires <= now);
+                    .map(|expires| expires <= now);
+                // A file with no expiry yet is another issuer between create
+                // and write. Only an old one is a leftover.
+                let stale = expired.unwrap_or_else(|| {
+                    entry
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_none_or(|age| age.as_secs() > 60)
+                });
                 if stale {
                     let _ = std::fs::remove_file(entry.path());
                 }
@@ -350,5 +370,52 @@ mod tests {
             seal.redeem(&issued, &token, 150),
             Err("verdict_unauthenticated")
         );
+    }
+
+    #[test]
+    fn issuing_a_nonce_keeps_one_another_issuer_has_just_created() {
+        let home = tempfile::tempdir().unwrap();
+        let seal = Seal::under(Some(home.path()));
+        let dir = home.path().join(NONCES);
+        private_dir(&dir).unwrap();
+        // `private_file` creates the file empty and the expiry is written
+        // after. A second `review-packet` in that window must not take the
+        // first packet's nonce for a stale one.
+        let in_flight = dir.join("0".repeat(32));
+        drop(private_file(&in_flight).unwrap());
+        seal.issue_nonce(100, 200).unwrap();
+        assert!(in_flight.exists(), "a nonce being written was removed");
+    }
+
+    #[test]
+    fn a_key_file_left_empty_by_a_crashed_writer_does_not_disable_review() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".mastermind")).unwrap();
+        std::fs::write(home.path().join(KEY), "").unwrap();
+        let seal = Seal::under(Some(home.path()));
+        assert!(seal.token(&binding("n", 10)).is_ok());
+    }
+
+    #[test]
+    fn provenance_names_the_creation_date() {
+        let home = tempfile::tempdir().unwrap();
+        let provenance = Provenance::under(Some(home.path()));
+        provenance
+            .record("repo", "lesson-a", "gotcha", "t1", "2026-11-30")
+            .unwrap();
+        assert!(provenance.contains("repo", "lesson-a", "gotcha", "t1", "2026-11-30"));
+        assert!(!provenance.contains("repo", "lesson-a", "gotcha", "t1", "2026-11-29"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_a_repository_has_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert_eq!(repo_identity(&real), repo_identity(&alias));
+        assert_ne!(repo_identity(&real), repo_identity(dir.path()));
     }
 }

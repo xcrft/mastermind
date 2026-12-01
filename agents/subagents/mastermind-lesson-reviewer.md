@@ -44,8 +44,9 @@ The gate already refuses such a lesson, so judging it wastes a turn.
 ## Method
 
 1. Read every file in `anchors` at the anchored lines or symbol, and nothing
-   else. An anchor may be code, documentation or configuration. Never open a path the packet does not list, even one the lesson text
-   names. A lesson you cannot check against those anchors is not accurate.
+   else. An anchor may be code, documentation or configuration. Never open a
+   path the packet does not list, even one the lesson text names. A lesson
+   you cannot check against those anchors is not accurate.
 2. **Accurate.** The lesson matches what the anchored lines say or do today. A
    lesson about a rule the repository no longer follows is a reject.
 3. **Specific.** It names a concrete rule, command, file or behaviour a later

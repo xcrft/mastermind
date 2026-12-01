@@ -18,6 +18,7 @@ from evals.benchmark import protocol as model_protocol
 from evals.benchmark import source as source_snapshot
 from evals.benchmark import trials as trial_runner
 from evals.shared import process as process_runner
+from evals.shared.strict_json import MAX_DEPTH
 from tests.evals.support.benchmark import BenchmarkFixture
 
 
@@ -570,7 +571,9 @@ class BenchmarkTests(unittest.TestCase):
     def test_malformed_unicode_nested_json_and_numbers_still_produce_envelopes(self):
         cases = (
             "init()\nfinal(chr(0xd800))\n",
-            "init()\nprint('{\"type\":\"trace\",\"body\":' + '[' * 10000 + '0' + ']' * 10000 + '}')\nfinal()\n",
+            # One level past the limit, and far past it, fail the same way on every Python.
+            *(f"init()\nprint('{{\"type\":\"trace\",\"body\":' + '[' * {depth} + '0' + ']' * {depth} + '}}')\nfinal()\n"
+              for depth in (MAX_DEPTH, 10000)),
             "init()\nfinal(cost_usd=float('inf'))\n",
             "init()\nprint('{\"type\":\"result\",\"answer\":\"ok\",\"cost_usd\":1e999}')\n",
         )

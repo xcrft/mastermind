@@ -24,7 +24,9 @@ push access can change, so it is served only after a local
 The lessons writer keeps a lock file, `.mastermind/tasks/_lessons.md.lock`,
 beside the project file. It is local state like the rest of `.mastermind/`,
 which `mastermind init` keeps out of git, and it is never read as a task or a
-lesson.
+lesson. Controller writers carry local provenance after publishing the new
+file and before releasing this lock, so another writer cannot read the new
+lesson before its provenance is ready.
 
 `style.db` is not part of engram memory. The persona store describes a person,
 and engram memory describes a project or a working habit the person wrote down
@@ -66,6 +68,24 @@ controller and reviewers already write. Engram memory reads these fields:
 - **Supersedes:** none
 - **Reusable lesson:** Bump the API version in `limits.rs`, `api.rs` and the docs together.
 ```
+
+The reader counts Unicode characters after collapsing whitespace and removing
+control characters. It refuses a lesson over 1,000 characters whole. The
+`engram lesson` command has a separate 600-character input limit.
+
+`mastermind doctor` checks the project lessons file without changing it or
+creating review credentials. Its `project lessons` check reports invalid
+entries, withheld secret-like entries, invalid anchors and truncation. It shows
+at most eight safe entry IDs, heading line numbers and reasons. More details
+are counted as omitted. Missing lessons are allowed. Unreadable, oversized,
+invalid UTF-8 and symlinked files produce a warning.
+
+Review commands report the invalid field and reason. For an oversized lesson,
+the error includes its normalized character count and the 1,000-character
+limit. Edit that field in `.mastermind/tasks/_lessons.md`, rerun doctor, then
+review the repaired entry. Diagnostics do not print field values or secret-like
+headings. Repairing text does not restore local acceptance or controller
+provenance.
 
 ### Anchors
 
@@ -310,7 +330,7 @@ mastermind engram confirm lesson-9c5e96a079fd6592
 |---|---|---|
 | `engram lesson <id> <text>` | A `candidate`, and one line of at most 600 characters that is not pending and does not look like a secret | Sets `Reusable lesson`, keeping the entry's local provenance |
 | `engram anchor <id> <path#fragment>` | A `candidate` or `active` entry with fewer than the maximum anchors, and a target in a text file that is not refused, see [anchors](#anchors) | Adds the hashed anchor to `Anchors`. Prints the target and status, not the hash |
-| `engram review-packet <id>` | A project entry | A single-use nonce in the local store. Prints the JSON packet a reviewer agent judges, with the review hash, the sealed token and any gate checks that already fail |
+| `engram review-packet <id>` | A project entry | Prints the JSON packet and failed gate checks. Only an eligible entry gets a single-use nonce and sealed token in the local store |
 | `engram accept <id> --auto --verdict <file>` | A `candidate` created by this machine's controller that passes every gate check, and an `accept` verdict carrying an unspent token for its review hash | `Status: active`, `Last verified` today, `Accepted by: auto-review engram-auto-v2`, and the hash in the local store. Prints the outcome as JSON and exits 1 when refused |
 | `engram accept <id> [--by <name>]` | A `candidate` whose `Reusable lesson` has been written, or an `active` entry that is not accepted on this machine | `Status: active`, `Last verified` today, `Accepted by`, and the hash in the local store |
 | `engram reject <id>` | A `candidate` | `Status: resolved`. A pending lesson becomes `rejected in review on <date>` |
@@ -318,6 +338,11 @@ mastermind engram confirm lesson-9c5e96a079fd6592
 
 `accept` and `confirm` print the entry on a terminal and ask before they
 write. Without a terminal they refuse with `engram_review_needs_terminal`.
+The answer applies to the entry that was displayed. Accept and confirm compare
+its content binding under the lessons lock before recording acceptance. A
+changed entry fails with `engram_review_changed`. Read it again and repeat the
+review. Changes to other entries do not invalidate this approval.
+
 No flag skips the question. A lesson is accepted with no person through
 [automatic acceptance](#automatic-acceptance) only. `reject` serves nothing,
 so it needs no terminal.
@@ -400,12 +425,26 @@ there is no identity, and automatic acceptance is refused.
 
 #### The verdict
 
-`engram review-packet` issues a random nonce, stored in
+A packet that already fails a deterministic gate has null `nonce`, `expires`
+and `token`. Its diagnostics and review hash remain available, but it creates
+no review key or nonce. Inspecting more than 64 legacy or otherwise ineligible
+entries works even when all eligible review slots are occupied. Legacy active
+entries still need manual local acceptance.
+
+Only an eligible `engram review-packet` issues a random nonce, stored in
 `~/.mastermind/engram-review-nonces/` with an expiry one hour ahead, and a
 token. The token is an HMAC-SHA256 over the gate version, the repository
 identity, the id, the review hash, the nonce and the expiry, keyed with a
 random per-machine key in `~/.mastermind/engram-review.key` (mode 0600 on
 Unix, created on first use).
+
+Eligible packets expire after one hour and can be used once. Repeating an
+eligible packet request creates another outstanding nonce. At most 64 can be
+open across the local home directory. An authenticated verdict consumes its
+nonce, and later issuance removes expired nonces. The stable regular file
+`~/.mastermind/engram-review.lock` serializes nonce allocation and review-key
+publication. If another writer holds it, issuance fails as busy. Retry after
+that writer finishes. The lock file stays on disk.
 
 The verdict from `mastermind-lesson-reviewer` is one JSON object of at most
 8 KiB with no other fields. Every field but `verdict` and `reason` is copied

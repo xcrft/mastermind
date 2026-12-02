@@ -185,6 +185,90 @@ pub(crate) struct Parsed {
     pub invalid_entries: u32,
     pub invalid_anchors: u32,
     pub truncated: bool,
+    pub diagnostics: Vec<ParseDiagnostic>,
+    pub diagnostics_omitted: u32,
+}
+
+const MAX_PARSE_DIAGNOSTICS: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParseDiagnostic {
+    pub source_line: u32,
+    pub id: Option<String>,
+    pub problem: ParseProblem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParseProblem {
+    Missing(&'static str),
+    Repeated(&'static str),
+    Invalid(&'static str),
+    TooLong { chars: usize, limit: usize },
+    Pending,
+    InvalidId,
+    DuplicateId,
+    Refused,
+}
+
+impl std::fmt::Display for ParseProblem {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(field) => write!(out, "{field}: required field is missing"),
+            Self::Repeated(field) => write!(out, "{field}: field is repeated"),
+            Self::Invalid(field) => write!(out, "{field}: invalid value"),
+            Self::TooLong { chars, limit } => write!(out,
+                "Reusable lesson: {chars} characters exceeds the {limit}-character limit. Shorten this field before review"),
+            Self::Pending => out.write_str("Reusable lesson: reviewed entries cannot be pending"),
+            Self::InvalidId => out.write_str("invalid entry heading"),
+            Self::DuplicateId => out.write_str("entry ID is repeated"),
+            Self::Refused => out.write_str("secret-like or refused metadata, values withheld"),
+        }
+    }
+}
+
+impl ParseDiagnostic {
+    pub(crate) fn describe(&self) -> String {
+        let id = self.id.as_deref().unwrap_or("entry");
+        format!("line {} {id}: {}", self.source_line, self.problem)
+    }
+}
+
+impl Parsed {
+    fn diagnose(&mut self, diagnostic: ParseDiagnostic, target: Option<&str>) {
+        if self.diagnostics.len() < MAX_PARSE_DIAGNOSTICS {
+            self.diagnostics.push(diagnostic);
+        } else {
+            // A requested entry must still have an actionable error after the
+            // diagnostic sample fills up.
+            if diagnostic
+                .id
+                .as_deref()
+                .is_some_and(|id| Some(id) == target)
+            {
+                self.diagnostics[MAX_PARSE_DIAGNOSTICS - 1] = diagnostic;
+            }
+            self.diagnostics_omitted += 1;
+        }
+    }
+
+    pub(crate) fn entry(&self, id: &str) -> Result<&Entry, String> {
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or_else(|| {
+                match self
+                    .diagnostics
+                    .iter()
+                    .find(|issue| issue.id.as_deref() == Some(id))
+                {
+                    Some(issue) => format!(
+                        "engram_invalid_entry: {PROJECT_LESSONS_PATH}: {}",
+                        issue.describe()
+                    ),
+                    None => "engram_not_found_or_invalid".to_owned(),
+                }
+            })
+    }
 }
 
 /// Parse a lessons file. Entries with a secret-looking value anywhere are left
@@ -192,6 +276,10 @@ pub(crate) struct Parsed {
 /// required fields are counted and skipped. Personal entries cannot carry a
 /// hashed anchor, because a hash binds one repository revision.
 pub(crate) fn parse(body: &str, scope: Scope) -> Parsed {
+    parse_with_target(body, scope, None)
+}
+
+fn parse_with_target(body: &str, scope: Scope, target: Option<&str>) -> Parsed {
     let mut parsed = Parsed::default();
     let lines = crate::document_sections::prose_lines(body);
     let mut blocks: Vec<(u32, &str, Vec<&str>)> = Vec::new();
@@ -221,14 +309,35 @@ pub(crate) fn parse(body: &str, scope: Scope) -> Parsed {
             || crate::secrets::secret_like(heading)
         {
             parsed.omitted_secret += 1;
+            parsed.diagnose(
+                ParseDiagnostic {
+                    source_line,
+                    id: None,
+                    problem: ParseProblem::Refused,
+                },
+                target,
+            );
             continue;
         }
         match parse_entry(heading, source_line, &metadata, scope) {
-            Some((entry, invalid_anchors)) if seen.insert(entry.id.clone()) => {
+            Ok((entry, invalid_anchors)) if seen.insert(entry.id.clone()) => {
                 parsed.invalid_anchors += invalid_anchors;
                 parsed.entries.push(entry);
             }
-            _ => parsed.invalid_entries += 1,
+            result => {
+                parsed.invalid_entries += 1;
+                let problem = result.err().unwrap_or(ParseProblem::DuplicateId);
+                let id = (valid_id(heading) && problem != ParseProblem::Refused)
+                    .then(|| heading.to_owned());
+                parsed.diagnose(
+                    ParseDiagnostic {
+                        source_line,
+                        id,
+                        problem,
+                    },
+                    target,
+                );
+            }
         }
     }
     parsed
@@ -239,44 +348,54 @@ fn parse_entry(
     source_line: u32,
     metadata: &[&str],
     scope: Scope,
-) -> Option<(Entry, u32)> {
+) -> Result<(Entry, u32), ParseProblem> {
     if !valid_id(heading) {
-        return None;
+        return Err(ParseProblem::InvalidId);
     }
-    let status = clean_word(field(metadata, "Status")?)?.to_ascii_lowercase();
+    let optional = |name| optional_field(metadata, name).ok_or(ParseProblem::Repeated(name));
+    let required = |name| optional(name)?.ok_or(ParseProblem::Missing(name));
+    let word = |name| clean_word(required(name)?).ok_or(ParseProblem::Invalid(name));
+    let status = word("Status")?.to_ascii_lowercase();
     if !matches!(
         status.as_str(),
         "candidate" | "active" | "resolved" | "superseded"
     ) {
-        return None;
+        return Err(ParseProblem::Invalid("Status"));
     }
-    let kind = clean_word(field(metadata, "Kind")?)?;
-    let lesson = bounded_text(field(metadata, "Reusable lesson")?, MAX_LESSON_CHARS)?;
-    // The controller writes candidates with a pending lesson. Only a reviewed
-    // entry has to say something an agent can follow.
+    let kind = word("Kind")?;
+    let lesson = normalized_text(required("Reusable lesson")?);
+    let chars = lesson.chars().count();
+    if chars == 0 {
+        return Err(ParseProblem::Invalid("Reusable lesson"));
+    }
+    if chars > MAX_LESSON_CHARS {
+        return Err(ParseProblem::TooLong {
+            chars,
+            limit: MAX_LESSON_CHARS,
+        });
+    }
     if status != "candidate" && pending(&lesson) {
-        return None;
+        return Err(ParseProblem::Pending);
     }
     let mut invalid_anchors = 0;
     let mut anchors = Vec::new();
-    if let Some(value) = optional_field(metadata, "Anchors")? {
-        for raw in code_spans(value)? {
+    if let Some(value) = optional("Anchors")? {
+        for raw in code_spans(value).ok_or(ParseProblem::Invalid("Anchors"))? {
             match parse_anchor(&raw) {
                 Ok(anchor) if scope == Scope::Personal && anchor.hashed() => invalid_anchors += 1,
                 Ok(anchor) if anchors.len() < MAX_ANCHORS && !anchors.contains(&anchor) => {
                     anchors.push(anchor)
                 }
                 Ok(_) => {}
-                // A hashed anchor on `.env` or a key file would let the
-                // anchor status confirm a guess at its content.
-                Err(AnchorError::SecretPath) => return None,
+                // A refused path must not reveal a guess at secret content.
+                Err(AnchorError::SecretPath) => return Err(ParseProblem::Refused),
                 Err(_) => invalid_anchors += 1,
             }
         }
     }
     let mut triggers = Vec::new();
-    if let Some(value) = optional_field(metadata, "Triggers")? {
-        for raw in code_spans(value)? {
+    if let Some(value) = optional("Triggers")? {
+        for raw in code_spans(value).ok_or(ParseProblem::Invalid("Triggers"))? {
             match normalize_trigger(&raw) {
                 Some(trigger) if triggers.len() < MAX_TRIGGERS && !triggers.contains(&trigger) => {
                     triggers.push(trigger)
@@ -285,31 +404,33 @@ fn parse_entry(
             }
         }
     }
-    let strength = match optional_field(metadata, "Strength")? {
+    let strength = match optional("Strength")? {
         None => 1,
         Some(value) => value
             .trim_matches('`')
             .parse::<u32>()
             .ok()
-            .filter(|value| (1..=MAX_STRENGTH).contains(value))?,
+            .filter(|value| (1..=MAX_STRENGTH).contains(value))
+            .ok_or(ParseProblem::Invalid("Strength"))?,
     };
-    let date = |name| -> Option<Option<String>> {
-        match optional_field(metadata, name)? {
-            None => Some(None),
+    let date = |name| -> Result<Option<String>, ParseProblem> {
+        match optional(name)? {
+            None => Ok(None),
             Some(value) => {
                 let value = value.trim_matches('`');
-                days_from_ymd(value).map(|_| Some(value.to_owned()))
+                days_from_ymd(value)
+                    .map(|_| Some(value.to_owned()))
+                    .ok_or(ParseProblem::Invalid(name))
             }
         }
     };
-    let task = optional_field(metadata, "Task")?
+    let task = optional("Task")?
         .and_then(clean_word)
         .filter(|task| task != "none");
-    let accepted_by = match optional_field(metadata, "Accepted by")? {
-        None => None,
-        Some(value) => Some(clean_word(value)?),
-    };
-    Some((
+    let accepted_by = optional("Accepted by")?
+        .map(|value| clean_word(value).ok_or(ParseProblem::Invalid("Accepted by")))
+        .transpose()?;
+    Ok((
         Entry {
             id: heading.to_owned(),
             scope,
@@ -338,11 +459,6 @@ fn valid_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
 }
 
-/// A field that must appear once. A repeated field is ambiguous and fails.
-fn field<'a>(metadata: &[&'a str], name: &str) -> Option<&'a str> {
-    optional_field(metadata, name)?
-}
-
 /// `Some(None)` when absent, `None` when repeated.
 fn optional_field<'a>(metadata: &[&'a str], name: &str) -> Option<Option<&'a str>> {
     let prefix = format!("- **{name}:**");
@@ -364,17 +480,16 @@ fn clean_word(value: &str) -> Option<String> {
     .then(|| value.to_owned())
 }
 
-/// Collapse whitespace, drop control characters and refuse text that does not
-/// fit. A cut lesson could change its meaning, so it is not cut.
-fn bounded_text(value: &str, max: usize) -> Option<String> {
-    let text = value
+/// Collapse whitespace and drop control characters before checking the lesson
+/// limit. Oversized lessons are refused whole, because cutting changes meaning.
+fn normalized_text(value: &str) -> String {
+    value
         .chars()
         .filter(|ch| !ch.is_control() || ch.is_whitespace())
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
-    (!text.is_empty() && text.chars().count() <= max).then_some(text)
+        .join(" ")
 }
 
 fn pending(text: &str) -> bool {

@@ -56,6 +56,14 @@ pub struct Reviewer<'a> {
     pub name: &'a str,
     /// `YYYY-MM-DD`.
     pub today: &'a str,
+    /// Snapshot returned by `describe`, required for acceptance and confirmation.
+    pub expected: Option<&'a PreparedReview>,
+}
+
+/// The displayed entry and its opaque content binding. Constructed by `describe`.
+pub struct PreparedReview {
+    pub text: String,
+    expected_hash: String,
 }
 
 /// Apply `action` to the project entry `id`. `home` holds the local
@@ -79,6 +87,17 @@ pub fn review(
     let today = reviewer.today;
     let mut outcome = None;
     crate::lessons::update_project_lessons(repo_root, |body| {
+        if action != Action::Reject {
+            let expected = reviewer.expected.ok_or_else(|| std::io::Error::new(
+                std::io::ErrorKind::InvalidInput, "engram_review_snapshot_missing"))?;
+            let parsed = super::parse_with_target(body, Scope::Project, Some(id));
+            let entry = parsed.entry(id).map_err(|error| std::io::Error::new(
+                std::io::ErrorKind::InvalidInput, error))?;
+            if entry.acceptance_hash() != expected.expected_hash {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                    "engram_review_changed: the lesson changed after display. Read it again before reviewing"));
+            }
+        }
         let result = edit(
             body,
             repo_root,
@@ -148,18 +167,17 @@ pub fn add_anchor(
         super::AnchorTarget::Symbol { path, name } => format!("{path}#{name}"),
     };
     let mut outcome = None;
-    let mut written = None;
-    crate::lessons::update_project_lessons(repo_root, |body| {
-        let (edited, result) = edit_anchors(body, id, &anchor, &shown)
-            .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
-        outcome = Some(result);
-        written = Some((body.to_owned(), edited.clone()));
-        Ok(Some(edited))
-    })
+    crate::lessons::update_project_lessons_after_publish(
+        repo_root,
+        |body| {
+            let (edited, result) = edit_anchors(body, id, &anchor, &shown)
+                .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
+            outcome = Some(result);
+            Ok(Some(edited))
+        },
+        |before, after| auto::carry_provenance(repo_root, before, after, &[id]),
+    )
     .map_err(|error| error.to_string())?;
-    if let Some((before, after)) = written {
-        auto::carry_provenance(repo_root, &before, &after, &[id]);
-    }
     outcome.ok_or_else(|| "engram_review_not_applied".to_owned())
 }
 
@@ -190,30 +208,25 @@ pub fn write_lesson(repo_root: &Path, id: &str, text: &str) -> Result<LessonOutc
         return Err("engram_lesson_secret_like".to_owned());
     }
     let mut outcome = None;
-    let mut written = None;
-    crate::lessons::update_project_lessons(repo_root, |body| {
-        let (edited, result) = edit_lesson(body, id, text)
-            .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
-        outcome = Some(result);
-        written = Some((body.to_owned(), edited.clone()));
-        Ok(Some(edited))
-    })
+    crate::lessons::update_project_lessons_after_publish(
+        repo_root,
+        |body| {
+            let (edited, result) = edit_lesson(body, id, text)
+                .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
+            outcome = Some(result);
+            Ok(Some(edited))
+        },
+        |before, after| auto::carry_provenance(repo_root, before, after, &[id]),
+    )
     .map_err(|error| error.to_string())?;
-    if let Some((before, after)) = written {
-        auto::carry_provenance(repo_root, &before, &after, &[id]);
-    }
     outcome.ok_or_else(|| "engram_review_not_applied".to_owned())
 }
 
-fn edit_lesson(body: &str, id: &str, text: &str) -> Result<(String, LessonOutcome), &'static str> {
-    let parsed = parse(body, Scope::Project);
-    let entry = parsed
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or("engram_not_found_or_invalid")?;
+fn edit_lesson(body: &str, id: &str, text: &str) -> Result<(String, LessonOutcome), String> {
+    let parsed = super::parse_with_target(body, Scope::Project, Some(id));
+    let entry = parsed.entry(id)?;
     if entry.status != "candidate" {
-        return Err("engram_not_a_candidate");
+        return Err("engram_not_a_candidate".into());
     }
     let updates = [("Reusable lesson", text.to_owned())];
     let edited = crate::lessons::set_fields(
@@ -235,7 +248,7 @@ fn edit_lesson(body: &str, id: &str, text: &str) -> Result<(String, LessonOutcom
         .find(|entry| entry.id == id)
         .ok_or("engram_review_would_invalidate_entry")?;
     if reparsed.entries.len() != parsed.entries.len() || after.lesson != text {
-        return Err("engram_review_would_invalidate_entry");
+        return Err("engram_review_would_invalidate_entry".into());
     }
     Ok((
         edited,
@@ -251,21 +264,17 @@ fn edit_anchors(
     id: &str,
     anchor: &Anchor,
     shown: &str,
-) -> Result<(String, AnchorOutcome), &'static str> {
-    let parsed = parse(body, Scope::Project);
-    let entry = parsed
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or("engram_not_found_or_invalid")?;
+) -> Result<(String, AnchorOutcome), String> {
+    let parsed = super::parse_with_target(body, Scope::Project, Some(id));
+    let entry = parsed.entry(id)?;
     if !matches!(entry.status.as_str(), "candidate" | "active") {
-        return Err("engram_not_a_candidate");
+        return Err("engram_not_a_candidate".into());
     }
     if entry.anchors.contains(anchor) {
-        return Err("engram_anchor_already_present");
+        return Err("engram_anchor_already_present".into());
     }
     if entry.anchors.len() >= MAX_ANCHORS {
-        return Err("engram_anchor_limit");
+        return Err("engram_anchor_limit".into());
     }
     let mut spans: Vec<String> = entry
         .anchors
@@ -294,7 +303,7 @@ fn edit_anchors(
         .find(|entry| entry.id == id)
         .ok_or("engram_review_would_invalidate_entry")?;
     if reparsed.entries.len() != parsed.entries.len() || !after.anchors.contains(anchor) {
-        return Err("engram_review_would_invalidate_entry");
+        return Err("engram_review_would_invalidate_entry".into());
     }
     Ok((
         edited,
@@ -309,19 +318,15 @@ fn edit_anchors(
 
 /// The entry `id` as terminal-safe text for a person to read before they
 /// accept or confirm it.
-pub fn describe(repo_root: &Path, id: &str) -> Result<String, String> {
+pub fn describe(repo_root: &Path, id: &str) -> Result<PreparedReview, String> {
     let body = super::read_lessons(
         repo_root,
         Path::new(super::PROJECT_LESSONS_PATH),
         super::PROJECT_MAX_BYTES,
     )
     .map_err(|status| format!("engram_lessons_{status}"))?;
-    let parsed = parse(&body, Scope::Project);
-    let entry = parsed
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or("engram_not_found_or_invalid")?;
+    let parsed = super::parse_with_target(&body, Scope::Project, Some(id));
+    let entry = parsed.entry(id)?;
     let escape = crate::terminal::escape;
     let anchors: Vec<String> = entry
         .anchors
@@ -333,23 +338,26 @@ pub fn describe(repo_root: &Path, id: &str) -> Result<String, String> {
         .iter()
         .map(|trigger| escape(trigger))
         .collect();
-    Ok(format!(
-        "{}  {}  {}\n  lesson:   {}\n  anchors:  {}\n  triggers: {}\n",
-        escape(&entry.id),
-        escape(&entry.status),
-        escape(&entry.kind),
-        escape(&entry.lesson),
-        if anchors.is_empty() {
-            "none".into()
-        } else {
-            anchors.join(", ")
-        },
-        if triggers.is_empty() {
-            "none".into()
-        } else {
-            triggers.join(", ")
-        },
-    ))
+    Ok(PreparedReview {
+        expected_hash: entry.acceptance_hash(),
+        text: format!(
+            "{}  {}  {}\n  lesson:   {}\n  anchors:  {}\n  triggers: {}\n",
+            escape(&entry.id),
+            escape(&entry.status),
+            escape(&entry.kind),
+            escape(&entry.lesson),
+            if anchors.is_empty() {
+                "none".into()
+            } else {
+                anchors.join(", ")
+            },
+            if triggers.is_empty() {
+                "none".into()
+            } else {
+                triggers.join(", ")
+            },
+        ),
+    })
 }
 
 /// `git config user.name` in `repo_root`, the default `Accepted by`.
@@ -385,24 +393,20 @@ fn edit(
     action: Action,
     today: &str,
     reviewer: &str,
-) -> Result<Edit, &'static str> {
-    let parsed = parse(body, Scope::Project);
-    let entry = parsed
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or("engram_not_found_or_invalid")?;
+) -> Result<Edit, String> {
+    let parsed = super::parse_with_target(body, Scope::Project, Some(id));
+    let entry = parsed.entry(id)?;
     let mut updates: Vec<(&'static str, String)> = Vec::new();
     match action {
         Action::Accept => {
             if entry.servable(acceptances) {
-                return Err("engram_already_accepted");
+                return Err("engram_already_accepted".into());
             }
             if !matches!(entry.status.as_str(), "candidate" | "active") {
-                return Err("engram_not_a_candidate");
+                return Err("engram_not_a_candidate".into());
             }
             if pending(&entry.lesson) {
-                return Err("engram_lesson_pending");
+                return Err("engram_lesson_pending".into());
             }
             require_current_anchors(entry, repo_root, store)?;
             updates.push(("Status", "active".into()));
@@ -418,7 +422,7 @@ fn edit(
         }
         Action::Confirm => {
             if !entry.servable(acceptances) {
-                return Err("engram_not_accepted");
+                return Err("engram_not_accepted".into());
             }
             require_current_anchors(entry, repo_root, store)?;
             let strength = entry.strength.saturating_add(1).min(MAX_STRENGTH);
@@ -447,7 +451,7 @@ fn edit(
     if reparsed.entries.len() != parsed.entries.len()
         || (action != Action::Reject && after.status != "active")
     {
-        return Err("engram_review_would_invalidate_entry");
+        return Err("engram_review_would_invalidate_entry".into());
     }
     let accept = (action != Action::Reject).then(|| after.acceptance_hash());
     Ok(Edit {

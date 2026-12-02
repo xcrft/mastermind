@@ -27,6 +27,7 @@
 //! | 17 | `Claude hook readiness` | optional native registration, capture, session, refiner and miner state |
 //! | 18 | `Codex hook readiness` | the same independent boundaries for Codex |
 //! | 19 | `capture fence markers` | capture markers in every project, and prefixes with no known grant |
+//! | 20 | `project lessons`      | malformed, secret-like, truncated or unreadable project lessons |
 //!
 //! Human-readable by default; `--json` switches to a machine-parseable format.
 
@@ -269,6 +270,7 @@ pub fn run_with_index(root: &Path, mmcg_binary: &Path, index_path: &Path) -> Rep
             &crate::permission_lint::hooks::counts(&hooks, "codex"),
         ),
         capture_fence_check(crate::miner::hooks::readiness::capture_fence_directory()),
+        check_project_lessons(root),
     ]);
     Report::from_checks(root, checks)
 }
@@ -886,6 +888,42 @@ fn read_project_text(root: &Path, path: &Path) -> Result<Option<String>, String>
         }
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn check_project_lessons(root: &Path) -> Check {
+    let name = "project lessons";
+    let path = crate::engram::PROJECT_LESSONS_PATH;
+    let body = match read_project_text(root, &root.join(path)) {
+        Ok(Some(body)) => body,
+        Ok(None) => return Check { name, status: Status::Ok,
+            message: format!("{path} is absent"), hint: None },
+        Err(error) => return Check { name, status: Status::Warn,
+            message: format!("{path}: {error}"),
+            hint: Some("make the lessons file a readable regular UTF-8 file inside the project, within the 1 MiB limit".into()) },
+    };
+    let parsed = crate::engram::parse(&body, crate::engram::Scope::Project);
+    let issues = parsed.invalid_entries + parsed.omitted_secret + parsed.invalid_anchors;
+    if issues == 0 && !parsed.truncated {
+        return Check {
+            name,
+            status: Status::Ok,
+            message: format!("{} valid entries in {path}", parsed.entries.len()),
+            hint: None,
+        };
+    }
+    let mut message = format!("{path}: {} invalid entries, {} secret-like entries withheld, {} invalid anchors, truncated={}",
+        parsed.invalid_entries, parsed.omitted_secret, parsed.invalid_anchors, parsed.truncated);
+    const MAX_DETAILS: usize = 8;
+    for issue in parsed.diagnostics.iter().take(MAX_DETAILS) {
+        message.push_str(&format!("; {}", issue.describe()));
+    }
+    let omitted =
+        parsed.diagnostics.len().saturating_sub(MAX_DETAILS) as u32 + parsed.diagnostics_omitted;
+    if omitted > 0 {
+        message.push_str(&format!("; {omitted} more diagnostics omitted"));
+    }
+    Check { name, status: Status::Warn, message,
+        hint: Some("edit the reported fields in the lessons file, then rerun `mastermind doctor`. Review repaired entries with `mastermind engram accept <id>` before using them on this machine".into()) }
 }
 
 fn check_gitignore(root: &Path) -> Check {

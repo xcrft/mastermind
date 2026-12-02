@@ -201,25 +201,18 @@ fn finding_selectors(findings: &[Finding]) -> Vec<String> {
 }
 
 fn append_candidate(repo_root: &Path, candidate: Candidate) -> std::io::Result<bool> {
-    let mut written = None;
-    let changed = update_project_lessons(repo_root, |body| {
-        let merged = merge_candidate(body, &candidate);
-        if let Some(after) = &merged {
-            written = Some((body.to_owned(), after.clone()));
-        }
-        Ok(merged)
-    })?;
-    // Only a candidate this controller created, or one whose text it wrote
-    // last, keeps a record. See `carry_provenance`.
-    if let Some((before, after)) = written {
-        crate::engram::review::auto::carry_provenance(
-            repo_root,
-            &before,
-            &after,
-            &[&candidate.id, &candidate.legacy_id],
-        );
-    }
-    Ok(changed)
+    update_project_lessons_after_publish(
+        repo_root,
+        |body| Ok(merge_candidate(body, &candidate)),
+        |before, after| {
+            crate::engram::review::auto::carry_provenance(
+                repo_root,
+                before,
+                after,
+                &[&candidate.id, &candidate.legacy_id],
+            );
+        },
+    )
 }
 
 /// Read, transform and atomically republish the project lessons under the
@@ -229,6 +222,16 @@ fn append_candidate(repo_root: &Path, candidate: Candidate) -> std::io::Result<b
 pub(crate) fn update_project_lessons(
     repo_root: &Path,
     update: impl FnOnce(&str) -> std::io::Result<Option<String>>,
+) -> std::io::Result<bool> {
+    update_project_lessons_after_publish(repo_root, update, |_, _| {})
+}
+
+/// Run `published` only after a successful publication, while the lessons
+/// lock still protects the before/after pair from another controller write.
+pub(crate) fn update_project_lessons_after_publish(
+    repo_root: &Path,
+    update: impl FnOnce(&str) -> std::io::Result<Option<String>>,
+    published: impl FnOnce(&str, &str),
 ) -> std::io::Result<bool> {
     let lessons_path = repo_root.join(".mastermind/tasks/_lessons.md");
     let lock_path = lessons_path.with_file_name(SEPARATE_LOCK_SURVIVING_RENAME);
@@ -310,6 +313,7 @@ pub(crate) fn update_project_lessons(
         .map_err(|error| {
             std::io::Error::other(format!("cannot publish project lessons: {error}"))
         })?;
+        published(&body, &merged);
         Ok(true)
     })();
     let unlock = lock.unlock();
@@ -774,6 +778,95 @@ mod tests {
     fn task_id_falls_back_to_stem_for_legacy_flat_layout() {
         let p = PathBuf::from(".mastermind/tasks/042-rate-limiter.md");
         assert_eq!(derive_task_id(&p), "042-rate-limiter");
+    }
+
+    #[test]
+    fn published_callback_keeps_the_lock_and_preserves_consecutive_provenance() {
+        use crate::engram::review::auto::{
+            carry_provenance, local::repo_identity, local::Provenance, review_hash,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root.path())
+            .status()
+            .unwrap()
+            .success());
+        crate::engram::set_test_home(Some(home.path()));
+        let id = "lesson-ordered";
+        let body = |lesson| {
+            format!("# Lessons\n\n## {id}\n- **Status:** candidate\n- **Kind:** gotcha\n- **Reusable lesson:** {lesson}\n")
+        };
+        update_project_lessons_after_publish(
+            root.path(),
+            |_| Ok(Some(body("Initial rule."))),
+            |before, after| carry_provenance(root.path(), before, after, &[id]),
+        )
+        .unwrap();
+        let repo = repo_identity(root.path()).unwrap();
+        let provenance = Provenance::under(Some(home.path()));
+        let path = root.path().join(".mastermind/tasks/_lessons.md");
+        update_project_lessons_after_publish(root.path(), |_| Ok(Some(body("Second rule."))), |before, after| {
+            assert_eq!(fs::read_to_string(&path).unwrap(), after);
+            let root_path = root.path().to_path_buf();
+            std::thread::spawn(move || {
+                let capability = crate::bounded_fs::RootCapability::open(&root_path).unwrap();
+                let lock_path = root_path.join(".mastermind/tasks/_lessons.md.lock");
+                assert!(matches!(crate::bounded_fs::try_locked_regular_file_with_capability(&capability, &lock_path),
+                    Err(crate::bounded_fs::BoundedReadError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock));
+            }).join().unwrap();
+            carry_provenance(root.path(), before, after, &[id]);
+        }).unwrap();
+        update_project_lessons_after_publish(
+            root.path(),
+            |before| {
+                let parsed = crate::engram::parse(before, crate::engram::Scope::Project);
+                assert!(provenance.contains(&repo, &review_hash(&parsed.entries[0])));
+                Ok(Some(body("Third rule.")))
+            },
+            |before, after| carry_provenance(root.path(), before, after, &[id]),
+        )
+        .unwrap();
+        let parsed = crate::engram::parse(
+            &fs::read_to_string(&path).unwrap(),
+            crate::engram::Scope::Project,
+        );
+        assert!(provenance.contains(&repo, &review_hash(&parsed.entries[0])));
+        assert_eq!(
+            fs::read_dir(home.path().join(".mastermind/engram-candidates"))
+                .unwrap()
+                .count(),
+            1
+        );
+        crate::engram::set_test_home(None);
+    }
+
+    #[test]
+    fn failed_or_skipped_publication_does_not_run_the_callback() {
+        let root = tempfile::tempdir().unwrap();
+        let called = std::cell::Cell::new(false);
+        update_project_lessons(root.path(), |_| Ok(Some("original".into()))).unwrap();
+        assert!(!update_project_lessons_after_publish(
+            root.path(),
+            |_| Ok(None),
+            |_, _| called.set(true)
+        )
+        .unwrap());
+        assert!(!called.get());
+        let path = root.path().join(".mastermind/tasks/_lessons.md");
+        let result = update_project_lessons_after_publish(
+            root.path(),
+            |_| {
+                fs::remove_file(&path)?;
+                fs::write(&path, "replacement")?;
+                Ok(Some("stale update".into()))
+            },
+            |_, _| called.set(true),
+        );
+        assert!(result.is_err());
+        assert!(!called.get());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
     }
 
     #[test]

@@ -796,6 +796,20 @@ MCP budget returns `work_limit_exceeded` with `budget_ms`. A
 `cancelled`. The serve loop is serial, so another request, `ping` included,
 waits.
 
+Each freshness check reads the current source inventory and admitted file prefixes.
+On Unix, a root capability keeps up to 64 directory descriptors, including `/`
+and the repository root, until the capability is dropped. Before each file read
+and its final identity check, it checks every retained parent-child edge without
+following links. When the requested root has exactly the canonical path's raw
+spelling, the complete retained chain verifies it directly. Aliased roots also
+check requested-root metadata and canonicalization on every verification.
+For retained chains, replacing an ancestor fails the check even if the original
+repository directory is moved back inside the new ancestor. Deeper paths and
+roots opened under file-descriptor pressure keep the existing full no-follow
+traversal and final root-identity check on every verification.
+Windows keeps its no-follow handle traversal.
+These checks share the request deadline and cancellation state.
+
 | Bound | Value |
 |---|---|
 | Change-impact graph walk | 2 s and 250,000 operations, then a `graph_work_limit` note |

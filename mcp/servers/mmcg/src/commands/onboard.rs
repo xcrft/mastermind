@@ -696,6 +696,21 @@ fn emit(report: &Value, as_json: bool) -> Result<(), Error> {
                 "  The extractor contract is outdated. Run `mastermind index .` to rebuild the index."
             );
         }
+        if state == "stale_or_incomplete" && index["concept_contract_current"] != true {
+            println!(
+                "  The concept contract is outdated. Run `mastermind index .` to rebuild the index."
+            );
+        }
+        if state == "stale_or_incomplete" {
+            if let Some(freshness) = index["history_freshness"]
+                .as_str()
+                .filter(|value| *value != "fresh")
+            {
+                println!(
+                    "  Project history is {freshness}. Run `mastermind status --json` for details."
+                );
+            }
+        }
         if let Some(error) = observed["settings_error"].as_str() {
             println!("  Setup unavailable: {error}");
         }

@@ -6,6 +6,7 @@ const LESSONS: &str = ".mastermind/tasks/_lessons.md";
 const BY: Reviewer<'static> = Reviewer {
     name: "Alina Glumova",
     today: TODAY,
+    expected: None,
 };
 
 fn entry(id: &str, status: &str, extra: &str, lesson: &str) -> String {
@@ -60,7 +61,22 @@ fn only(root: &Repo, id: &str) -> Entry {
 }
 
 fn run(root: &Repo, id: &str, action: Action) -> Result<Outcome, String> {
-    review(&root.path(), None, Some(&root.home()), id, action, &BY)
+    let expected = if action == Action::Reject {
+        None
+    } else {
+        Some(describe(&root.path(), id)?)
+    };
+    review(
+        &root.path(),
+        None,
+        Some(&root.home()),
+        id,
+        action,
+        &Reviewer {
+            expected: expected.as_ref(),
+            ..BY
+        },
+    )
 }
 
 /// One anchored lesson about `src/limits.rs` as a candidate, with the lesson
@@ -293,7 +309,11 @@ fn a_reviewer_name_that_could_break_the_field_is_refused() {
             Some(&root.home()),
             id,
             Action::Accept,
-            &Reviewer { name, today: TODAY },
+            &Reviewer {
+                name,
+                today: TODAY,
+                expected: None,
+            },
         );
         assert!(
             refused
@@ -314,7 +334,10 @@ fn an_accept_in_another_home_does_not_serve_the_lesson_here() {
         Some(elsewhere.path()),
         id,
         Action::Accept,
-        &BY,
+        &Reviewer {
+            expected: Some(&describe(&root.path(), id).unwrap()),
+            ..BY
+        },
     )
     .unwrap();
     assert!(
@@ -446,4 +469,108 @@ fn write_lesson_fills_a_candidate_and_refuses_anything_else() {
     let error =
         write_lesson(&active.path(), id, "Raise the limit only with the docs.").unwrap_err();
     assert!(error.contains("engram_not_a_candidate"), "{error}");
+}
+
+#[test]
+fn human_reviews_require_the_displayed_entry_and_refuse_changed_text() {
+    for action in [Action::Accept, Action::Confirm] {
+        let (root, id) = anchored("candidate");
+        if action == Action::Confirm {
+            run(&root, id, Action::Accept).unwrap();
+        }
+        let before = lessons(&root);
+        let missing = review(&root.path(), None, Some(&root.home()), id, action, &BY).unwrap_err();
+        assert!(missing.contains("engram_review_snapshot_missing"));
+        assert_eq!(lessons(&root), before);
+        let expected = describe(&root.path(), id).unwrap();
+        assert!(expected
+            .text
+            .contains("Keep the limit in step with the docs."));
+        let accepted_path = root.home().join(".mastermind/engram-accepted");
+        let accepted_before = fs::read_dir(&accepted_path)
+            .map(|files| {
+                files
+                    .map(|file| file.unwrap().file_name())
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let changed = before.replace(
+            "Keep the limit in step with the docs.",
+            "The reviewed rule has changed.",
+        );
+        fs::write(root.path().join(LESSONS), &changed).unwrap();
+        let refused = review(
+            &root.path(),
+            None,
+            Some(&root.home()),
+            id,
+            action,
+            &Reviewer {
+                expected: Some(&expected),
+                ..BY
+            },
+        )
+        .unwrap_err();
+        assert!(refused.contains("engram_review_changed"), "{refused}");
+        assert_eq!(lessons(&root), changed);
+        let accepted_after = fs::read_dir(&accepted_path)
+            .map(|files| {
+                files
+                    .map(|file| file.unwrap().file_name())
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        assert_eq!(accepted_before, accepted_after);
+        assert!(!root.accepted(id));
+    }
+}
+
+#[test]
+fn unrelated_entry_edits_do_not_invalidate_human_approval() {
+    let (root, id) = anchored("candidate");
+    let expected = describe(&root.path(), id).unwrap();
+    let sibling = entry("lesson-other", "candidate", "", "Check another file.");
+    fs::write(
+        root.path().join(LESSONS),
+        format!("{}{sibling}", lessons(&root)),
+    )
+    .unwrap();
+    let result = review(
+        &root.path(),
+        None,
+        Some(&root.home()),
+        id,
+        Action::Accept,
+        &Reviewer {
+            expected: Some(&expected),
+            ..BY
+        },
+    )
+    .unwrap();
+    assert!(result.served);
+    assert!(lessons(&root).ends_with(&sibling));
+}
+
+#[test]
+fn every_review_lookup_reports_oversized_lessons_without_writing() {
+    let id = "lesson-long";
+    let body = format!(
+        "# Project lessons\n{}",
+        entry(id, "candidate", "", &"x".repeat(1440))
+    );
+    let root = repository(&body, &[("src/a.rs", "fn a() {}\n")]);
+    let mut errors = vec![describe(&root.path(), id).err().unwrap()];
+    errors.push(run(&root, id, Action::Reject).unwrap_err());
+    errors.push(write_lesson(&root.path(), id, "A short replacement.").unwrap_err());
+    errors.push(add_anchor(&root.path(), None, id, "src/a.rs#L1").unwrap_err());
+    for error in errors {
+        assert!(
+            error.contains("Reusable lesson: 1440 characters"),
+            "{error}"
+        );
+        assert!(error.contains("1000-character limit"), "{error}");
+        assert!(!error.contains("xxxx"));
+    }
+    assert_eq!(lessons(&root), body);
+    assert!(!root.home().join(".mastermind/engram-accepted").exists());
 }

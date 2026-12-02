@@ -69,7 +69,7 @@ struct Verdict {
 
 /// What the reviewer agent gets: the lesson, fenced and inert, the anchors
 /// to read and what its verdict must copy. `nonce`, `expires` and `token`
-/// are missing only for an entry the reader dropped.
+/// are absent when a deterministic gate fails or the reader drops the entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReviewPacket {
     pub schema: &'static str,
@@ -170,24 +170,34 @@ pub fn review_packet(
     let gate_failures = gate(&body, &parsed.entries, entry, &context);
     let refused_path = gate_failures.contains(&"anchor_path_refused");
     let review_hash = review_hash(entry);
-    // Issued even when the gate fails. The gate runs again on accept, and
-    // a token never lets a failing lesson through.
-    let seal = Seal::under(home);
-    let expires = now + PACKET_TTL_SECS;
-    let nonce = seal
-        .issue_nonce(now, expires)
-        .map_err(|error| format!("engram_review_nonce_unavailable: {error}"))?;
-    let token = seal
-        .token(&Binding {
-            gate: GATE_VERSION,
-            repo: &repo,
-            id: &entry.id,
-            review_hash: &review_hash,
-            nonce: &nonce,
-            expires,
-        })
-        .map_err(|error| format!("engram_review_key_unavailable: {error}"))?;
-    let (nonce, expires, token) = (Some(nonce), Some(expires), Some(token));
+    let (nonce, expires, token) = if gate_failures.is_empty() {
+        let seal = Seal::under(home);
+        let expires = now + PACKET_TTL_SECS;
+        let nonce = seal
+            .issue_nonce(now, expires)
+            .map_err(|error| format!("engram_review_nonce_unavailable: {error}"))?;
+        let token = seal
+            .token(&Binding {
+                gate: GATE_VERSION,
+                repo: &repo,
+                id: &entry.id,
+                review_hash: &review_hash,
+                nonce: &nonce,
+                expires,
+            })
+            .map_err(|error| {
+                let cleanup = seal.discard_nonce(&nonce);
+                match cleanup {
+                    Ok(()) => format!("engram_review_key_unavailable: {error}"),
+                    Err(cleanup) => format!(
+                        "engram_review_key_unavailable: {error}; nonce_cleanup_failed: {cleanup}"
+                    ),
+                }
+            })?;
+        (Some(nonce), Some(expires), Some(token))
+    } else {
+        (None, None, None)
+    };
     Ok(ReviewPacket {
         schema: VERDICT_SCHEMA,
         gate: GATE_VERSION,
@@ -292,7 +302,7 @@ pub fn auto_accept(
     let seal = Seal::under(home);
     let reviewer = format!("{AUTO_REVIEWER} {GATE_VERSION}");
     let mut outcome = None;
-    let mut accepted: Option<(Outcome, String)> = None;
+    let mut accepted: Option<Outcome> = None;
     crate::lessons::update_project_lessons(repo_root, |body| {
         let parsed = parse(body, Scope::Project);
         let Some(entry) = parsed.entries.iter().find(|entry| entry.id == id) else {
@@ -389,13 +399,13 @@ pub fn auto_accept(
         context.acceptances.record(&hash).map_err(|error| {
             std::io::Error::other(format!("engram_acceptance_not_recorded: {error}"))
         })?;
-        accepted = Some((edited.outcome.clone(), hash));
+        accepted = Some(edited.outcome.clone());
         outcome = Some(result);
         Ok(Some(edited.body))
     })
     .map_err(|error| error.to_string())?;
     let mut result = outcome.ok_or_else(|| "engram_review_not_applied".to_owned())?;
-    if let Some((written, _)) = accepted {
+    if let Some(written) = accepted {
         result.accepted = true;
         result.served = true;
         result.status = written.status;

@@ -104,7 +104,10 @@ fn key_value_secret(line: &str) -> bool {
                 .trim_start();
             let value = if let Some(value) = rest.strip_prefix([':', '=']) {
                 value
-            } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("is ") {
+            } else if rest
+                .get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("is "))
+            {
                 &rest[3..]
             } else {
                 continue;
@@ -301,6 +304,7 @@ mod tests {
             "db_password: correcthorse",
             "The password is swordfish.",
             "the password is hunter2 on staging",
+            "The token настройка. password: hunter2hunter2",
             "Our api key is 3f9a1c2b4d5e6f708192a3b4c5d6e7f8 for now",
             "Clone https://deploy:s3cretpass@git.example.com/repo.git",
             "Payload dGhpcyBpcyBhIHNlY3JldCBibG9iIHRoYXQgaXMgbG9uZw==1A",
@@ -339,6 +343,9 @@ mod tests {
             "Run npm_config_cache=/tmp npm ci only in CI",
             "Front matter starts with --- and ends with ---",
             "Raise max tokens: 4096 for long reviews",
+            "The token настройка is optional.",
+            "The password 中文 is optional.",
+            "The secret 🔒 stays private.",
         ] {
             assert!(!secret_like(text), "{text}");
         }

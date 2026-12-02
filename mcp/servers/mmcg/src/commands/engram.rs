@@ -24,6 +24,7 @@ pub fn dispatch(request: Request, index_path: &Path) -> Result<(), Box<dyn std::
         action,
         by,
     } = request;
+    let mut expected = None;
     if action != Action::Reject {
         if !std::io::stdin().is_terminal() {
             return Err(
@@ -37,9 +38,10 @@ pub fn dispatch(request: Request, index_path: &Path) -> Result<(), Box<dyn std::
         } else {
             "Confirm"
         };
+        expected = Some(review::describe(&root, &id)?);
         eprint!(
             "{}{verb} this lesson? [y/N] ",
-            review::describe(&root, &id)?
+            expected.as_ref().unwrap().text
         );
         std::io::stderr().flush()?;
         let mut answer = String::new();
@@ -72,6 +74,7 @@ pub fn dispatch(request: Request, index_path: &Path) -> Result<(), Box<dyn std::
         &Reviewer {
             name: &name,
             today: &today,
+            expected: expected.as_ref(),
         },
     )?;
     println!("{}", serde_json::to_string_pretty(&outcome)?);

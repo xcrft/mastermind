@@ -400,6 +400,100 @@ fn tombstone_cleanup_preserves_a_republished_runtime_identity() {
 
 #[cfg(unix)]
 #[test]
+fn cached_verification_keeps_runtime_admission_out_of_independent_children() {
+    use mmcg::{indexer::Indexer, store::Store};
+
+    let f = Fixture::new();
+    let repo = f.temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(repo.join(".gitignore"), ".mastermind/\n").unwrap();
+    fs::write(repo.join("service.py"), "def keep():\n    return 1\n").unwrap();
+    for args in [
+        vec!["init", "-q", "--initial-branch=main"],
+        vec!["config", "user.name", "Runtime Test"],
+        vec!["config", "user.email", "runtime@example.invalid"],
+        vec!["config", "commit.gpgsign", "false"],
+        vec!["add", "."],
+        vec!["commit", "-q", "-m", "baseline"],
+    ] {
+        let output = f
+            .command(Path::new("/usr/bin/git"))
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let task = repo.join(".mastermind/tasks/001-runtime");
+    fs::create_dir_all(&task).unwrap();
+    let script = ".mastermind/tasks/001-runtime/probe.sh";
+    fs::write(
+        repo.join(script),
+        "test \"${MASTERMIND_RUNTIME_KEY+x}\" != x || exit 31\n\
+         test \"${MASTERMIND_RUNTIME_NONCE+x}\" != x || exit 32\n\
+         test \"$MMCG_TEST_MARKER\" = inherited || exit 33\n\
+         exec \"$MMCG_TEST_INDEPENDENT_NATIVE\" --version\n",
+    )
+    .unwrap();
+    let argv = vec!["/bin/sh".to_owned(), script.to_owned()];
+    let metadata = json!({
+        "mode": "verified", "touches": [{"file": "service.py", "symbols": ["keep"]}],
+        "verify": [{"cmd": mmcg::verification_receipts::display_command(&argv),
+            "run": {"id": "unit", "argv": argv, "cwd": ".", "timeout_secs": 10,
+                "inputs": [script]}}],
+    });
+    fs::write(
+        task.join("spec.md"),
+        format!(
+            "---\n{}---\n# Runtime fixture\n## Goals\nUpdate the service.\n## Scope\nEdit service.py.\n## Acceptance Criteria\nThe service returns two.\n## Tests Plan\nRun the declared check.\n## Final Verification\nRun the declared command.\n",
+            serde_norway::to_string(&metadata).unwrap()
+        ),
+    )
+    .unwrap();
+    let index = repo.join(".mastermind/index.db");
+    let mut store = Store::open(&index).unwrap();
+    let stats = Indexer::new(&repo).index_all(&mut store, false).unwrap();
+    assert_eq!(stats.files_failed, 0);
+    drop(store);
+    let spec = ".mastermind/tasks/001-runtime/spec.md";
+    let preflight = f
+        .command(&f.source)
+        .current_dir(&repo)
+        .args([
+            "--index",
+            index.to_str().unwrap(),
+            "run-task",
+            spec,
+            "--pre-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(preflight.status.success(), "{preflight:?}");
+    let prepared = f.prepare("5.1.0");
+    let output = f
+        .command(Path::new(prepared["executable"].as_str().unwrap()))
+        .current_dir(&repo)
+        .env("MASTERMIND_RUNTIME_KEY", prepared["key"].as_str().unwrap())
+        .env("MASTERMIND_RUNTIME_NONCE", NONCE)
+        .env("MMCG_TEST_MARKER", "inherited")
+        .env("MMCG_TEST_INDEPENDENT_NATIVE", &f.source)
+        .args(["verification", "run", spec, "--id", "unit", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!("MMCG_RUNTIME/1 {NONCE} READY\n")
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(receipt["status"], "passed");
+    assert_eq!(receipt["exit_code"], 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn native_worker_keeps_its_runtime_after_the_starting_parent_exits() {
     let f = Fixture::new();
     let setup = f

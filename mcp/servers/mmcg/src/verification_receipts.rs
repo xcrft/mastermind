@@ -1507,6 +1507,8 @@ fn run_process(executable: &Executable, run: &RunDeclaration, cwd: &Path) -> Obs
     command
         .args(&run.argv[1..])
         .current_dir(cwd)
+        .env_remove("MASTERMIND_RUNTIME_KEY")
+        .env_remove("MASTERMIND_RUNTIME_NONCE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

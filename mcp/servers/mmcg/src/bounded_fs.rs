@@ -118,6 +118,89 @@ pub(crate) struct RootCapability {
     canonical_root: PathBuf,
     directory: Dir,
     identity: StableFileIdentity,
+    #[cfg(unix)]
+    ancestors: Option<RootAncestors>,
+}
+
+#[cfg(unix)]
+const MAX_ROOT_DESCRIPTORS: usize = 64;
+
+#[cfg(unix)]
+struct RootAncestors {
+    anchor_identity: StableFileIdentity,
+    edges: Vec<(Dir, std::ffi::OsString, StableFileIdentity)>,
+}
+
+#[cfg(unix)]
+impl RootAncestors {
+    fn open(path: &Path) -> Result<(Dir, Option<Self>), BoundedReadError> {
+        if path.components().count() > MAX_ROOT_DESCRIPTORS {
+            return open_absolute_directory_nofollow(path).map(|directory| (directory, None));
+        }
+        match Self::open_retained(path) {
+            Ok((directory, ancestors)) => Ok((directory, Some(ancestors))),
+            Err(BoundedReadError::Io(error))
+                if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+            {
+                open_absolute_directory_nofollow(path).map(|directory| (directory, None))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn open_retained(path: &Path) -> Result<(Dir, Self), BoundedReadError> {
+        let mut directory = open_absolute_directory_nofollow(Path::new("/"))?;
+        let anchor_identity = directory_identity(&directory)?;
+        let mut edges = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    let child = directory
+                        .open_dir_nofollow(name)
+                        .map_err(BoundedReadError::Io)?;
+                    let identity = directory_identity(&child)?;
+                    // Keep the opened originals alive so a removed ancestor's inode cannot be reused.
+                    edges.push((directory, name.to_os_string(), identity));
+                    directory = child;
+                }
+                _ => return Err(BoundedReadError::InvalidPath),
+            }
+        }
+        Ok((
+            directory,
+            Self {
+                anchor_identity,
+                edges,
+            },
+        ))
+    }
+
+    fn verify(&self) -> Result<(), BoundedReadError> {
+        use std::os::unix::fs::MetadataExt;
+
+        let anchor =
+            std::fs::symlink_metadata("/").map_err(|_| BoundedReadError::SnapshotChanged)?;
+        if !anchor.is_dir()
+            || anchor.dev() != self.anchor_identity.volume
+            || anchor.ino() != self.anchor_identity.index
+        {
+            return Err(BoundedReadError::SnapshotChanged);
+        }
+        for (parent, name, expected) in &self.edges {
+            let metadata = parent
+                .symlink_metadata(name)
+                .map_err(|_| BoundedReadError::SnapshotChanged)?;
+            if !metadata.is_dir()
+                || !stable_metadata_identity(&metadata)
+                    .map_err(|_| BoundedReadError::SnapshotChanged)?
+                    .same_object(*expected)
+            {
+                return Err(BoundedReadError::SnapshotChanged);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -346,6 +429,9 @@ impl RootCapability {
         let canonical_root = requested_root
             .canonicalize()
             .map_err(BoundedReadError::Io)?;
+        #[cfg(unix)]
+        let (directory, ancestors) = RootAncestors::open(&canonical_root)?;
+        #[cfg(not(unix))]
         let directory = open_absolute_directory_nofollow(&canonical_root)?;
         let identity = directory_identity(&directory)?;
         let capability = Self {
@@ -353,6 +439,8 @@ impl RootCapability {
             canonical_root,
             directory,
             identity,
+            #[cfg(unix)]
+            ancestors,
         };
         capability.verify()?;
         Ok(capability)
@@ -387,6 +475,13 @@ impl RootCapability {
     }
 
     pub(crate) fn verify(&self) -> Result<(), BoundedReadError> {
+        #[cfg(unix)]
+        if self.requested_root.as_os_str() == self.canonical_root.as_os_str() {
+            // Path equality normalizes spellings whose resolution still needs checking.
+            if let Some(ancestors) = &self.ancestors {
+                return ancestors.verify();
+            }
+        }
         let metadata = std::fs::symlink_metadata(&self.requested_root)
             .map_err(|_| BoundedReadError::SnapshotChanged)?;
         if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
@@ -398,6 +493,10 @@ impl RootCapability {
             .map_err(|_| BoundedReadError::SnapshotChanged)?;
         if current_canonical != self.canonical_root {
             return Err(BoundedReadError::SnapshotChanged);
+        }
+        #[cfg(unix)]
+        if let Some(ancestors) = &self.ancestors {
+            return ancestors.verify();
         }
         let current = open_absolute_directory_nofollow(&self.canonical_root)
             .map_err(|_| BoundedReadError::SnapshotChanged)?;
@@ -2109,7 +2208,12 @@ mod tests {
                 let root = tempfile::tempdir().unwrap();
                 let path = root.path().join("file.txt");
                 std::fs::write(&path, b"safe").unwrap();
-                let capability = RootCapability::open(root.path()).unwrap();
+                let canonical_root = root.path().canonicalize().unwrap();
+                let capability = RootCapability::open(&canonical_root).unwrap();
+                assert_eq!(
+                    capability.requested_root.as_os_str(),
+                    capability.canonical_root.as_os_str()
+                );
                 let checks = Cell::new(0);
                 let mutate_after_open = || {
                     checks.set(checks.get() + 1);
@@ -2172,10 +2276,15 @@ mod tests {
         use std::cell::Cell;
         for mode in ["cancel", "deadline", "grow", "shrink", "reopen", "success"] {
             let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("input");
+            let canonical_root = directory.path().canonicalize().unwrap();
+            let path = canonical_root.join("input");
             let bytes = vec![b'x'; READ_CHUNK_BYTES + 7];
             std::fs::write(&path, &bytes).unwrap();
-            let root = RootCapability::open(directory.path()).unwrap();
+            let root = RootCapability::open(&canonical_root).unwrap();
+            assert_eq!(
+                root.requested_root.as_os_str(),
+                root.canonical_root.as_os_str()
+            );
             let identity = read_regular_file_with_capability(
                 &root,
                 &path,
@@ -2473,6 +2582,250 @@ mod tests {
             Err(BoundedReadError::NotRegular)
         ));
         assert_eq!(std::fs::read(victim).unwrap(), b"safe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_replacement_rejects_the_original_root_moved_into_a_new_parent() {
+        let parent = tempfile::tempdir().unwrap();
+        let parent_path = parent.path().canonicalize().unwrap();
+        let ancestor = parent_path.join("ancestor");
+        let root = ancestor.join("root");
+        let moved = parent_path.join("moved");
+        std::fs::create_dir_all(&root).unwrap();
+        let capability = RootCapability::open(&root).unwrap();
+        assert_eq!(
+            capability.requested_root.as_os_str(),
+            capability.canonical_root.as_os_str()
+        );
+
+        std::fs::rename(&ancestor, &moved).unwrap();
+        std::fs::create_dir(&ancestor).unwrap();
+        std::fs::rename(moved.join("root"), &root).unwrap();
+        assert!(directory_identity(
+            &open_absolute_directory_nofollow(&root.canonicalize().unwrap()).unwrap()
+        )
+        .unwrap()
+        .same_object(capability.identity));
+        assert!(matches!(
+            capability.verify(),
+            Err(BoundedReadError::SnapshotChanged)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ancestor_symlink_substitution_and_root_directory_replacement_fail_closed() {
+        for replace_ancestor in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let parent_path = parent.path().canonicalize().unwrap();
+            let ancestor = parent_path.join("ancestor");
+            let root = ancestor.join("root");
+            let moved = parent_path.join("moved");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("safe.rs"), b"safe").unwrap();
+            let capability = RootCapability::open(&root).unwrap();
+            assert_eq!(
+                capability.requested_root.as_os_str(),
+                capability.canonical_root.as_os_str()
+            );
+            if replace_ancestor {
+                std::fs::rename(&ancestor, &moved).unwrap();
+                std::os::unix::fs::symlink(&moved, &ancestor).unwrap();
+            } else {
+                std::fs::rename(&root, &moved).unwrap();
+                std::fs::create_dir(&root).unwrap();
+                std::fs::write(root.join("safe.rs"), b"replacement").unwrap();
+            }
+            assert!(matches!(
+                read_regular_file_with_capability(
+                    &capability,
+                    Path::new("safe.rs"),
+                    1024,
+                    1024,
+                    ReadControl::default(),
+                ),
+                Err(BoundedReadError::SnapshotChanged)
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_and_dot_dot_retargeting_reject_an_unchanged_canonical_chain() {
+        for dot_dot in [false, true] {
+            let parent = tempfile::tempdir().unwrap();
+            let base = parent.path().canonicalize().unwrap();
+            for side in ["original", "replacement"] {
+                std::fs::create_dir_all(base.join(side).join("nested/root")).unwrap();
+                std::fs::create_dir(base.join(side).join("root")).unwrap();
+            }
+            let alias = base.join("alias");
+            std::os::unix::fs::symlink(base.join("original/nested"), &alias).unwrap();
+            let requested = if dot_dot {
+                alias.join("../root")
+            } else {
+                alias.join("root")
+            };
+            let capability = RootCapability::open(&requested).unwrap();
+            assert_ne!(
+                capability.requested_root.as_os_str(),
+                capability.canonical_root.as_os_str()
+            );
+            capability.verify().unwrap();
+
+            std::fs::remove_file(&alias).unwrap();
+            std::os::unix::fs::symlink(base.join("replacement/nested"), &alias).unwrap();
+            capability.ancestors.as_ref().unwrap().verify().unwrap();
+            assert!(
+                matches!(capability.verify(), Err(BoundedReadError::SnapshotChanged)),
+                "dot_dot={dot_dot}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noncanonical_slash_spellings_still_reject_root_replacement() {
+        let parent = tempfile::tempdir().unwrap();
+        let base = parent.path().canonicalize().unwrap();
+        for leading in [false, true] {
+            let root = base.join(if leading { "leading" } else { "trailing" });
+            std::fs::create_dir(&root).unwrap();
+            let spelling = if leading {
+                format!("/{}", root.display())
+            } else {
+                format!("{}/", root.display())
+            };
+            let capability = RootCapability::open(Path::new(&spelling)).unwrap();
+            if capability.requested_root.as_os_str() == capability.canonical_root.as_os_str() {
+                continue;
+            }
+            assert_eq!(capability.requested_root, capability.canonical_root);
+            capability.verify().unwrap();
+            std::fs::rename(&root, base.join("moved")).unwrap();
+            std::fs::create_dir(&root).unwrap();
+            assert!(matches!(
+                capability.verify(),
+                Err(BoundedReadError::SnapshotChanged)
+            ));
+            std::fs::remove_dir_all(base.join("moved")).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_root_descriptors_include_anchor_and_leaf_and_deeper_paths_fall_back() {
+        let anchor = RootCapability::open(Path::new("/")).unwrap();
+        assert!(anchor.ancestors.as_ref().unwrap().edges.is_empty());
+        anchor.verify().unwrap();
+
+        let parent = tempfile::tempdir().unwrap();
+        let mut path = parent.path().canonicalize().unwrap();
+        while path.components().count() < MAX_ROOT_DESCRIPTORS {
+            path.push("d");
+        }
+        std::fs::create_dir_all(&path).unwrap();
+        let bounded = RootCapability::open(&path).unwrap();
+        assert_eq!(
+            bounded.ancestors.as_ref().unwrap().edges.len() + 1,
+            MAX_ROOT_DESCRIPTORS
+        );
+        bounded.verify().unwrap();
+
+        let deep = path.join("deeper");
+        std::fs::create_dir(&deep).unwrap();
+        let fallback = RootCapability::open(&deep).unwrap();
+        assert!(fallback.ancestors.is_none());
+        std::fs::write(deep.join("file.txt"), b"fresh").unwrap();
+        assert_eq!(
+            read_regular_file_with_capability(
+                &fallback,
+                Path::new("file.txt"),
+                5,
+                5,
+                ReadControl::default()
+            )
+            .unwrap()
+            .bytes,
+            b"fresh"
+        );
+        std::fs::rename(&deep, path.join("moved")).unwrap();
+        std::fs::create_dir(&deep).unwrap();
+        assert!(matches!(
+            fallback.verify(),
+            Err(BoundedReadError::SnapshotChanged)
+        ));
+        bounded.verify().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retained_root_capabilities_release_descriptors_on_drop() {
+        const CHILD: &str = "MMCG_ROOT_DESCRIPTOR_DROP_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let parent = tempfile::tempdir().unwrap();
+            let path = parent.path().join("a/b/c");
+            std::fs::create_dir_all(&path).unwrap();
+            for _ in 0..256 {
+                let root = RootCapability::open(&path).unwrap();
+                root.verify().unwrap();
+            }
+            let mut deep = parent.path().canonicalize().unwrap();
+            while deep.components().count() < 40 {
+                deep.push("d");
+            }
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("file.txt"), b"safe").unwrap();
+            unsafe {
+                let mut limit = std::mem::zeroed();
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                limit.rlim_cur = limit.rlim_cur.min(32);
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+            let root = RootCapability::open(&deep).unwrap();
+            assert!(root.ancestors.is_none());
+            assert_eq!(
+                read_regular_file_with_capability(
+                    &root,
+                    Path::new("file.txt"),
+                    4,
+                    4,
+                    ReadControl::default()
+                )
+                .unwrap()
+                .bytes,
+                b"safe"
+            );
+            return;
+        }
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "bounded_fs::tests::retained_root_capabilities_release_descriptors_on_drop",
+        ]);
+        command.env(CHILD, "1");
+        unsafe {
+            command.pre_exec(|| {
+                let mut limit = std::mem::zeroed();
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                limit.rlim_cur = limit.rlim_cur.min(128);
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[cfg(unix)]

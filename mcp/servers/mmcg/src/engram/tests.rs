@@ -1294,3 +1294,68 @@ fn an_anchor_must_spell_its_path_as_the_names_on_disk() {
         assert_eq!(checker.check(&other), AnchorStatus::Missing);
     }
 }
+
+#[test]
+fn lesson_length_diagnostics_count_normalized_unicode_characters() {
+    for (chars, valid) in [(513, true), (1000, true), (1001, false), (1440, false)] {
+        let body = entry("lesson-length", "active", "").replace(
+            "Bump the API version in both files together.",
+            &"é".repeat(chars),
+        );
+        let parsed = parse(&body, Scope::Project);
+        assert_eq!(parsed.entries.len(), usize::from(valid));
+        if !valid {
+            assert_eq!(
+                parsed.diagnostics[0].problem,
+                ParseProblem::TooLong { chars, limit: 1000 }
+            );
+            let error = parsed.entry("lesson-length").unwrap_err();
+            assert!(error.contains(&chars.to_string()), "{error}");
+            assert!(error.contains("1000-character limit"), "{error}");
+            assert!(!error.contains("éé"));
+        }
+    }
+    let body = entry("lesson-whitespace", "active", "").replace(
+        "Bump the API version in both files together.",
+        &format!("{}   {}", "a".repeat(500), "b".repeat(499)),
+    );
+    assert_eq!(
+        parse(&body, Scope::Project).entries[0]
+            .lesson
+            .chars()
+            .count(),
+        1000
+    );
+}
+
+#[test]
+fn parse_diagnostics_are_bounded_safe_and_keep_the_requested_error() {
+    let mut body = String::new();
+    for index in 0..40 {
+        body.push_str(&format!("## lesson-{index}\n- **Status:** impossible\n"));
+    }
+    body.push_str("## ghp_abcdefghijklmnopqrstuvwxyz0123456789\n- **Status:** active\n");
+    body.push_str(&entry(
+        "lesson-private",
+        "active",
+        "- **Observed:** API_KEY=sk-privatevalue1234567890\n",
+    ));
+    let parsed = parse_with_target(&body, Scope::Project, Some("lesson-39"));
+    assert_eq!(parsed.invalid_entries, 40);
+    assert_eq!(parsed.omitted_secret, 2);
+    assert_eq!(parsed.diagnostics.len(), MAX_PARSE_DIAGNOSTICS);
+    assert_eq!(parsed.diagnostics_omitted, 10);
+    let descriptions = parsed
+        .diagnostics
+        .iter()
+        .map(ParseDiagnostic::describe)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!descriptions.contains("ghp_"));
+    assert!(!descriptions.contains("sk-private"));
+    assert!(!descriptions.contains("impossible"));
+    assert!(parsed
+        .entry("lesson-39")
+        .unwrap_err()
+        .contains("Status: invalid value"));
+}

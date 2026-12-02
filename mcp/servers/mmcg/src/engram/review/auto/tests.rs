@@ -103,7 +103,28 @@ impl Repo {
 
     /// The verdict a reviewer returns for a fresh packet of `id`.
     fn verdict(&self, id: &str, verdict: &str) -> String {
-        verdict_for(&self.packet(id), verdict)
+        let mut packet = self.packet(id);
+        if packet.nonce.is_none() {
+            // Exercise the gate against a local key holder too, even though
+            // the public packet no longer issues blocked lessons a token.
+            let seal = Seal::under(Some(&self.home()));
+            let expires = NOW + PACKET_TTL_SECS;
+            let nonce = seal.issue_nonce(NOW, expires).unwrap();
+            packet.token = Some(
+                seal.token(&Binding {
+                    gate: packet.gate,
+                    repo: &packet.repo,
+                    id: &packet.id,
+                    review_hash: &packet.review_hash,
+                    nonce: &nonce,
+                    expires,
+                })
+                .unwrap(),
+            );
+            packet.nonce = Some(nonce);
+            packet.expires = Some(expires);
+        }
+        verdict_for(&packet, verdict)
     }
 
     fn auto_at(&self, id: &str, verdict: &str, now: u64) -> AutoOutcome {
@@ -196,6 +217,74 @@ fn a_verified_lesson_with_an_accept_verdict_is_accepted_and_served() {
     assert!(lessons.contains("- **Accepted by:** `auto-review engram-auto-v2`\n"));
     assert!(lessons.contains(&format!("- **Last verified:** {TODAY}\n")));
     assert!(repo.served(ID));
+}
+
+#[test]
+fn a_blocked_packet_needs_no_review_state_even_when_all_slots_are_full() {
+    let active = anchored(ID, "042-limits").replace("**Status:** candidate", "**Status:** active");
+    let repo = Repo::committed(&active);
+    let before = repo.lessons();
+    let packet = repo.packet(ID);
+    assert_eq!(
+        packet.gate_failures,
+        ["not_a_candidate", "no_local_provenance"]
+    );
+    assert!(packet.nonce.is_none() && packet.expires.is_none() && packet.token.is_none());
+    assert!(!repo.home().join(".mastermind/engram-review.key").exists());
+    assert!(!repo
+        .home()
+        .join(".mastermind/engram-review-nonces")
+        .exists());
+    let seal = Seal::under(Some(&repo.home()));
+    for _ in 0..local::MAX_OPEN_NONCES {
+        seal.issue_nonce(NOW, NOW + PACKET_TTL_SECS).unwrap();
+    }
+    assert!(seal.issue_nonce(NOW, NOW + PACKET_TTL_SECS).is_err());
+    let packet = repo.packet(ID);
+    assert_eq!(
+        packet.gate_failures,
+        ["not_a_candidate", "no_local_provenance"]
+    );
+    assert!(packet.nonce.is_none() && packet.expires.is_none() && packet.token.is_none());
+    assert_eq!(
+        fs::read_dir(repo.home().join(".mastermind/engram-review-nonces"))
+            .unwrap()
+            .count(),
+        local::MAX_OPEN_NONCES
+    );
+    assert_eq!(repo.lessons(), before);
+    assert_eq!(repo.accepted_count(), 0);
+}
+
+#[test]
+fn a_packet_that_cannot_publish_its_key_releases_its_nonce() {
+    let repo = Repo::new(&anchored(ID, "042-limits"));
+    fs::create_dir(repo.home().join(".mastermind/engram-review.key")).unwrap();
+    let error = review_packet(&repo.root(), None, Some(&repo.home()), ID, NOW).unwrap_err();
+    assert!(
+        error.starts_with("engram_review_key_unavailable:"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_dir(repo.home().join(".mastermind/engram-review-nonces"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn a_valid_verdict_spends_its_nonce_when_the_anchor_gate_has_changed() {
+    let repo = Repo::new(&anchored(ID, "042-limits"));
+    let verdict = repo.verdict(ID, "accept");
+    fs::write(
+        repo.root().join("src/limits.rs"),
+        "fn limit() -> u32 {\n    20\n}\n",
+    )
+    .unwrap();
+    assert_eq!(repo.refused(ID, &verdict), ["anchor_changed"]);
+    fs::write(repo.root().join("src/limits.rs"), CODE).unwrap();
+    assert_eq!(repo.refused(ID, &verdict), ["verdict_unauthenticated"]);
 }
 
 #[test]
@@ -519,8 +608,9 @@ fn a_selector_on_a_secret_file_or_on_no_source_is_refused() {
         let packet = repo.packet(ID);
         assert_eq!(packet.gate_failures, ["anchor_path_refused"], "{selector}");
         assert!(packet.anchors.is_empty(), "{selector}");
+        assert!(packet.nonce.is_none() && packet.expires.is_none() && packet.token.is_none());
         assert_eq!(
-            repo.refused(ID, &verdict_for(&packet, "accept")),
+            repo.refused(ID, &repo.verdict(ID, "accept")),
             ["anchor_path_refused"],
             "{selector}"
         );

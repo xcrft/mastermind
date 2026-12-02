@@ -126,3 +126,74 @@ fn the_impact_skills_name_the_status_fields_of_a_current_index() {
         }
     }
 }
+
+#[test]
+fn status_names_concept_drift_without_an_extractor_warning() {
+    let source = indexed_repository();
+    let index = rusqlite::Connection::open(source.path().join(".mastermind/mmcg.db")).unwrap();
+    index
+        .execute(
+            "UPDATE meta SET value = 'outdated' WHERE key = 'concept_normalization_version'",
+            [],
+        )
+        .unwrap();
+    drop(index);
+
+    let text = mastermind(&["status"], source.path());
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("Index stale_or_incomplete"), "{text}");
+    assert!(text.contains("The concept contract is outdated"), "{text}");
+    assert!(
+        !text.contains("The extractor contract is outdated"),
+        "{text}"
+    );
+    assert!(!text.contains("Project history is"), "{text}");
+
+    let json = mastermind(&["status", "--json"], source.path());
+    assert!(json.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    let index = &status["project"]["index"];
+    assert_eq!(index["extractor_contract_current"], true);
+    assert_eq!(index["concept_contract_current"], false);
+    assert_eq!(index["history_freshness"], "fresh");
+    assert_eq!(index["stale_count"], 0);
+}
+
+#[test]
+fn status_names_oversized_history_without_an_extractor_warning() {
+    let source = indexed_repository();
+    std::fs::write(
+        source.path().join("CONTEXT.md"),
+        vec![b'x'; 1024 * 1024 + 1],
+    )
+    .unwrap();
+
+    for (rebuild, expected) in [(false, "stale"), (true, "incomplete")] {
+        if rebuild {
+            assert!(mastermind(&["index"], source.path()).status.success());
+        }
+        let text = mastermind(&["status"], source.path());
+        assert!(text.status.success());
+        let text = String::from_utf8_lossy(&text.stdout);
+        assert!(text.contains("Index stale_or_incomplete"), "{text}");
+        assert!(
+            text.contains(&format!("Project history is {expected}.")),
+            "{text}"
+        );
+        assert!(
+            !text.contains("The extractor contract is outdated"),
+            "{text}"
+        );
+        assert!(!text.contains("The concept contract is outdated"), "{text}");
+
+        let json = mastermind(&["status", "--json"], source.path());
+        assert!(json.status.success());
+        let status: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+        let index = &status["project"]["index"];
+        assert_eq!(index["extractor_contract_current"], true);
+        assert_eq!(index["concept_contract_current"], true);
+        assert_eq!(index["history_freshness"], expected);
+        assert_eq!(index["stale_count"], 0);
+    }
+}

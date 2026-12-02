@@ -104,7 +104,7 @@ mastermind verification run .mastermind/tasks/001-feature/spec.md --id unit --js
 
 | Declaration | Contract |
 |---|---|
-| `argv` | Run directly with null stdin and the inherited environment. Shell syntax needs an explicit shell executable |
+| `argv` | Run directly with null stdin and the inherited environment, except `MASTERMIND_RUNTIME_KEY` and `MASTERMIND_RUNTIME_NONCE`. These identify the cached runner and are removed before launching the declared command. Shell syntax needs an explicit shell executable |
 | `cmd` | Must equal the displayed argv. Simple arguments stay bare, others use single quotes with `'\''` for an apostrophe. Preflight prints the required `cmd` on a mismatch |
 | Executable lookup | Absolute `PATH` entries only |
 | Runs per spec | 32 |

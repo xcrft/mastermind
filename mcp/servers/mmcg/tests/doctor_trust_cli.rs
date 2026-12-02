@@ -336,3 +336,81 @@ fn a_user_hook_fails_doctor_unless_hooks_are_turned_off() {
         "claude-user=1 hook (0 Mastermind, 1 other), disableAllHooks, turned off | claude-user Stop #1 (runs downloaded or generated code, warn, turned off)"
     );
 }
+
+#[test]
+fn doctor_reports_malformed_lessons_without_private_values_or_writes() {
+    let project = Project::new();
+    let path = project.root.join(".mastermind/tasks/_lessons.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut body = String::from("# Project lessons\n");
+    for index in 0..40 {
+        body.push_str(&format!("\n## lesson-{index}\n- **Status:** active\n- **Kind:** gotcha\n- **Reusable lesson:** {}\n", "é".repeat(1440)));
+    }
+    body.push_str("\n## ghp_abcdefghijklmnopqrstuvwxyz0123456789\n- **Status:** active\n");
+    fs::write(&path, &body).unwrap();
+    let checks = project.doctor();
+    let report = check(&checks, "project lessons");
+    assert_eq!(report["status"], "warn");
+    let message = report["message"].as_str().unwrap();
+    for expected in [
+        "40 invalid entries",
+        "1 secret-like entries withheld",
+        "line 3 lesson-0",
+        "Reusable lesson: 1440 characters",
+        "1000-character limit",
+        "33 more diagnostics omitted",
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(!message.contains("ghp_"));
+    assert!(!message.contains("éé"));
+    assert!(message.len() < 2500);
+    assert_eq!(fs::read_to_string(&path).unwrap(), body);
+    assert!(!path.with_extension("md.lock").exists());
+    for name in [
+        "engram-review.key",
+        "engram-review-nonces",
+        "engram-accepted",
+    ] {
+        assert!(
+            !project.home.join(".mastermind").join(name).exists(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn doctor_lessons_check_handles_absent_valid_and_unsafe_files() {
+    let project = Project::new();
+    assert_eq!(check(&project.doctor(), "project lessons")["status"], "ok");
+    let path = project.root.join(".mastermind/tasks/_lessons.md");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "# Lessons\n\n## lesson-valid\n- **Status:** active\n- **Kind:** gotcha\n- **Reusable lesson:** A legacy lesson still needs local acceptance.\n").unwrap();
+    let checks = project.doctor();
+    let report = check(&checks, "project lessons");
+    assert_eq!(report["status"], "ok");
+    assert!(report["message"]
+        .as_str()
+        .unwrap()
+        .contains("1 valid entries"));
+    fs::write(&path, [0xff, 0xfe]).unwrap();
+    assert_eq!(
+        check(&project.doctor(), "project lessons")["status"],
+        "warn"
+    );
+    fs::remove_file(&path).unwrap();
+    let outside = project.home.join("outside-lessons");
+    fs::write(&outside, "PRIVATE_OUTSIDE_VALUE").unwrap();
+    std::os::unix::fs::symlink(&outside, &path).unwrap();
+    let checks = project.doctor();
+    let report = check(&checks, "project lessons");
+    assert_eq!(report["status"], "warn");
+    assert!(!report["message"]
+        .as_str()
+        .unwrap()
+        .contains("PRIVATE_OUTSIDE_VALUE"));
+    assert_eq!(
+        fs::read_to_string(outside).unwrap(),
+        "PRIVATE_OUTSIDE_VALUE"
+    );
+}

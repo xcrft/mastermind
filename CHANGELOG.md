@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.1.1] - 2026-12-02
+
+### Fixed
+
+- Reduce repeated filesystem traversal in Unix freshness checks for large repositories. File contents and path identities are still checked on every query.
+- Report extractor, concept and project-history freshness separately in text status.
+- Explain invalid engram fields and lesson-length limits. `doctor` now warns about malformed project lessons without changing them or exposing secret-like values.
+- Issue engram review credentials only when deterministic checks pass. Inspecting legacy or blocked entries no longer fills the nonce store. Eligible packets keep the 64-open limit and one-hour expiry.
+- Serialize review-key creation and nonce allocation, so concurrent requests preserve issued tokens and cannot exceed the open-packet limit.
+- Refuse acceptance or confirmation when a lesson changes after it was displayed for review.
+- Keep controller provenance updates inside the lesson publication lock, after the file is written successfully.
+- Avoid a panic when ordinary Unicode text follows a secret-key word.
+- Remove cached-runtime admission variables from declared verification commands, so their independent native children can start normally.
+
 ## [5.1.0] - 2026-12-01
 
 ### Breaking
@@ -1534,7 +1548,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give each Mastermind native hook an event-specific label in the client review
   screen. Re-running hook setup updates previous labels without duplicate hooks.
 
-[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.1.0...HEAD
+[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.1.1...HEAD
+[5.1.1]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.1
 [5.1.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.0
 [5.0.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.0.0
 [4.0.1]: https://github.com/xcrft/mastermind/releases/tag/npm-v4.0.1

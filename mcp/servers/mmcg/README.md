@@ -2,7 +2,7 @@
 name: mmcg
 description: Mastermind Codegraph, a local multi-language code indexer for Python, TypeScript/TSX, JavaScript/JSX, Vue SFC, Rust, C#, Go, Java, PHP, and C/C++. Stores symbols, calls, imports, evidence, and project history in SQLite and exposes bounded MCP tools.
 metadata:
-  version: 5.1.1
+  version: 5.1.2
   authors:
     - mastermind
   tags:

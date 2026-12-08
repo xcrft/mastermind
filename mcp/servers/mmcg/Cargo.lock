@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "mmcg"
-version = "5.1.1"
+version = "5.1.2"
 dependencies = [
  "aho-corasick",
  "base64",

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.1.2] - 2026-12-08
+
 ### Fixed
 
 - Index Python files whose docstrings contain a letter that lowercases to a base character plus a combining mark, such as the Turkish capital `İ` (it folds to `i` and a combining dot). The concept search term kept the combining mark, which is not alphanumeric, so the commit-time validator rejected it and the whole file failed to index. That left the index stale and blocked every pre-flight. The term producer and the validator now share one character rule.
@@ -1552,7 +1554,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give each Mastermind native hook an event-specific label in the client review
   screen. Re-running hook setup updates previous labels without duplicate hooks.
 
-[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.1.1...HEAD
+[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.1.2...HEAD
+[5.1.2]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.2
 [5.1.1]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.1
 [5.1.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.0
 [5.0.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.0.0

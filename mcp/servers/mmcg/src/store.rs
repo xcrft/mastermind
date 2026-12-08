@@ -1468,8 +1468,25 @@ pub(crate) struct NormalizedConceptDocumentation {
     pub truncated: bool,
 }
 
+/// Characters a normalized concept search term may contain. This is the single
+/// contract shared by the term producer ([`lowercase_concept`]) and the commit-time
+/// validator ([`valid_documentation_search`]).
+fn concept_term_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// Lowercase a run of identifier characters into a search term, dropping anything
+/// outside the [`concept_term_char`] contract. `char::to_lowercase` can expand a
+/// single alphanumeric scalar into a base letter plus a combining mark (Turkish
+/// `İ` → `i` + U+0307, COMBINING DOT ABOVE). The mark is not `is_alphanumeric`, so
+/// leaving it in produced a term the validator rejected, failing the whole file's
+/// commit and leaving the index stale.
 fn lowercase_concept(value: &str) -> String {
-    value.chars().flat_map(char::to_lowercase).collect()
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .filter(|character| concept_term_char(*character))
+        .collect()
 }
 
 fn push_concept_term(term: String, seen: &mut HashSet<String>, terms: &mut Vec<String>) {
@@ -2755,9 +2772,7 @@ fn valid_documentation_search(value: &str) -> bool {
         && value.split(' ').all(|term| {
             !term.is_empty()
                 && term.len() <= CONCEPT_TERM_MAX_BYTES
-                && term
-                    .chars()
-                    .all(|character| character.is_alphanumeric() || character == '_')
+                && term.chars().all(concept_term_char)
         })
 }
 
@@ -15400,10 +15415,16 @@ mod tests {
             );
         }
 
+        // `İ` (U+0130) lowercases to `i` + U+0307 (combining dot above). The
+        // combining mark is not alphanumeric, so the producer drops it to stay
+        // within the concept-term contract. Keeping it produced a term the
+        // commit-time validator rejected, failing the whole file and leaving the
+        // index stale.
         let expanded = concept_index_terms("İValue").unwrap();
-        assert!(expanded.iter().any(|term| term == "i\u{307}value"));
-        assert!(expanded.iter().any(|term| term == "i\u{307}"));
+        assert!(expanded.iter().any(|term| term == "ivalue"));
+        assert!(expanded.iter().any(|term| term == "i"));
         assert!(expanded.iter().any(|term| term == "value"));
+        assert!(!expanded.iter().any(|term| term.contains('\u{307}')));
 
         assert_eq!(
             concept_terms("parse_JUnit").unwrap(),
@@ -15415,6 +15436,35 @@ mod tests {
         assert!(concept_index_terms("parse_JUnit read_TraceSpan")
             .unwrap()
             .contains(&"tracespan".to_string()));
+    }
+
+    #[test]
+    fn normalized_documentation_from_case_folding_marks_passes_commit_validation() {
+        // Regression: a docstring containing Turkish `İ` (U+0130) used to fold to a
+        // term with a trailing U+0307 combining mark, which `valid_documentation_search`
+        // rejected at commit time. The reject failed the whole file, so the index
+        // stayed stale and every pre-flight was blocked. The producer and the
+        // validator share one character contract, so any normalized value is
+        // committable by construction.
+        for source in [
+            "İstanbul words list",
+            "GÜI İÇİN başlık",
+            "İ",
+            "prefix İŞLEM suffix",
+        ] {
+            let normalized = normalize_concept_documentation(source)
+                .unwrap_or_else(|| panic!("normalized {source:?}"));
+            assert!(
+                valid_documentation_search(&normalized.value),
+                "rejected {:?} from {source:?}",
+                normalized.value
+            );
+            assert!(
+                !normalized.value.contains('\u{307}'),
+                "combining mark survived in {:?}",
+                normalized.value
+            );
+        }
     }
 
     #[test]

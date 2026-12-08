@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Index Python files whose docstrings contain a letter that lowercases to a base character plus a combining mark, such as the Turkish capital `İ` (it folds to `i` and a combining dot). The concept search term kept the combining mark, which is not alphanumeric, so the commit-time validator rejected it and the whole file failed to index. That left the index stale and blocked every pre-flight. The term producer and the validator now share one character rule.
+
 ## [5.1.1] - 2026-12-02
 
 ### Fixed

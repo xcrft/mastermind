@@ -486,8 +486,8 @@ pub struct IndexStats {
     pub files_indexed: u32,
     /// Files that failed to read, parse or commit, including unindexable ones.
     pub files_failed: u32,
-    /// Bounded deterministic sample of source paths that failed to index.
-    pub failed_paths: Vec<String>,
+    /// Bounded deterministic sample of sources that failed to index.
+    pub failed_sources: Vec<FailedSource>,
     /// Failed source paths that are not regular files, such as symlinks. They
     /// never index, so they do not keep extractor and concept contracts dirty.
     pub files_unindexable: u32,
@@ -552,6 +552,39 @@ impl IndexStats {
     /// but never keeps contracts dirty or the index stale.
     pub(crate) fn complete(&self) -> bool {
         self.files_failed == self.files_unindexable
+    }
+}
+
+/// Failed sources as `path (reason)`, safe to print to a terminal.
+pub fn failed_sources_summary(sources: &[FailedSource]) -> String {
+    let summary = sources
+        .iter()
+        .map(|source| format!("{} ({})", source.path, source.reason))
+        .collect::<Vec<_>>()
+        .join(", ");
+    crate::terminal::escape(&summary)
+}
+
+/// A source that failed to index and the error that stopped it. The reason is
+/// what makes a failure actionable: without it a rejected commit looks the same
+/// as an unreadable file.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FailedSource {
+    pub path: String,
+    pub reason: String,
+}
+
+/// JSON list of the sources that kept the last finished index run incomplete.
+/// Contracts stay unstamped while any source fails, so status reads this to
+/// name the blocking file instead of reporting only an outdated contract.
+const LAST_FAILED_SOURCES_META_KEY: &str = "last_index_failed_sources";
+
+pub(crate) fn last_failed_sources(store: &Store) -> Result<Vec<FailedSource>, String> {
+    match store.meta_value(LAST_FAILED_SOURCES_META_KEY) {
+        Ok(None) => Ok(Vec::new()),
+        Ok(Some(json)) => serde_json::from_str(&json)
+            .map_err(|error| format!("cannot read last index failures: {error}")),
+        Err(error) => Err(format!("cannot query last index failures: {error}")),
     }
 }
 
@@ -805,9 +838,9 @@ impl Indexer {
                 }
                 Err(error @ (IndexError::Cancelled | IndexError::DeadlineExceeded))
                 | Err(error @ IndexError::LimitExceeded { .. }) => return Err(error),
-                Err(_) => {
+                Err(error) => {
                     stats.files_failed += 1;
-                    push_path_sample(&mut stats.failed_paths, &rel);
+                    push_failed_source(&mut stats.failed_sources, &rel, &error);
                     if is_unindexable_source(inspection_root, path, control) {
                         // Never indexed, so phase 5 purges any old rows.
                         stats.files_unindexable += 1;
@@ -932,11 +965,12 @@ impl Indexer {
                                 }
                             }
                             Err(error) => {
-                                if matches!(store_error(error), IndexError::Busy) {
-                                    return Err(IndexError::Busy);
+                                let error = store_error(error);
+                                if matches!(error, IndexError::Busy) {
+                                    return Err(error);
                                 }
                                 stats.files_failed += 1;
-                                push_path_sample(&mut stats.failed_paths, &rel);
+                                push_failed_source(&mut stats.failed_sources, &rel, &error);
                             }
                         }
                     }
@@ -954,9 +988,9 @@ impl Indexer {
                     }
                     Err(error @ (IndexError::Cancelled | IndexError::DeadlineExceeded))
                     | Err(error @ IndexError::LimitExceeded { .. }) => return Err(error),
-                    Err(_) => {
+                    Err(error) => {
                         stats.files_failed += 1;
-                        push_path_sample(&mut stats.failed_paths, &rel);
+                        push_failed_source(&mut stats.failed_sources, &rel, &error);
                     }
                 }
             }
@@ -1039,6 +1073,16 @@ impl Indexer {
                 }
             }
         }
+        let blocking: Vec<&FailedSource> = stats
+            .failed_sources
+            .iter()
+            .filter(|source| !stats.unindexable_paths.contains(&source.path))
+            .collect();
+        let blocking = serde_json::to_string(&blocking)
+            .map_err(|error| IndexError::Other(error.to_string()))?;
+        store
+            .set_meta(LAST_FAILED_SOURCES_META_KEY, &blocking)
+            .map_err(store_error)?;
         stats.duration_ms = start.elapsed().map(|d| d.as_millis()).unwrap_or(0);
         Ok(stats)
     }
@@ -1757,6 +1801,15 @@ fn collect_project_history_candidates(
 fn push_path_sample(samples: &mut Vec<String>, path: &str) {
     if samples.len() < SKIPPED_PATH_SAMPLE_LIMIT && !samples.iter().any(|item| item == path) {
         samples.push(path.to_string());
+    }
+}
+
+fn push_failed_source(samples: &mut Vec<FailedSource>, path: &str, error: &IndexError) {
+    if samples.len() < SKIPPED_PATH_SAMPLE_LIMIT && !samples.iter().any(|item| item.path == path) {
+        samples.push(FailedSource {
+            path: path.to_string(),
+            reason: error.to_string(),
+        });
     }
 }
 
@@ -5557,9 +5610,22 @@ mod index_outcome_tests {
         let stats = stats.unwrap();
 
         assert_eq!(stats.files_failed, 1);
-        assert_eq!(stats.failed_paths, vec!["kept.py"]);
+        let failed: Vec<&str> = stats
+            .failed_sources
+            .iter()
+            .map(|s| s.path.as_str())
+            .collect();
+        assert_eq!(failed, vec!["kept.py"]);
+        assert!(
+            stats.failed_sources[0].reason.starts_with("io: "),
+            "{:?}",
+            stats.failed_sources
+        );
         assert_eq!(store.indexed_paths().unwrap(), vec!["kept.py", "other.py"]);
         assert_eq!(store.search_symbols("kept", None, None).unwrap().len(), 1);
+        assert_eq!(last_failed_sources(&store).unwrap(), stats.failed_sources);
+        assert!(indexer.index_all(&mut store, false).unwrap().complete());
+        assert!(last_failed_sources(&store).unwrap().is_empty());
     }
 
     #[cfg(unix)]

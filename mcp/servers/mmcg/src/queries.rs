@@ -511,6 +511,11 @@ pub struct StatusResponse {
     /// they are stale only while the index still holds rows for them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unindexable_sources: Vec<String>,
+    /// Bounded sample of sources that kept the last finished index run
+    /// incomplete, each with the error that stopped it. A refresh cannot make
+    /// the index current until these index or are removed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_sources: Vec<crate::indexer::FailedSource>,
     /// Git submodules in the inventory. Their files belong to another
     /// repository and are never indexed.
     #[serde(skip_serializing_if = "is_zero")]

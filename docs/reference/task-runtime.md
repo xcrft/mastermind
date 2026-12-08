@@ -198,7 +198,7 @@ Linux. On Windows they refuse before they change any task state, and
 
 | Stage | Contract |
 |---|---|
-| Controller lock | Held from preflight through postflight. Another controller is refused |
+| Controller lock | Held from preflight through postflight. Another controller is refused. The `state.controller.lock` file stays after every run, a failed preflight included. The lock ends with the process, so the file alone never blocks the next run |
 | Context | Executor role, workflow and declared paths. Up to 12 literal title terms select up to 4 document hits |
 | Before launch | Rechecks code, project and document revisions, then profile sources and audience access |
 | Profile audience | The project's configured profile client, or `--profile-client ID` for one run. Both need an existing read grant |

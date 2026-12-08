@@ -176,6 +176,8 @@ fn index_status_with_limits(
             },
             None => (1, false, Some("index_root_missing"), Vec::new(), 0),
         };
+    let failed_sources = crate::indexer::last_failed_sources(store)
+        .map_err(|error| Error::internal("failed_sources_query", error))?;
     Ok(queries::StatusResponse {
         db_path,
         db_path_error,
@@ -186,6 +188,7 @@ fn index_status_with_limits(
         stale_files_truncated,
         freshness_error,
         unindexable_sources,
+        failed_sources,
         skipped_submodules: submodules,
         extractor_contract_current,
         concept_contract_current,

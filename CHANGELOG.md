@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `mastermind index`, `run-task` pre-flight and post-flight, and `mastermind ci` now print why each source failed to index, for example `failed source: "b.py": "io: Permission denied (os error 13)"`. Before, they printed only the path.
+- The index records the sources that kept its last finished run incomplete. `status`, `status --json` (`failed_sources`), `doctor` and the `mmcg_status` tool name each one with its reason. A complete run clears the list.
+
+### Fixed
+
+- `status` no longer reports an outdated extractor or concept contract and suggests `mastermind index .` when a failing source is the real cause. Contracts stay unstamped while any source fails, so rerunning `index` could not fix them.
+
+### Documentation
+
+- Explain that `state.controller.lock` stays in the task folder after every run, a failed pre-flight included. The lock ends with the process, so the file alone never blocks the next run.
+
 ## [5.1.2] - 2026-12-08
 
 ### Fixed

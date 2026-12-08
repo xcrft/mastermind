@@ -691,12 +691,32 @@ fn emit(report: &Value, as_json: bool) -> Result<(), Error> {
             "  Index {state}: {} files, {} symbols, {} stale files",
             index["file_count"], index["symbol_count"], index["stale_count"]
         );
-        if state == "stale_or_incomplete" && index["extractor_contract_current"] != true {
+        let failed_sources = index["failed_sources"]
+            .as_array()
+            .filter(|sources| !sources.is_empty());
+        if let Some(sources) = failed_sources {
+            println!(
+                "  The last index run could not index {} source(s). They keep the index stale, so rerunning `mastermind index .` will not help until they index or are removed:",
+                sources.len()
+            );
+            for source in sources {
+                println!(
+                    "    {}: {}",
+                    source["path"].as_str().unwrap_or("").escape_debug(),
+                    source["reason"].as_str().unwrap_or("").escape_debug()
+                );
+            }
+        }
+        // While a source fails, contracts stay unstamped by design, and the
+        // failure above is the actionable cause.
+        let failed = failed_sources.is_some();
+        if state == "stale_or_incomplete" && !failed && index["extractor_contract_current"] != true
+        {
             println!(
                 "  The extractor contract is outdated. Run `mastermind index .` to rebuild the index."
             );
         }
-        if state == "stale_or_incomplete" && index["concept_contract_current"] != true {
+        if state == "stale_or_incomplete" && !failed && index["concept_contract_current"] != true {
             println!(
                 "  The concept contract is outdated. Run `mastermind index .` to rebuild the index."
             );

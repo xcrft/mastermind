@@ -2340,8 +2340,8 @@ fn run_cli_inner(
                     stats.files_skipped_submodule
                 );
             }
-            for path in &stats.failed_paths {
-                eprintln!("failed source: {path:?}");
+            for source in &stats.failed_sources {
+                eprintln!("failed source: {:?}: {:?}", source.path, source.reason);
             }
             for path in &stats.unindexable_paths {
                 eprintln!("not a regular file, never indexes: {path:?}");

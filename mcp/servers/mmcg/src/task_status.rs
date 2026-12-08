@@ -85,6 +85,8 @@ pub struct IndexInfo {
     pub concept_contract_current: bool,
     pub history_freshness: &'static str,
     pub history_freshness_error: Option<String>,
+    /// Sources that kept the last finished index run incomplete.
+    pub failed_sources: Vec<crate::indexer::FailedSource>,
     pub database_error: Option<String>,
     pub root_error: Option<String>,
 }
@@ -97,6 +99,7 @@ pub(crate) struct IndexFreshnessScan {
     pub(crate) concept_contract_current: bool,
     pub(crate) history_freshness: &'static str,
     pub(crate) history_freshness_error: Option<String>,
+    pub(crate) failed_sources: Vec<crate::indexer::FailedSource>,
 }
 
 #[derive(serde::Serialize)]
@@ -773,6 +776,7 @@ fn scan_index(root: &Path, db: &Path) -> IndexInfo {
         concept_contract_current: false,
         history_freshness: "unknown",
         history_freshness_error: None,
+        failed_sources: Vec::new(),
         database_error: Some(error),
         root_error: None,
     };
@@ -792,6 +796,7 @@ fn scan_index(root: &Path, db: &Path) -> IndexInfo {
                 concept_contract_current: false,
                 history_freshness: "unknown",
                 history_freshness_error: None,
+                failed_sources: Vec::new(),
                 database_error: None,
                 root_error: None,
             };
@@ -820,30 +825,22 @@ fn scan_index(root: &Path, db: &Path) -> IndexInfo {
         Err(error) => return unavailable(format!("cannot query file count: {error}")),
     };
     let root_error = crate::indexer::validate_index_root(&store, root).err();
-    let (
-        extractor_contract_current,
-        concept_contract_current,
-        stale_count,
-        stale_count_truncated,
-        freshness_error,
-        history_freshness,
-        history_freshness_error,
-    ) = if root_error.is_some() {
-        (false, false, 0, false, None, "unknown", None)
+    let freshness = if root_error.is_some() {
+        IndexFreshnessScan {
+            stale_count: 0,
+            stale_count_truncated: false,
+            freshness_error: None,
+            extractor_contract_current: false,
+            concept_contract_current: false,
+            history_freshness: "unknown",
+            history_freshness_error: None,
+            failed_sources: Vec::new(),
+        }
     } else {
-        let freshness = match scan_index_freshness(root, &store, deadline) {
+        match scan_index_freshness(root, &store, deadline) {
             Ok(freshness) => freshness,
             Err(error) => return unavailable(error),
-        };
-        (
-            freshness.extractor_contract_current,
-            freshness.concept_contract_current,
-            freshness.stale_count,
-            freshness.stale_count_truncated,
-            freshness.freshness_error,
-            freshness.history_freshness,
-            freshness.history_freshness_error,
-        )
+        }
     };
     match store.source_snapshot_unchanged() {
         Ok(true) => {}
@@ -856,13 +853,14 @@ fn scan_index(root: &Path, db: &Path) -> IndexInfo {
         db_exists: true,
         symbol_count,
         file_count,
-        stale_count,
-        stale_count_truncated,
-        freshness_error,
-        extractor_contract_current,
-        concept_contract_current,
-        history_freshness,
-        history_freshness_error,
+        stale_count: freshness.stale_count,
+        stale_count_truncated: freshness.stale_count_truncated,
+        freshness_error: freshness.freshness_error,
+        extractor_contract_current: freshness.extractor_contract_current,
+        concept_contract_current: freshness.concept_contract_current,
+        history_freshness: freshness.history_freshness,
+        history_freshness_error: freshness.history_freshness_error,
+        failed_sources: freshness.failed_sources,
         database_error: None,
         root_error,
     }
@@ -926,6 +924,7 @@ pub(crate) fn scan_index_freshness(
         concept_contract_current,
         history_freshness,
         history_freshness_error,
+        failed_sources: crate::indexer::last_failed_sources(store)?,
     })
 }
 
@@ -2273,6 +2272,7 @@ mod tests {
                 concept_contract_current: true,
                 history_freshness: "fresh",
                 history_freshness_error: None,
+                failed_sources: Vec::new(),
                 database_error: None,
                 root_error: None,
             },

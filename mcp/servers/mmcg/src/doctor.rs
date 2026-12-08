@@ -815,11 +815,18 @@ fn check_index_freshness(root: &Path, index: &DoctorIndex) -> Check {
         }
     }
     let mut issues = Vec::new();
-    if !freshness.extractor_contract_current {
-        issues.push("extractor contract changed".to_string());
-    }
-    if !freshness.concept_contract_current {
-        issues.push("concept corpus contract changed or is incomplete".to_string());
+    if !freshness.failed_sources.is_empty() {
+        issues.push(format!(
+            "last index run could not index {}",
+            crate::indexer::failed_sources_summary(&freshness.failed_sources)
+        ));
+    } else {
+        if !freshness.extractor_contract_current {
+            issues.push("extractor contract changed".to_string());
+        }
+        if !freshness.concept_contract_current {
+            issues.push("concept corpus contract changed or is incomplete".to_string());
+        }
     }
     if let Some(error) = freshness.freshness_error {
         issues.push(format!("source freshness unavailable: {error}"));
@@ -863,7 +870,7 @@ fn check_index_freshness(root: &Path, index: &DoctorIndex) -> Check {
             status: Status::Warn,
             message: issues.join("; "),
             hint: Some(
-                "resolve reported limits or changed files, run `mastermind index .`, then rerun `mastermind doctor`"
+                "fix or remove failed sources, resolve reported limits or changed files, run `mastermind index .`, then rerun `mastermind doctor`"
                     .into(),
             ),
         }

@@ -2419,7 +2419,7 @@ fn run_pre(
             eprintln!(
                 "❌ Pre-flight index refresh failed for {} file(s) ({}); refusing to verify against stale graph data",
                 refresh.files_failed,
-                crate::terminal::escape(&refresh.failed_paths.join(", "))
+                crate::indexer::failed_sources_summary(&refresh.failed_sources)
             );
             return Outcome::PreFailed;
         }
@@ -2742,7 +2742,7 @@ fn run_post_with_evidence(
             eprintln!(
                 "error: post-flight index refresh failed for {} file(s) ({}); refusing to audit stale graph data",
                 refresh.files_failed,
-                crate::terminal::escape(&refresh.failed_paths.join(", "))
+                crate::indexer::failed_sources_summary(&refresh.failed_sources)
             );
             return Outcome::PostBroken;
         }

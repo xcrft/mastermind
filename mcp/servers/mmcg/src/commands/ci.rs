@@ -54,7 +54,7 @@ pub fn run(opts: CiOpts, index_path: &Path) -> Result<bool, Box<dyn std::error::
         eprintln!(
             "  [FAIL] {} file(s) failed to index: {}",
             stats.files_failed,
-            stats.failed_paths.join(", ")
+            mmcg::indexer::failed_sources_summary(&stats.failed_sources)
         );
         return Ok(false);
     }

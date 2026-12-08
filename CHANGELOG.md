@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.1.3] - 2026-12-08
+
 ### Added
 
 - `mastermind index`, `run-task` pre-flight and post-flight, and `mastermind ci` now print why each source failed to index, for example `failed source: "b.py": "io: Permission denied (os error 13)"`. Before, they printed only the path.
@@ -1577,7 +1579,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give each Mastermind native hook an event-specific label in the client review
   screen. Re-running hook setup updates previous labels without duplicate hooks.
 
-[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.1.2...HEAD
+[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.1.3...HEAD
+[5.1.3]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.3
 [5.1.2]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.2
 [5.1.1]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.1
 [5.1.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.0

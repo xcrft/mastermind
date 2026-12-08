@@ -789,7 +789,9 @@ mod tests {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .open(&deleted.path)
             .unwrap();
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let disposition = FILE_DISPOSITION_INFO {
+            DeleteFile: u8::from(true),
+        };
         // SAFETY: this owned handle grants DELETE. The legacy disposition
         // deliberately keeps the name delete-pending until the handle closes.
         assert_ne!(

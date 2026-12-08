@@ -1,4 +1,4 @@
-FROM rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+FROM rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 WORKDIR /source
 COPY mcp/servers/mmcg/Cargo.toml mcp/servers/mmcg/Cargo.lock ./mcp/servers/mmcg/
 COPY mcp/servers/mmcg/build.rs ./mcp/servers/mmcg/build.rs
@@ -7,9 +7,9 @@ COPY mcp/servers/mmcg/assets ./mcp/servers/mmcg/assets
 COPY mcp/servers/mmcg/templates ./mcp/servers/mmcg/templates
 COPY mcp/servers/mmcg/embedded ./mcp/servers/mmcg/embedded
 COPY mcp/servers/mmcg/benches ./mcp/servers/mmcg/benches
-RUN cargo +1.100.0 build --manifest-path mcp/servers/mmcg/Cargo.toml --release --locked
+RUN cargo +1.100.1 build --manifest-path mcp/servers/mmcg/Cargo.toml --release --locked
 
-FROM buildpack-deps:bookworm-scm@sha256:5bac6b3020afcf0358de87990605d5dc4c3f060629381912266b9b9278375af3
+FROM buildpack-deps:bookworm-scm@sha256:c1074fbc2283024832adb97a9dab3f7717bbbb49e606cd00ccbfcdcb4ca92c8d
 RUN git --version
 COPY --from=builder /source/mcp/servers/mmcg/target/release/mmcg /usr/local/bin/mastermind
 COPY --chmod=0755 scripts/audit-action-entrypoint.sh /usr/local/bin/audit-action-entrypoint

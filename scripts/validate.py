@@ -2969,8 +2969,8 @@ def validate_audit_action_security() -> list[Issue]:
         issues.append(Issue(docker_path, "error", f"cannot read Dockerfile: {error}"))
     else:
         expected_from = [
-            "rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea",
-            "buildpack-deps:bookworm-scm@sha256:5bac6b3020afcf0358de87990605d5dc4c3f060629381912266b9b9278375af3",
+            "rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85",
+            "buildpack-deps:bookworm-scm@sha256:c1074fbc2283024832adb97a9dab3f7717bbbb49e606cd00ccbfcdcb4ca92c8d",
         ]
         actual_from = dockerfile_from_images(docker_text)
         if actual_from != expected_from:

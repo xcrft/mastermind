@@ -2,6 +2,6 @@
 # `rustup toolchain install`, and scripts/validate.py checks that
 # Dockerfile.audit-action builds with the same channel.
 [toolchain]
-channel = "1.100.0"
+channel = "1.100.1"
 profile = "minimal"
 components = ["clippy", "rustfmt"]

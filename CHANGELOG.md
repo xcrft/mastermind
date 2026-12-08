@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `status` no longer reports an outdated extractor or concept contract and suggests `mastermind index .` when a failing source is the real cause. Contracts stay unstamped while any source fails, so rerunning `index` could not fix them.
 
+### Changed
+
+- Update `windows-sys` to 0.101 and the other Cargo dependencies to their latest compatible releases.
+- Build with Rust 1.100.1. Refresh the audit-action base images to their current digests.
+- Update `actions/setup-node` to 7.2.0 and `EmbarkStudios/cargo-deny-action` to 2.1.5.
+
 ### Documentation
 
 - Explain that `state.controller.lock` stays in the task folder after every run, a failed pre-flight included. The lock ends with the process, so the file alone never blocks the next run.

@@ -281,12 +281,13 @@ impl Fixture {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
+        // A hook that ends without reading stdin closes the pipe first, which
+        // is the expected case when the launcher is missing.
+        let _ = child
             .stdin
             .take()
             .unwrap()
-            .write_all(b"{\"hook_event_name\":\"SessionStart\"}")
-            .unwrap();
+            .write_all(b"{\"hook_event_name\":\"SessionStart\"}");
         let output = child.wait_with_output().unwrap();
         HookRun {
             status: output.status.code(),

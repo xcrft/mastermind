@@ -5,6 +5,7 @@ use crate::bounded_fs::{
 };
 use serde_json::{json, Value};
 use std::error::Error;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const CONFIG_MAX_BYTES: u64 = 1024 * 1024;
@@ -27,10 +28,130 @@ const COMMON_EVENTS: &[&str] = &[
 /// The comment that ends every handler setup writes for `client` in the
 /// project at `project_text`. Removal and doctor find owned handlers by it.
 pub(crate) fn registration_marker(client: &str, project_text: &str) -> String {
+    marker(2, client, project_text)
+}
+
+/// The marker of handlers that named an absolute node and launcher path.
+/// Setup replaces them, removal deletes them, and doctor still reads them.
+pub(crate) fn legacy_registration_marker(client: &str, project_text: &str) -> String {
+    marker(1, client, project_text)
+}
+
+fn marker(version: u8, client: &str, project_text: &str) -> String {
     format!(
-        "# mastermind-persona-hook-v1:{client}:{}",
+        "# mastermind-persona-hook-v{version}:{client}:{}",
         crate::hex::sha256(project_text.as_bytes())
     )
+}
+
+/// The program every generated hook runs, looked up on the client's `PATH`.
+pub(crate) const LAUNCHER_NAME: &str = "mastermind";
+
+/// The shell command of every handler setup writes for `client`. It names no
+/// path, so one settings file works on another machine, in a container and
+/// after a Node update. The project comes from where the client says it is:
+/// Claude Code exports `CLAUDE_PROJECT_DIR` to hooks, while Codex sets no such
+/// variable and runs hooks in the session directory, which
+/// [`owning_project`] maps back to the project. A missing launcher ends the
+/// hook with status 0. A launcher that fails keeps its own status.
+pub(crate) fn hook_command(client: &str, project_text: &str) -> String {
+    let project_root = if client == "claude" {
+        r#""${CLAUDE_PROJECT_DIR:-.}""#
+    } else {
+        "."
+    };
+    format!(
+        "command -v {LAUNCHER_NAME} >/dev/null 2>&1 || exit 0; exec {LAUNCHER_NAME} miner hooks receive --client {client} --project-root {project_root} {}",
+        registration_marker(client, project_text)
+    )
+}
+
+/// The first `name` on `path` that a shell would run, or `None` when there is
+/// no such file or an entry that depends on the working directory comes first.
+pub(crate) fn program_on_path(name: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path) {
+        let candidate = dir.join(name);
+        if std::fs::metadata(&candidate).is_ok_and(|meta| runnable(&meta)) {
+            return dir.is_absolute().then_some(candidate);
+        }
+    }
+    None
+}
+
+fn runnable(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// The directory that holds this client's hook registration for a hook that
+/// ran in `start`: `start` or its closest ancestor whose hook file carries the
+/// project's marker. A linked git worktree reads the hook file of its main
+/// checkout, so that checkout counts as an ancestor. `start` itself when
+/// nothing matches, as for a hook written with an explicit project path.
+pub(super) fn owning_project(client: &str, start: &Path) -> PathBuf {
+    let Some(relative) = hook_file(client) else {
+        return start.to_path_buf();
+    };
+    let registered = |dir: &Path| {
+        let Some(text) = dir.to_str() else {
+            return false;
+        };
+        let Ok(Some(snapshot)) = read_snapshot(&dir.join(relative)) else {
+            return false;
+        };
+        let contains = |marker: String| {
+            snapshot
+                .bytes
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+        };
+        contains(registration_marker(client, text))
+            || contains(legacy_registration_marker(client, text))
+    };
+    for dir in start.ancestors() {
+        if registered(dir) {
+            return dir.to_path_buf();
+        }
+        if let Some(main) = main_checkout(dir) {
+            if registered(&main) {
+                return main;
+            }
+        }
+    }
+    start.to_path_buf()
+}
+
+/// The main checkout a linked worktree at `dir` belongs to. Its `.git` file
+/// reads `gitdir: <main>/.git/worktrees/<name>`.
+fn main_checkout(dir: &Path) -> Option<PathBuf> {
+    let mut link = String::new();
+    std::fs::File::open(dir.join(".git"))
+        .ok()?
+        .take(4096)
+        .read_to_string(&mut link)
+        .ok()?;
+    let git_dir = dir.join(link.strip_prefix("gitdir:")?.trim());
+    let common = git_dir.parent()?.parent()?;
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    // The marker names the canonical path, and the link may not.
+    common.parent()?.canonicalize().ok()
+}
+
+fn hook_file(client: &str) -> Option<&'static str> {
+    match client {
+        "claude" => Some(".claude/settings.local.json"),
+        "codex" => Some(".codex/hooks.json"),
+        _ => None,
+    }
 }
 
 struct Snapshot {
@@ -53,19 +174,15 @@ pub(super) fn configure(
     if !cfg!(unix) {
         return Err("native hook command installation currently requires a Unix platform".into());
     }
-    let (relative, extra_event, documentation) = match client {
+    let (extra_event, documentation) = match client {
         "claude" => (
-            ".claude/settings.local.json",
             "PostToolUseFailure",
             "https://code.claude.com/docs/en/hooks",
         ),
-        "codex" => (
-            ".codex/hooks.json",
-            "Interrupt",
-            "https://learn.chatgpt.com/docs/hooks",
-        ),
+        "codex" => ("Interrupt", "https://learn.chatgpt.com/docs/hooks"),
         _ => return Err("hook client must be claude or codex".into()),
     };
+    let relative = hook_file(client).expect("client was checked above");
     let project = project_root.canonicalize()?;
     if !project.is_dir() {
         return Err("hook project root must be an existing directory".into());
@@ -81,19 +198,7 @@ pub(super) fn configure(
         .transpose()?
         .unwrap_or_else(|| json!({}));
     let mut config = original.clone();
-    let entry = crate::setup::hook_entry(&std::env::current_exe()?.canonicalize()?)?;
-    let launcher = entry
-        .iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let registration = registration_marker(client, project_text);
-    let command = format!(
-        "{} miner hooks receive --client {} --project-root {} {registration}",
-        launcher,
-        shell_quote(client),
-        shell_quote(project_text)
-    );
+    let command = hook_command(client, project_text);
     let handler = json!({
         "type": "command",
         "command": command,
@@ -140,7 +245,11 @@ pub(super) fn configure(
         }
         generated.insert((*event).to_string(), json!([{ "hooks": [event_handler] }]));
     }
-    merge(&mut config, &registration, &generated, remove)?;
+    let owned = [
+        registration_marker(client, project_text),
+        legacy_registration_marker(client, project_text),
+    ];
+    merge(&mut config, &owned, &generated, remove)?;
     let changed = config != original;
     let mut bytes = serde_json::to_vec_pretty(&config)?;
     bytes.push(b'\n');
@@ -150,20 +259,31 @@ pub(super) fn configure(
     if write && changed {
         replace(&path, observed.as_ref(), &bytes)?;
     }
-    let limits: &[&str] = if client == "codex" {
-        &[
+    let mut limits: Vec<&str> = if client == "codex" {
+        vec![
             "Capture starts only after the project layer and exact hook definitions are trusted in Codex /hooks.",
             "Hosted tools, opted-out tool paths, and write_stdin inputs have incomplete native hook coverage.",
             "SessionEnd and Interrupt do not cover subagents; no PostToolUseFailure event is documented.",
             "Existing hooks in other active config layers also run; this installer does not modify them.",
         ]
     } else {
-        &[
+        vec![
             "The client must load project-local settings and allow these hooks; managed settings can disable hooks.",
             "Stop does not fire on user interruption; no general Interrupt event is documented.",
             "Existing hooks in other active config layers also run; this installer does not modify them.",
         ]
     };
+    limits.push(
+        "Hooks run `mastermind` from the client's PATH and do nothing, without an error, where it is missing.",
+    );
+    let launcher_on_path = std::env::var_os("PATH")
+        .and_then(|path| program_on_path(LAUNCHER_NAME, &path))
+        .is_some();
+    if !launcher_on_path && !remove {
+        limits.push(
+            "`mastermind` is not on this shell's PATH. Install it with `npm install -g @xcraftmind/mastermind`, or the hooks record nothing here.",
+        );
+    }
     Ok(json!({
         "schema": 1,
         "client": client,
@@ -187,6 +307,7 @@ pub(super) fn configure(
         "platform": "unix",
         "coverage": "native_events_only",
         "purpose": "local capture, task profile context and optional prompt refinement; these hooks do not enforce action permissions",
+        "launcher_on_path": launcher_on_path,
         "limits": limits,
         "documentation": documentation,
     }))
@@ -194,7 +315,7 @@ pub(super) fn configure(
 
 fn merge(
     config: &mut Value,
-    registration: &str,
+    owned: &[String],
     generated: &serde_json::Map<String, Value>,
     remove: bool,
 ) -> Result<(), Box<dyn Error>> {
@@ -236,7 +357,9 @@ fn merge(
                     && handler
                         .get("command")
                         .and_then(Value::as_str)
-                        .is_some_and(|command| command.ends_with(registration)))
+                        .is_some_and(|command| {
+                            owned.iter().any(|marker| command.ends_with(marker))
+                        }))
             });
             removed_from_event |= before != handlers.len();
             if before != handlers.len() && handlers.is_empty() && group.len() == 1 {
@@ -268,10 +391,6 @@ fn merge(
         object.remove("hooks");
     }
     Ok(())
-}
-
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
 fn read_snapshot(path: &Path) -> Result<Option<Snapshot>, Box<dyn Error>> {
@@ -344,4 +463,133 @@ fn replace(path: &Path, observed: Option<&Snapshot>, bytes: &[u8]) -> Result<(),
         AtomicWriteExpectation::Missing(missing),
     )
     .map_err(|error| format!("native hook configuration write failed: {error:?}").into())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn register(client: &str, dir: &Path, marker: String) {
+        let file = dir.join(hook_file(client).unwrap());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let command = format!("command {marker}");
+        let config =
+            json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}});
+        std::fs::write(file, config.to_string()).unwrap();
+    }
+
+    fn project() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        (temp, root)
+    }
+
+    #[test]
+    fn the_project_is_the_closest_directory_that_holds_its_registration() {
+        let (_temp, root) = project();
+        let nested = root.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let text = root.to_str().unwrap();
+        for (client, marker) in [
+            ("claude", registration_marker("claude", text)),
+            ("codex", legacy_registration_marker("codex", text)),
+        ] {
+            register(client, &root, marker);
+            assert_eq!(owning_project(client, &nested), root, "{client}");
+            assert_eq!(owning_project(client, &root), root, "{client}");
+        }
+    }
+
+    #[test]
+    fn a_registration_of_another_client_or_directory_does_not_count() {
+        let (_temp, root) = project();
+        let nested = root.join("a");
+        std::fs::create_dir_all(&nested).unwrap();
+        // The marker belongs to the client, and to the directory it names.
+        register(
+            "claude",
+            &root,
+            registration_marker("codex", root.to_str().unwrap()),
+        );
+        assert_eq!(owning_project("claude", &nested), nested);
+        register(
+            "claude",
+            &root,
+            registration_marker("claude", "/somewhere/else"),
+        );
+        assert_eq!(owning_project("claude", &nested), nested);
+        // Nothing registered: the directory the caller named stands.
+        assert_eq!(owning_project("codex", &nested), nested);
+        assert_eq!(owning_project("unknown", &nested), nested);
+    }
+
+    #[test]
+    fn a_linked_worktree_belongs_to_the_checkout_whose_hooks_it_reads() {
+        let (_temp, root) = project();
+        let main = root.join("main");
+        let worktree = root.join("linked/work");
+        std::fs::create_dir_all(main.join(".git/worktrees/work")).unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", main.join(".git/worktrees/work").display()),
+        )
+        .unwrap();
+        register(
+            "codex",
+            &main,
+            registration_marker("codex", main.to_str().unwrap()),
+        );
+        assert_eq!(owning_project("codex", &worktree.join("src")), main);
+        // A gitdir that is not a worktree of a `.git` directory is ignored.
+        std::fs::write(worktree.join(".git"), "gitdir: /etc/elsewhere\n").unwrap();
+        assert_eq!(
+            owning_project("codex", &worktree.join("src")),
+            worktree.join("src")
+        );
+    }
+
+    #[test]
+    fn the_launcher_is_the_first_runnable_program_on_an_absolute_path_entry() {
+        let (_temp, root) = project();
+        let (first, second, empty) = (root.join("first"), root.join("second"), root.join("empty"));
+        for dir in [&first, &second, &empty] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let write = |dir: &Path, mode: u32| {
+            let file = dir.join(LAUNCHER_NAME);
+            std::fs::write(&file, "x").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // A file without the execute bit is not what `sh` runs.
+        write(&first, 0o644);
+        write(&second, 0o755);
+        let path = std::env::join_paths([&empty, &first, &second]).unwrap();
+        assert_eq!(
+            program_on_path(LAUNCHER_NAME, &path),
+            Some(second.join(LAUNCHER_NAME))
+        );
+        let missing = std::env::join_paths([&empty, &first]).unwrap();
+        assert_eq!(program_on_path(LAUNCHER_NAME, &missing), None);
+    }
+
+    #[test]
+    fn the_command_is_the_same_text_for_every_event_and_names_the_project_by_marker_only() {
+        let claude = hook_command("claude", "/repo");
+        assert_eq!(
+            claude,
+            format!(
+                "command -v mastermind >/dev/null 2>&1 || exit 0; exec mastermind miner hooks receive --client claude --project-root \"${{CLAUDE_PROJECT_DIR:-.}}\" {}",
+                registration_marker("claude", "/repo")
+            )
+        );
+        let codex = hook_command("codex", "/repo");
+        assert!(
+            codex.contains("--client codex --project-root . #"),
+            "{codex}"
+        );
+        assert!(!codex.contains("CLAUDE_PROJECT_DIR"));
+        assert!(!claude.contains("/repo"));
+    }
 }

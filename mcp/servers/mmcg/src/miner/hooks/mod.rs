@@ -17,7 +17,11 @@ mod semantic;
 mod task_mining;
 mod worker;
 
+#[cfg(test)]
 pub(crate) use install::registration_marker;
+pub(crate) use install::{
+    hook_command, legacy_registration_marker, program_on_path, LAUNCHER_NAME,
+};
 pub use refiner::Config as RefinerConfig;
 
 use super::{collection, curation, profile, store};
@@ -361,7 +365,7 @@ pub fn receive(client_id: &str, root: &Path) -> Result<(), Error> {
     if std::env::var_os("MASTERMIND_MINER").is_some() || !journal::path()?.exists() {
         return print(&json!({}));
     }
-    let root = root.canonicalize()?;
+    let root = install::owning_project(client_id, &root.canonicalize()?);
     // The marker exists before the journal is opened. If opening or
     // begin_capture fails (a busy journal), or the process is killed, the
     // marker stays without a journal gap; status reports such markers.

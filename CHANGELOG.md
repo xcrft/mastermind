@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Persona hooks no longer name the node and launcher paths of the machine that wrote them. They failed with `node: not found` in a container or sandbox, on another machine, and after a Node update or `mise prune`. Each hook now runs `mastermind` from the client's `PATH`, ends with status 0 when it is missing and keeps the exit status of a launcher that fails. Claude Code hooks take the project from `$CLAUDE_PROJECT_DIR`. Codex hooks use their working directory, and capture belongs to the project whose hook file holds the registration, including a session in a subdirectory or a linked worktree.
+
+### Changed
+
+- The persona hook registration marker is now `mastermind-persona-hook-v2`. `mastermind miner hooks setup --write` replaces hooks written with the earlier marker, keeps every other hook and setting, and changes nothing on a second run. `--remove` deletes both forms. `hooks setup` reports `launcher_on_path`, and `status` shows older hooks as stale. Run the setup command once per project and client after you update.
+- `mastermind doctor` counts the new hook as Mastermind's own only when it equals the generated text and the first `mastermind` on its `PATH` is the install doctor runs from. Hooks with the earlier marker still count while their launcher exists.
+
 ## [5.1.3] - 2026-12-08
 
 ### Added

@@ -579,16 +579,27 @@ a project, not a global prefix, so a `node.exe` beside a project's
 `node_modules` is not trusted. The script must resolve to
 `node_modules/@xcraftmind/mastermind/bin/mastermind.js`, whatever
 `MASTERMIND_LAUNCHER_JS` says. A file that is merely called `node` is not
-trusted. For a hook, the rest is also exactly
-`miner hooks receive --client <client> --project-root <this project>` and it
-ends with this project's registration marker. A name looked up on `PATH`, such
+trusted. An older hook that names its launcher this way must also end with
+`miner hooks receive --client <client> --project-root <this project>` and the
+first registration marker of this project. A name looked up on `PATH`, such
 as a bare `mastermind`, a repository path such as
 `./node_modules/.bin/mastermind`, `npx`, a copy in `/tmp` or `/bin/sh` running
 a `mastermind.js` is not Mastermind's, and goes through the command check like
 any other hook. A copied marker on any other command does not count. In an
-npm global or project install, setup writes the absolute node and launcher
-paths that npm ran, so those entries pass. An `npx` entry with an exact
+npm global or project install, an `mcp` entry holds the absolute node and
+launcher paths that npm ran, so it passes. An `npx` entry with an exact
 version has no finding, but it counts as another hook.
+
+The hook that `miner hooks setup` writes now holds no path. It runs
+`mastermind` from `PATH`, and it counts as Mastermind's only when both hold:
+
+- It equals the text setup generates for this client and project, byte for
+  byte, with this project's current registration marker.
+- The first `mastermind` on doctor's own `PATH` resolves, through its links,
+  to the install doctor runs from. A relative or empty `PATH` entry ahead of
+  it, or a program in a temporary directory, does not count.
+
+Doctor reads its own `PATH`, which can differ from the one the client uses.
 
 The message lists each file with its hook count, how many are Mastermind's,
 and whether hooks are turned off. It names a finding by file, event and
@@ -656,7 +667,7 @@ Then it looks past wrappers such as `sudo`, `env`, `command`, `nohup`,
 | Sets a variable that loads other code | warn | `NODE_OPTIONS=…`, `LD_PRELOAD=…`, `DYLD_*`, `PYTHONSTARTUP` |
 | Runs a program doctor does not know | warn | `node /opt/server.js`, `./scripts/hook.sh`, `./node_modules/.bin/prettier`, `go run ./cmd/x`, `npx --no x`, `$PAGER` alone, any other program |
 | Runs a program from a temporary directory | warn | `/tmp/x`, `sh /tmp/x.sh`, `python3 /var/tmp/x.py`, and the Windows forms `C:/tmp/x`, `C:\Temp\x`, `C:\Users\me\AppData\Local\Temp\x`, `\\?\C:\Temp\x`, `\\server\share\Temp\x`, `%TEMP%\x`, `$env:TEMP\x`, `%LOCALAPPDATA%\Temp\x` and `%USERPROFILE%\AppData\Local\Temp\x`. `.` and `..` are resolved first, so `C:\Temp\..\Windows\System32\cmd.exe` is not in a temporary directory. Any local user can replace a file there |
-| Launcher missing | warn | a `<program> serve` or `<node> <script> serve` server, or a hook with Mastermind's marker, whose path no longer exists, as after a `brew upgrade`. Run `mastermind setup` again |
+| Launcher missing | warn | a `<program> serve` or `<node> <script> serve` server, or an older hook with Mastermind's first marker, whose absolute path no longer exists, as after a `brew upgrade`. Run `mastermind miner hooks setup --write` again |
 | Runs repo-controlled config | info | `prettier --write`, `eslint --fix`, `ruff`, `gitleaks`, `shellcheck` and other formatters, linters and scanners. Their config, plugins or rules come from the repository, and some configs are code, such as `prettier.config.js` or `eslint.config.js` |
 
 A tool that reads no repository config and has no shell text, such as `jq`,

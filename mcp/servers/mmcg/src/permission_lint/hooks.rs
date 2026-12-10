@@ -685,7 +685,7 @@ mod tests {
         format!(
             "'{}' miner hooks receive --client 'claude' --project-root '/repo' {}",
             super::super::launch::own_binary(),
-            crate::miner::hooks::registration_marker("claude", PROJECT)
+            crate::miner::hooks::legacy_registration_marker("claude", PROJECT)
         )
     }
 

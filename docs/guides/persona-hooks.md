@@ -42,6 +42,24 @@ it saw in your prompt, and local code saves them as drafts after a complete
 against the client's normal usage. How it checks tickets and sources is in
 [task mining](../reference/persona.md#mining-in-the-current-task).
 
+## Run the client somewhere else
+
+The generated hooks hold no path. Each one runs `mastermind` from the `PATH` of
+the client that starts it, and does nothing when there is none. The settings
+file keeps working after a Node update, in a container and on another machine.
+Capture also needs the journal and grant under `~/.mastermind` of the user who
+runs the client. Without them the hook records nothing.
+
+| Where the client runs | What to do |
+|---|---|
+| A container or sandbox, such as `sbx run claude` | Install the package there with `npm install -g @xcraftmind/mastermind`, then run `mastermind miner hooks setup --client claude --project-root . --write` inside it so it has its own grant. Without that the hooks stay silent |
+| An editor or app that doesn't read your shell profile | Run `which mastermind` in that environment. If it finds nothing, add the npm global `bin` directory to the `PATH` that app uses |
+| Hooks written by an older release | Run `mastermind miner hooks setup --client claude --project-root . --write` and the same with `--client codex`, once per project. It replaces only Mastermind's own entries |
+
+`hooks setup` reports `launcher_on_path` and prints a limit when `mastermind` is
+not on its own `PATH`. `mastermind doctor` checks that the `mastermind` it finds
+is the install it runs from.
+
 ## Review the drafts
 
 1. List episodes and open one:

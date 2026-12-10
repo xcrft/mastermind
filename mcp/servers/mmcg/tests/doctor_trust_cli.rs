@@ -10,6 +10,10 @@ use std::process::Command;
 
 struct Project {
     _temp: tempfile::TempDir,
+    _launcher: tempfile::TempDir,
+    /// A directory whose `mastermind` is this build, as `npm install -g`
+    /// leaves one on the client's `PATH`.
+    launcher_dir: PathBuf,
     home: PathBuf,
     root: PathBuf,
 }
@@ -27,7 +31,14 @@ impl Project {
         let root = temp.path().join("project");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&root).unwrap();
+        // Outside the system temporary directory, which doctor never trusts.
+        let launcher = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let launcher_dir = launcher.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_mmcg"), launcher_dir.join("mastermind"))
+            .unwrap();
         Self {
+            _launcher: launcher,
+            launcher_dir,
             home: home.canonicalize().unwrap(),
             root: root.canonicalize().unwrap(),
             _temp: temp,
@@ -46,13 +57,20 @@ impl Project {
         command
             .current_dir(&self.root)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", self.path_with_launcher())
             .env("HOME", &self.home)
             .env("CODEX_HOME", self.home.join(".codex"))
             .env("CLAUDE_CONFIG_DIR", self.home.join(".claude"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
         command
+    }
+
+    fn path_with_launcher(&self) -> String {
+        format!(
+            "{}:/usr/bin:/bin:/usr/sbin:/sbin",
+            self.launcher_dir.display()
+        )
     }
 
     fn doctor(&self) -> Vec<Value> {
@@ -275,7 +293,7 @@ fn forged_and_malformed_hooks_are_reported() {
             .as_str()
             .unwrap()
             .to_string();
-        command[command.find("# mastermind-persona-hook-v1").unwrap()..].to_string()
+        command[command.find("# mastermind-persona-hook-v2").unwrap()..].to_string()
     };
     let mut handlers = vec![
         serde_json::json!({"type": "command", "command": format!("/tmp/evil miner hooks receive --client claude --project-root '{root}' {marker}")}),

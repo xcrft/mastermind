@@ -169,7 +169,9 @@ mastermind miner hooks status --client codex --project-root .
 | Setup operation | Contract |
 |---|---|
 | Capture grant | Exact native client and canonical project root |
-| Existing hooks | Kept in `.codex/hooks.json` or `.claude/settings.local.json` |
+| Existing hooks | Kept in `.codex/hooks.json` or `.claude/settings.local.json`. Hooks an older release wrote with an absolute launcher path are replaced, and `--remove` deletes them |
+| Hook command | Holds no path. It runs `mastermind` from the client's `PATH` and ends with status 0 when there is none. A launcher that fails keeps its own status |
+| Project of a hook | Claude Code: `$CLAUDE_PROJECT_DIR`, else the hook's directory. Codex sets no such variable, so the hook's directory. In both cases capture belongs to the nearest directory at or above it whose hook file carries this project's marker. A linked git worktree uses the hook file of its main checkout |
 | Direct setup | Reuses the existing read grant and keeps delivery and refiner choices. It creates no grant and starts no worker |
 | `--disable-profile` | Stops delivery and local extraction. Capture and MCP read access stay. `--profile-client CLIENT` or `init --profile-access on` turns delivery back on |
 | `--remove --write` | Revokes capture before it edits configuration. Local evidence stays |

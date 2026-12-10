@@ -109,8 +109,11 @@ from npm only, `mastermind install --client claude`.
 
 Run `mastermind update`, then restart the client. It updates the package in the
 npm scope it can prove, global or project, refreshes the installed workflows and
-checks the binary version and the workflow files. Project hooks call the package
-launcher, so repositories don't need another `init`.
+checks the binary version and the workflow files. Project hooks run `mastermind`
+from the client's `PATH`, so repositories don't need another `init`. Hooks that
+an older release wrote name an absolute launcher path. Run
+`mastermind miner hooks setup --client claude --project-root . --write` in each
+project to replace them, and the same with `--client codex`.
 
 | Option or condition | Behavior |
 |---|---|

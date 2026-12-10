@@ -104,9 +104,12 @@ test("one npm init installs workflows, mines in the task and delivers the profil
     fs.writeFileSync(path.join(share, "skills", skill, "SKILL.md"), `# ${skill}\n\nSynthetic workflow fixture.\n`);
   }
   const launcher = path.join(packageRoot, "bin", "mastermind.js");
+  const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
+  // The package file itself is not executable, so the entry is a small script.
+  fs.writeFileSync(path.join(bin, "mastermind"),
+    `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(launcher)} "$@"\n`, { mode: 0o700 });
   const clientScript = path.join(bin, "codex.cjs");
   fs.writeFileSync(clientScript, CODEX);
-  const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
   fs.writeFileSync(path.join(bin, "codex"), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(clientScript)} "$@"\n`, { mode: 0o700 });
   const env = {
     HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, ".codex"),
@@ -219,7 +222,9 @@ test("one npm init installs workflows, mines in the task and delivers the profil
   const moved = mastermind(["update", "--workflow-only", "--move-aside", "--json"]).workflows.preserved;
   assert.equal(fs.readFileSync(path.join(moved[0].preserved, "SKILL.md"), "utf8"), "Local edit.\n");
   const hooks = JSON.parse(fs.readFileSync(path.join(root, ".codex", "hooks.json"), "utf8"));
-  assert.ok(hooks.hooks.SessionStart[0].hooks[0].command.includes(launcher));
+  const sessionStart = hooks.hooks.SessionStart[0].hooks[0].command;
+  assert.ok(sessionStart.includes("exec mastermind miner hooks receive --client codex"), sessionStart);
+  assert.equal(sessionStart.replaceAll("/dev/null", "").includes("/"), false, sessionStart);
   // Package replacement must reach existing hooks without another init.
   const nativePath = path.join(nativePackage, "bin", "mmcg");
   const runtimeRoot = path.join(home, ".mastermind", "runtimes", "v1");

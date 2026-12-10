@@ -588,11 +588,11 @@ fn a_hook_run_in_a_subdirectory_records_for_the_project() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        std::io::Write::write_all(
+        // A hook that ends without reading its input closes the pipe first.
+        let _ = std::io::Write::write_all(
             &mut child.stdin.take().unwrap(),
             event.to_string().as_bytes(),
-        )
-        .unwrap();
+        );
         child.wait_with_output().unwrap()
     };
     let observed = |client: &str| -> u64 {

@@ -1,6 +1,6 @@
 {
   "name": "@xcraftmind/mmcg-win32-arm64-msvc",
-  "version": "5.1.3",
+  "version": "5.2.0",
   "description": "Prebuilt mmcg binary for Windows ARM64 (MSVC). Installed automatically as an optional dependency of @xcraftmind/mastermind.",
   "license": "MIT",
   "author": "xcraftmind",

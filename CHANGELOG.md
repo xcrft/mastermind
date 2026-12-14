@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.2.0] - 2026-12-14
+
 ### Added
 
 - On Windows ARM64, ARM64 Node.js now runs both `mastermind` and `mmcg` with the native MSVC binary. Use `--mining off` for client setup. Native hooks and managed mining remain unavailable on Windows.
@@ -1593,7 +1595,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give each Mastermind native hook an event-specific label in the client review
   screen. Re-running hook setup updates previous labels without duplicate hooks.
 
-[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.1.3...HEAD
+[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.2.0...HEAD
+[5.2.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.2.0
 [5.1.3]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.3
 [5.1.2]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.2
 [5.1.1]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.1

@@ -85,17 +85,25 @@ function run(command, args, { signal, ...options }) {
   });
 }
 
-async function executableFor(child) {
-  if (process.platform === "win32") {
-    const powershell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
-    const { stdout } = await exec(powershell, ["-NoProfile", "-NonInteractive", "-Command",
-      `Get-CimInstance Win32_Process -Filter 'ParentProcessId = ${child.pid}' | Select-Object ProcessId,ExecutablePath | ConvertTo-Json -Compress`,
-    ], { timeout: 15_000, maxBuffer: LIMIT, windowsHide: true });
-    const processes = JSON.parse(stdout);
-    const native = [processes].flat().filter((value) => /[\\/]mmcg\.exe$/i.test(value.ExecutablePath));
-    assert.equal(native.length, 1, `expected one native child: ${stdout}`);
-    return native[0].ExecutablePath;
+async function executablePaths(sessions) {
+  if (process.platform !== "win32") {
+    return Promise.all(sessions.map(({ child }) => unixExecutableFor(child)));
   }
+  // Starting a PowerShell process per session can exhaust the probe deadline on Windows ARM64.
+  const powershell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const filter = sessions.map(({ child }) => `ParentProcessId = ${child.pid}`).join(" OR ");
+  const { stdout } = await exec(powershell, ["-NoProfile", "-NonInteractive", "-Command",
+    `Get-CimInstance Win32_Process -Filter '${filter}' | Select-Object ParentProcessId,ExecutablePath | ConvertTo-Json -Compress`,
+  ], { timeout: 15_000, maxBuffer: LIMIT, windowsHide: true });
+  const processes = stdout.trim() ? [JSON.parse(stdout)].flat() : [];
+  return sessions.map(({ child }) => {
+    const native = processes.filter((p) => p.ParentProcessId === child.pid && /[\\/]mmcg\.exe$/i.test(p.ExecutablePath));
+    assert.equal(native.length, 1, `expected one native child of ${child.pid}: ${stdout}`);
+    return native[0].ExecutablePath;
+  });
+}
+
+async function unixExecutableFor(child) {
   if (process.platform === "linux") {
     const children = fs.readFileSync(`/proc/${child.pid}/task/${child.pid}/children`, "utf8").trim();
     const paths = children ? children.split(/\s+/).map((pid) => fs.readlinkSync(`/proc/${pid}/exe`)) : [];
@@ -381,7 +389,7 @@ test("real npm update preserves seven ready native MCP sessions and replaces bot
   }
   const sessions = Array.from({ length: 7 }, () => session(cleanup, launcher, repository, env));
   const toolsBefore = await Promise.all(sessions.map(ready));
-  const pathsBefore = await Promise.all(sessions.map((server) => executableFor(server.child)));
+  const pathsBefore = await executablePaths(sessions);
   t.diagnostic(`Seven native MCP sessions are ready; replacing ${before} with ${version}. Both npm revisions use the same compiled native bytes.`);
   latest = version;
   const update = await run(process.execPath, [launcher, "update", "--json"], { cwd: project, env, signal: t.signal });
@@ -408,7 +416,7 @@ test("real npm update preserves seven ready native MCP sessions and replaces bot
   }
   const fresh = session(cleanup, launcher, repository, env);
   assert.deepEqual(await ready(fresh), toolsBefore[0]);
-  const freshPath = await executableFor(fresh.child);
+  const [freshPath] = await executablePaths([fresh]);
   const inside = (parent, child) => {
     const relative = path.relative(path.toNamespacedPath(parent), path.toNamespacedPath(child));
     return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));

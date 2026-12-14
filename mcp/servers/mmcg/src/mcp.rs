@@ -8122,13 +8122,7 @@ mod checks {
     }
 
     fn served_search(db: &Path, root: &Path) -> Value {
-        let mut store = Store::open_for_serve(db, Some(root)).unwrap();
-        handle_tools_call(
-            ProtocolVersion::Current,
-            &mut store,
-            &json!({ "name": "mmcg_search", "arguments": { "name": "hello" } }),
-        )
-        .unwrap()
+        served_named_tool(db, root, "mmcg_search", json!({ "name": "hello" }))
     }
 
     fn unbound_index_in_git(name: &str) -> (tempfile::TempDir, PathBuf) {
@@ -8198,6 +8192,12 @@ mod checks {
 
     fn served_named_tool(db: &Path, root: &Path, name: &str, arguments: Value) -> Value {
         let mut store = Store::open_for_serve(db, Some(root)).unwrap();
+        // These fixtures exercise index ownership and migration. Bound SQLite work
+        // independently of how long the runner takes to rebuild the one-file index.
+        store.set_default_work_budget(WorkBudget {
+            deadline: None,
+            op_ticks: Some(1_000),
+        });
         handle_tools_call(
             ProtocolVersion::Current,
             &mut store,

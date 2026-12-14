@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows, starting several clients at once could fail while they set permissions on the runtime cache. New files and directories now get their private permissions when Windows creates them.
 - Persona hooks no longer name the node and launcher paths of the machine that wrote them. They failed with `node: not found` in a container or sandbox, on another machine, and after a Node update or `mise prune`. Each hook now runs `mastermind` from the client's `PATH`, ends with status 0 when it is missing and keeps the exit status of a launcher that fails. Claude Code hooks take the project from `$CLAUDE_PROJECT_DIR`. Codex hooks use their working directory, and capture belongs to the project whose hook file holds the registration, including a session in a subdirectory or a linked worktree.
 
 ### Changed

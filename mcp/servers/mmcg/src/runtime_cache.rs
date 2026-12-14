@@ -1,6 +1,6 @@
 //! Private immutable copies keep npm package replacement independent of running images.
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+use cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -262,24 +262,37 @@ fn home_directory(home: &Path) -> Result<Dir> {
     Ok(directory)
 }
 
-fn open_file(dir: &Dir, name: &str, create: bool) -> Result<File> {
+#[cfg(unix)]
+fn create_file(dir: &Dir, name: &str, executable: bool) -> io::Result<File> {
+    use cap_std::fs::OpenOptionsExt;
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .write(create)
-        .create(create)
-        .follow(FollowSymlinks::No);
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No)
+        .mode(if executable { 0o700 } else { 0o600 })
+        .custom_flags(libc::O_NONBLOCK);
+    Ok(dir.open_with(name, &options)?.into_std())
+}
+
+#[cfg(windows)]
+fn create_file(dir: &Dir, name: &str, _executable: bool) -> io::Result<File> {
+    windows_private::create(dir, name, false)
+}
+
+fn open_file(dir: &Dir, name: &str, create: bool) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(create).follow(FollowSymlinks::No);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK);
     }
     let (file, created) = if create {
-        options.create(false).create_new(true);
-        match dir.open_with(name, &options) {
-            Ok(file) => (file.into_std(), true),
+        match create_file(dir, name, false) {
+            Ok(file) => (file, true),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                options.create_new(false);
                 (dir.open_with(name, &options)?.into_std(), false)
             }
             Err(error) => return Err(error.into()),
@@ -295,20 +308,22 @@ fn open_file(dir: &Dir, name: &str, create: bool) -> Result<File> {
 }
 
 fn directory(parent: &Dir, name: &str, strict: bool) -> Result<Dir> {
-    let builder = DirBuilder::new();
     #[cfg(unix)]
-    let builder = {
-        use cap_std::fs::DirBuilderExt;
-        let mut builder = builder;
-        builder.mode(0o700);
-        builder
+    let new_dir = {
+        use cap_std::fs::{DirBuilder, DirBuilderExt};
+        parent
+            .create_dir_with(name, DirBuilder::new().mode(0o700))
+            .and_then(|()| parent.open_dir_nofollow(name))
     };
-    let created = match parent.create_dir_with(name, &builder) {
-        Ok(()) => true,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+    #[cfg(windows)]
+    let new_dir = windows_private::create(parent, name, true).map(Dir::from_std_file);
+    let (dir, created) = match new_dir {
+        Ok(dir) => (dir, true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            (parent.open_dir_nofollow(name)?, false)
+        }
         Err(error) => return Err(error.into()),
     };
-    let dir = parent.open_dir_nofollow(name)?;
     private(&dir.try_clone()?.into_std_file(), created, strict)?;
     Ok(dir)
 }
@@ -434,20 +449,7 @@ fn nonce() -> Result<String> {
     Ok(hex(&bytes))
 }
 fn write(dir: &Dir, name: &str, bytes: &[u8], executable: bool) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options
-        .write(true)
-        .read(true)
-        .create_new(true)
-        .follow(FollowSymlinks::No);
-    #[cfg(unix)]
-    {
-        use cap_std::fs::OpenOptionsExt;
-        options.mode(if executable { 0o700 } else { 0o600 });
-    }
-    #[cfg(windows)]
-    let _ = executable;
-    let mut file = dir.open_with(name, &options)?.into_std();
+    let mut file = create_file(dir, name, executable)?;
     private(&file, true, true)?;
     file.write_all(bytes)?;
     file.sync_all()?;
@@ -707,118 +709,281 @@ pub fn startup(ready: bool) -> io::Result<()> {
 
 #[cfg(windows)]
 mod windows_private {
-    /// Validate a managed cache object's owner and write permissions through its handle.
-    /// `create` is only for an unpublished new object inside an already private parent.
-    /// The caller must separately validate every parent and reject hard-linked files.
-    pub(super) fn check(file: &std::fs::File, create: bool, ancestor: bool) -> std::io::Result<()> {
-        use std::ffi::c_void;
-        use std::io::{Error, ErrorKind, Result};
-        use std::mem::{offset_of, size_of};
-        use std::os::windows::io::AsRawHandle;
-        use std::ptr::{addr_of, null_mut};
-        use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-        use windows_sys::Wdk::Storage::FileSystem::{
-            NtCreateFile, FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT,
-        };
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, LocalFree, RtlNtStatusToDosError, ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL,
-            GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, UNICODE_STRING,
-        };
-        use windows_sys::Win32::Security::Authorization::{
-            ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-            ConvertStringSidToSidW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1,
-            SE_FILE_OBJECT,
-        };
-        use windows_sys::Win32::Security::{
-            EqualSid, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-            GetTokenInformation, IsValidAcl, IsValidSid, IsWellKnownSid, TokenUser,
-            WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
-        };
-        use windows_sys::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, GetFileType, ReOpenFile, BY_HANDLE_FILE_INFORMATION,
-            DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-            FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL,
-            SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
-        };
-        use windows_sys::Win32::System::SystemServices::{
-            ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, MAXIMUM_ALLOWED,
-        };
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    use cap_std::fs::Dir;
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io::{Error, ErrorKind, Result};
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use std::ptr::{addr_of, null_mut};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        NtCreateFile, FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+        FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, LocalFree, RtlNtStatusToDosError, ERROR_INSUFFICIENT_BUFFER, GENERIC_ALL,
+        GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        EqualSid, GetAce, GetSecurityDescriptorControl, GetTokenInformation, IsValidAcl,
+        IsValidSid, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PSID, SE_DACL_PROTECTED, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, GetFileType, ReOpenFile, BY_HANDLE_FILE_INFORMATION, DELETE,
+        FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    };
+    use windows_sys::Win32::System::SystemServices::{
+        ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, MAXIMUM_ALLOWED,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-        struct OwnedHandle(HANDLE);
-        impl Drop for OwnedHandle {
-            fn drop(&mut self) {
-                // SAFETY: this wrapper owns one non-null, valid handle.
-                unsafe { CloseHandle(self.0) };
-            }
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: this wrapper owns one non-null, valid handle.
+            unsafe { CloseHandle(self.0) };
         }
-        struct LocalAllocation(*mut c_void);
-        impl Drop for LocalAllocation {
-            fn drop(&mut self) {
-                // SAFETY: the security APIs allocate these buffers with LocalAlloc.
-                unsafe { LocalFree(self.0) };
-            }
+    }
+    struct LocalAllocation(*mut c_void);
+    impl Drop for LocalAllocation {
+        fn drop(&mut self) {
+            // SAFETY: the security APIs allocate these buffers with LocalAlloc.
+            unsafe { LocalFree(self.0) };
         }
-        fn denied(message: &'static str) -> Error {
-            Error::new(ErrorKind::PermissionDenied, message)
+    }
+    fn denied(message: &'static str) -> Error {
+        Error::new(ErrorKind::PermissionDenied, message)
+    }
+    fn status(code: u32) -> Result<()> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(Error::from_raw_os_error(code as i32))
         }
-        fn status(code: u32) -> Result<()> {
-            if code == 0 {
-                Ok(())
-            } else {
-                Err(Error::from_raw_os_error(code as i32))
-            }
+    }
+    fn inspect(handle: HANDLE) -> Result<BY_HANDLE_FILE_INFORMATION> {
+        // SAFETY: the caller keeps the supplied file or owned handle alive.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+            return Err(denied(
+                "runtime cache object is not a disk file or directory",
+            ));
         }
-        fn inspect(handle: HANDLE) -> Result<BY_HANDLE_FILE_INFORMATION> {
-            // SAFETY: the caller keeps the supplied file or owned handle alive.
-            if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
-                return Err(denied(
-                    "runtime cache object is not a disk file or directory",
-                ));
-            }
-            let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            // SAFETY: info is writable and correctly sized.
-            if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: info is writable and correctly sized.
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(denied("runtime cache object is a reparse point"));
+        }
+        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks != 1 {
+            return Err(denied("runtime cache file has multiple hard links"));
+        }
+        Ok(info)
+    }
+    fn same_object(a: &BY_HANDLE_FILE_INFORMATION, b: &BY_HANDLE_FILE_INFORMATION) -> bool {
+        a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+            && a.nFileIndexHigh == b.nFileIndexHigh
+            && a.nFileIndexLow == b.nFileIndexLow
+    }
+    fn trusted(sid: PSID, user: PSID, installer: Option<PSID>) -> bool {
+        // SAFETY: all SIDs have been checked before this function is called.
+        unsafe {
+            EqualSid(sid, user) != 0
+                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || installer.is_some_and(|installer| EqualSid(sid, installer) != 0)
+        }
+    }
+
+    struct User(Vec<usize>);
+    impl User {
+        fn current() -> Result<Self> {
+            let mut token = null_mut();
+            // SAFETY: token is a writable output and GetCurrentProcess is a pseudo-handle.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
                 return Err(Error::last_os_error());
             }
-            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(denied("runtime cache object is a reparse point"));
+            let token = OwnedHandle(token);
+            let mut needed = 0;
+            // SAFETY: a null buffer with zero length queries the required allocation size.
+            let queried =
+                unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed) };
+            if queried != 0
+                || Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+                || needed < size_of::<TOKEN_USER>() as u32
+                || needed > 16 * 1024
+            {
+                return Err(denied(
+                    "cannot determine bounded runtime cache owner information",
+                ));
             }
-            if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks != 1 {
-                return Err(denied("runtime cache file has multiple hard links"));
+            // usize storage gives TOKEN_USER pointer alignment on both Windows architectures.
+            let mut token_data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+            let capacity = token_data.len() * size_of::<usize>();
+            // SAFETY: token_data owns at least capacity writable, aligned bytes.
+            if unsafe {
+                GetTokenInformation(
+                    token.0,
+                    TokenUser,
+                    token_data.as_mut_ptr().cast(),
+                    capacity as u32,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return Err(Error::last_os_error());
             }
-            Ok(info)
-        }
-        fn same_object(a: &BY_HANDLE_FILE_INFORMATION, b: &BY_HANDLE_FILE_INFORMATION) -> bool {
-            a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
-                && a.nFileIndexHigh == b.nFileIndexHigh
-                && a.nFileIndexLow == b.nFileIndexLow
-        }
-        fn trusted(sid: PSID, user: PSID, installer: Option<PSID>) -> bool {
-            // SAFETY: all SIDs have been checked before this function is called.
-            unsafe {
-                EqualSid(sid, user) != 0
-                    || IsWellKnownSid(sid, WinLocalSystemSid) != 0
-                    || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
-                    || installer.is_some_and(|installer| EqualSid(sid, installer) != 0)
+
+            let user = Self(token_data);
+            if user.sid().is_null() || unsafe { IsValidSid(user.sid()) } == 0 {
+                return Err(denied("runtime cache process owner SID is invalid"));
             }
+            Ok(user)
         }
 
+        fn sid(&self) -> PSID {
+            // SAFETY: the successful TokenUser query initialized this aligned, retained buffer.
+            unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        }
+    }
+
+    fn descriptor(directory: bool) -> Result<LocalAllocation> {
+        let owner = User::current()?;
+        let user = owner.sid();
+        let mut sid_text = null_mut();
+        // SAFETY: user is valid, and sid_text receives a LocalAlloc allocation.
+        if unsafe { ConvertSidToStringSidW(user, &mut sid_text) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        let sid_text = LocalAllocation(sid_text.cast());
+        let wide = sid_text.0.cast::<u16>();
+        let mut length = 0;
+        // A Windows SID string is shorter than this fixed limit.
+        while length < 256 && unsafe { *wide.add(length) } != 0 {
+            length += 1;
+        }
+        if length == 256 {
+            return Err(denied("runtime cache owner SID string is too long"));
+        }
+        // SAFETY: the conversion returned a terminated UTF-16 SID string.
+        let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(wide, length) })
+            .map_err(|_| denied("runtime cache owner SID string is invalid"))?;
+        let inherit = if directory { "OICI" } else { "" };
+        let sddl: Vec<u16> = format!("D:P(A;{inherit};FA;;;{sid})")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut descriptor = null_mut();
+        // SAFETY: sddl is terminated and descriptor receives a LocalAlloc allocation.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(Error::last_os_error());
+        }
+        Ok(LocalAllocation(descriptor))
+    }
+
+    // Setting an inheritable DACL after mkdir can race with a second helper creating
+    // a child. Publish the object and its protected DACL in a single create operation.
+    pub(super) fn create(parent: &Dir, name: &str, directory: bool) -> Result<File> {
+        if matches!(name, "" | "." | "..")
+            || name.len() > 255
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid runtime cache name",
+            ));
+        }
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        let bytes = (wide.len() * size_of::<u16>()) as u16;
+        let component = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let security = descriptor(directory)?;
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle(),
+            ObjectName: &component,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: security.0.cast(),
+            ..Default::default()
+        };
+        // Match cap-std's directory sharing mode so a retained parent cannot be moved.
+        let (access, share, kind) = if directory {
+            (
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_DIRECTORY_FILE,
+            )
+        } else {
+            (
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_NON_DIRECTORY_FILE,
+            )
+        };
+        let mut handle = null_mut();
+        let mut iosb = IO_STATUS_BLOCK::default();
+        // SAFETY: the parent handle, component and security descriptor outlive this synchronous call.
+        let result = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &attributes,
+                &mut iosb,
+                std::ptr::null(),
+                0,
+                share,
+                FILE_CREATE,
+                kind | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if result < 0 {
+            return Err(Error::from_raw_os_error(
+                unsafe { RtlNtStatusToDosError(result) } as i32,
+            ));
+        }
+        // SAFETY: FILE_CREATE returned a newly owned handle.
+        Ok(unsafe { File::from_raw_handle(handle) })
+    }
+
+    /// Check existing objects without changing their permissions.
+    pub(super) fn check(file: &File, created: bool, ancestor: bool) -> Result<()> {
         let original = file.as_raw_handle();
         let before = inspect(original)?;
-        let access = READ_CONTROL | FILE_READ_ATTRIBUTES | if create { WRITE_DAC } else { 0 };
+        let access = READ_CONTROL | FILE_READ_ATTRIBUTES;
         let reopened = if before.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            let mut name = UNICODE_STRING::default();
+            let name = UNICODE_STRING::default();
             let attributes = OBJECT_ATTRIBUTES {
                 Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
                 RootDirectory: original,
-                ObjectName: &mut name,
+                ObjectName: &name,
                 ..Default::default()
             };
             let mut reopened = null_mut();
@@ -873,48 +1038,8 @@ mod windows_private {
             ));
         }
 
-        let mut token = null_mut();
-        // SAFETY: token is a writable output and GetCurrentProcess is a pseudo-handle.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(Error::last_os_error());
-        }
-        let token = OwnedHandle(token);
-        let mut needed = 0;
-        // SAFETY: a null buffer with zero length queries the required allocation size.
-        let queried =
-            unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed) };
-        if queried != 0
-            || Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
-            || needed < size_of::<TOKEN_USER>() as u32
-            || needed > 16 * 1024
-        {
-            return Err(denied(
-                "cannot determine bounded runtime cache owner information",
-            ));
-        }
-        // usize storage gives TOKEN_USER pointer alignment on both Windows architectures.
-        let mut token_data = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
-        let capacity = token_data.len() * size_of::<usize>();
-        // SAFETY: token_data owns at least capacity writable, aligned bytes.
-        if unsafe {
-            GetTokenInformation(
-                token.0,
-                TokenUser,
-                token_data.as_mut_ptr().cast(),
-                capacity as u32,
-                &mut needed,
-            )
-        } == 0
-        {
-            return Err(Error::last_os_error());
-        }
-        // SAFETY: the successful TokenUser query initialized this aligned structure.
-        let user = unsafe { (*token_data.as_ptr().cast::<TOKEN_USER>()).User.Sid };
-        // SAFETY: user points into token_data, which remains alive through this call.
-        if user.is_null() || unsafe { IsValidSid(user) } == 0 {
-            return Err(denied("runtime cache process owner SID is invalid"));
-        }
-
+        let process_user = User::current()?;
+        let user = process_user.sid();
         let installer = if ancestor {
             let sid: Vec<u16> = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
                 .encode_utf16()
@@ -930,97 +1055,6 @@ mod windows_private {
             None
         };
         let installer_sid = installer.as_ref().map(|value| value.0);
-
-        if create {
-            let mut owner = null_mut();
-            let mut descriptor = null_mut();
-            // Check ownership before changing permissions, even for newly created objects.
-            status(unsafe {
-                GetSecurityInfo(
-                    reopened.0,
-                    SE_FILE_OBJECT,
-                    OWNER_SECURITY_INFORMATION,
-                    &mut owner,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                    &mut descriptor,
-                )
-            })?;
-            let _owner_descriptor = LocalAllocation(descriptor);
-            if owner.is_null()
-                || unsafe { IsValidSid(owner) } == 0
-                || !trusted(owner, user, installer_sid)
-            {
-                return Err(denied("new runtime cache object has an untrusted owner"));
-            }
-            let mut sid_text = null_mut();
-            // SAFETY: user is valid, and sid_text receives a LocalAlloc allocation.
-            if unsafe { ConvertSidToStringSidW(user, &mut sid_text) } == 0 {
-                return Err(Error::last_os_error());
-            }
-            let sid_text = LocalAllocation(sid_text.cast());
-            let wide = sid_text.0.cast::<u16>();
-            let mut length = 0;
-            // A Windows SID string is shorter than this fixed limit.
-            while length < 256 && unsafe { *wide.add(length) } != 0 {
-                length += 1;
-            }
-            if length == 256 {
-                return Err(denied("runtime cache owner SID string is too long"));
-            }
-            // SAFETY: the conversion returned a terminated UTF-16 SID string.
-            let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(wide, length) })
-                .map_err(|_| denied("runtime cache owner SID string is invalid"))?;
-            let inherit = if before.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                "OICI"
-            } else {
-                ""
-            };
-            let sddl: Vec<u16> = format!("D:P(A;{inherit};FA;;;{sid})")
-                .encode_utf16()
-                .chain(Some(0))
-                .collect();
-            let mut descriptor = null_mut();
-            // SAFETY: sddl is terminated and descriptor receives a LocalAlloc allocation.
-            if unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    sddl.as_ptr(),
-                    SDDL_REVISION_1,
-                    &mut descriptor,
-                    null_mut(),
-                )
-            } == 0
-            {
-                return Err(Error::last_os_error());
-            }
-            let descriptor = LocalAllocation(descriptor);
-            let mut present = 0;
-            let mut defaulted = 0;
-            let mut dacl = null_mut();
-            // SAFETY: descriptor owns a valid converted security descriptor.
-            if unsafe {
-                GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)
-            } == 0
-            {
-                return Err(Error::last_os_error());
-            }
-            if present == 0 || dacl.is_null() {
-                return Err(denied("runtime cache private DACL is absent"));
-            }
-            // SAFETY: the reopened handle has WRITE_DAC, and dacl remains alive.
-            status(unsafe {
-                SetSecurityInfo(
-                    reopened.0,
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    null_mut(),
-                    null_mut(),
-                    dacl,
-                    null_mut(),
-                )
-            })?;
-        }
 
         let mut owner = null_mut();
         let mut dacl: *mut ACL = null_mut();
@@ -1039,7 +1073,7 @@ mod windows_private {
             )
         })?;
         let _descriptor = LocalAllocation(descriptor);
-        if create {
+        if created {
             let mut control = 0;
             let mut revision = 0;
             // SAFETY: descriptor owns the security descriptor returned for this handle.
@@ -1125,6 +1159,39 @@ mod windows_private {
             ));
         }
         Ok(())
+    }
+
+    #[test]
+    fn second_handle_sees_protected_permissions_immediately_after_creation() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = Dir::open_ambient_dir(home.path(), cap_std::ambient_authority()).unwrap();
+        let child = create(&parent, "runtimes", true).unwrap();
+        let other = parent.open_dir("runtimes").unwrap();
+        check(&other.into_std_file(), true, false).unwrap();
+        let child = Dir::from_std_file(child);
+        let _lock = create(&child, ".admission", false).unwrap();
+        let other = child.open(".admission").unwrap();
+        check(&other.into_std(), true, false).unwrap();
+    }
+
+    #[test]
+    fn native_creation_rejects_paths_and_alternate_streams() {
+        let home = tempfile::tempdir().unwrap();
+        let parent = Dir::open_ambient_dir(home.path(), cap_std::ambient_authority()).unwrap();
+        for name in [
+            "",
+            ".",
+            "..",
+            r"..\other",
+            "dir/file",
+            "file:stream",
+            "a\0b",
+        ] {
+            assert_eq!(
+                create(&parent, name, false).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
     }
 }
 

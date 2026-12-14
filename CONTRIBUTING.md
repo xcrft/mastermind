@@ -9,7 +9,8 @@ You need Rust through `rustup`, which installs the version
 [rust-toolchain.toml](rust-toolchain.toml) pins with Clippy and rustfmt
 (the crate declares `rust-version = "1.96"` for Cargo users), Node.js 24 or
 newer, Python 3.11 or newer, [`just`](https://github.com/casey/just) and
-`cargo-deny`.
+`cargo-deny`. On Windows, the native npm update test also needs PowerShell 7
+(`pwsh.exe` on `PATH`) to check which executable each session runs.
 
 ```bash
 just bootstrap

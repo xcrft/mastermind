@@ -89,12 +89,17 @@ async function executablePaths(sessions) {
   if (process.platform !== "win32") {
     return Promise.all(sessions.map(({ child }) => unixExecutableFor(child)));
   }
-  // Starting a PowerShell process per session can exhaust the probe deadline on Windows ARM64.
-  const powershell = path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
-  const filter = sessions.map(({ child }) => `ParentProcessId = ${child.pid}`).join(" OR ");
-  const { stdout } = await exec(powershell, ["-NoProfile", "-NonInteractive", "-Command",
-    `Get-CimInstance Win32_Process -Filter '${filter}' | Select-Object ParentProcessId,ExecutablePath | ConvertTo-Json -Compress`,
-  ], { timeout: 15_000, maxBuffer: LIMIT, windowsHide: true });
+  // Windows PowerShell's CIM query can stall on ARM64. PowerShell 7 exposes the parent directly.
+  const parents = sessions.map(({ child }) => child.pid).join(",");
+  const query = `Get-Process -Name mmcg -ErrorAction Stop | ForEach-Object {
+    $parentId = $_.Parent.Id
+    if ($parentId -in @(${parents})) {
+      [pscustomobject]@{ ParentProcessId = $parentId; ExecutablePath = $_.Path }
+    }
+  } | ConvertTo-Json -Compress`;
+  const stdout = execFileSync("pwsh.exe", ["-NoProfile", "-NonInteractive", "-Command", query], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15_000, maxBuffer: LIMIT, windowsHide: true,
+  });
   const processes = stdout.trim() ? [JSON.parse(stdout)].flat() : [];
   return sessions.map(({ child }) => {
     const native = processes.filter((p) => p.ParentProcessId === child.pid && /[\\/]mmcg\.exe$/i.test(p.ExecutablePath));

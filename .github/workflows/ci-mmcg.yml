@@ -8,7 +8,7 @@
 #   - validate.yml       (artifact-level frontmatter / link / template-mirror checks)
 #   - publish-mmcg.yml   (release pipeline on `mmcg-v*` tag)
 #
-# Matrix — 6 targets, all run on every PR:
+# Matrix for every pull request:
 #
 #   | Target                          | Runner            | Test runs natively |
 #   |---------------------------------|-------------------|--------------------|
@@ -16,6 +16,7 @@
 #   | aarch64-unknown-linux-gnu       | ubuntu-24.04-arm  | yes                |
 #   | aarch64-apple-darwin            | macos-latest      | yes                |
 #   | x86_64-pc-windows-msvc          | windows-latest    | yes                |
+#   | aarch64-pc-windows-msvc         | windows-11-arm    | yes                |
 #   | x86_64-unknown-linux-musl       | ubuntu-latest     | yes (same arch)    |
 #   | aarch64-unknown-linux-musl      | ubuntu-24.04-arm  | yes (same arch)    |
 #
@@ -76,6 +77,11 @@ jobs:
             install_musl: false
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
+            node_arch: x64
+            install_musl: false
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            node_arch: arm64
             install_musl: false
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
@@ -99,6 +105,7 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          architecture: ${{ matrix.node_arch }}
 
       # musl targets need musl-tools for the linker. Same Ubuntu runner, just
       # `apt install` once. arm64-musl on ubuntu-24.04-arm uses the same package.

@@ -1,6 +1,6 @@
 # Per-PR validation for the npm distribution layer.
 #
-# `ci-mmcg.yml` covers the Rust crate (6-target build + test matrix). This
+# `ci-mmcg.yml` covers the Rust crate (build and test matrix). This
 # workflow covers the JS wrappers + the npm packaging integration — so a
 # broken wrapper or a packaging mistake surfaces at PR time, not at release.
 #
@@ -65,8 +65,8 @@ jobs:
               throw new Error("root package must expose `mastermind` and `mmcg` bins");
             }
             const opt = Object.keys(p.optionalDependencies || {});
-            if (opt.length !== 7) {
-              throw new Error(`expected 7 optionalDependencies, found ${opt.length}`);
+            if (opt.length !== 8) {
+              throw new Error(`expected 8 optionalDependencies, found ${opt.length}`);
             }
             // every optional dep version must equal the root version (lockstep release)
             for (const [name, ver] of Object.entries(p.optionalDependencies)) {
@@ -74,7 +74,7 @@ jobs:
                 throw new Error(`${name} pinned to ${ver}, root is ${p.version} — versions must match`);
               }
             }
-            console.log("✓ root package.json shape OK (7 platform deps, versions in lockstep)");
+            console.log("✓ root package.json shape OK (8 platform deps, versions in lockstep)");
           '
 
       # rustup reads the channel, profile and components from rust-toolchain.toml.
@@ -103,8 +103,8 @@ jobs:
           set -e
           bash scripts/stage-npm-share.sh   # stage subagents + skills into npm/mastermind/share/
           mkdir -p packed
-          (cd npm/mastermind && npm pack --pack-destination "$GITHUB_WORKSPACE/packed")
-          (cd npm/platforms/linux-x64-gnu && npm pack --pack-destination "$GITHUB_WORKSPACE/packed")
+          (cd npm/mastermind && npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/packed")
+          (cd npm/platforms/linux-x64-gnu && npm pack --ignore-scripts --pack-destination "$GITHUB_WORKSPACE/packed")
           if tar tzf "$GITHUB_WORKSPACE/packed/xcraftmind-mastermind-$(node -p "require('./npm/mastermind/package.json').version").tgz" | grep -Eq '(^|/)__pycache__(/|$)|\.py[co]$'; then
             echo "::error::root npm tarball contains Python bytecode cache files"
             exit 1

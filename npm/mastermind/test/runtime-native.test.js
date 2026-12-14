@@ -29,7 +29,7 @@ function npmCli() {
 }
 
 function platformPackage() {
-  if (process.platform === "win32") return "win32-x64-msvc";
+  if (process.platform === "win32") return `win32-${process.arch}-msvc`;
   if (process.platform === "darwin") return `darwin-${process.arch}`;
   assert.equal(process.platform, "linux");
   const libc = process.report.getReport().header.glibcVersionRuntime ? "gnu" : "musl";
@@ -230,7 +230,10 @@ test("real npm update preserves seven ready native MCP sessions and replaces bot
   const version = original.version;
   const before = `${version}-native-update-before.0`;
   const variant = platformPackage();
-  const nativeName = `@xcraftmind/mmcg-${variant}`;
+  const native = JSON.parse(fs.readFileSync(path.join(SOURCE, "../platforms", variant, "package.json"), "utf8"));
+  const nativeName = native.name;
+  assert.equal(original.optionalDependencies[nativeName], version);
+  assert.equal(native.version, version);
   const executable = process.platform === "win32" ? "mmcg.exe" : "mmcg";
   const nativeVersion = await exec(NATIVE, ["--version"], { timeout: 15_000 });
   assert.match(nativeVersion.stdout.trim(), new RegExp(`^(?:mmcg|mastermind) ${version.replaceAll(".", "\\.")}$`));
@@ -285,7 +288,7 @@ test("real npm update preserves seven ready native MCP sessions and replaces bot
       const directory = path.join(temporary, `${name === nativeName ? "native" : "root"}-${revision}`);
       fs.mkdirSync(directory);
       const pkg = name === nativeName
-        ? { name, version: revision, os: [process.platform], cpu: [process.arch], files: ["bin/"] }
+        ? { ...native, version: revision }
         : { ...original, version: revision, scripts: {}, optionalDependencies: { [nativeName]: revision } };
       fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify(pkg));
       if (name === nativeName) {
@@ -344,6 +347,9 @@ test("real npm update preserves seven ready native MCP sessions and replaces bot
   assert.equal(packageVersion(installed), before);
   assert.equal(packageVersion(platform), before);
   const launcher = path.join(installed, "bin", "mastermind.js");
+  const compat = await run(process.execPath, [path.join(installed, "bin", "mmcg.js"), "--version"],
+    { cwd: project, env, signal: t.signal });
+  assert.equal(compat.stdout.trim(), nativeVersion.stdout.trim());
   const repository = path.join(temporary, "repository");
   fs.mkdirSync(repository);
   fs.writeFileSync(path.join(repository, "fixture.txt"), "native update fixture\n");

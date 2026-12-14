@@ -107,38 +107,26 @@ fn valid_version(version: &str) -> bool {
     let parts: Vec<_> = core.split('.').collect();
     parts.len() == 3 && parts.iter().all(|part| numeric(part))
 }
-fn validate_identity(package: &str, version: &str) -> Result<()> {
+fn cached_arch(package: &str, version: &str) -> Result<&'static str> {
     let platform = package
         .strip_prefix("@xcraftmind/mmcg-")
         .ok_or("invalid runtime package")?;
-    if ![
-        "darwin-arm64",
-        "darwin-x64",
-        "linux-x64-gnu",
-        "linux-x64-musl",
-        "linux-arm64-gnu",
-        "linux-arm64-musl",
-        "win32-x64-msvc",
-    ]
-    .contains(&platform)
-        || !valid_version(version)
-    {
+    if !valid_version(version) {
         return Err("invalid runtime package/version".into());
     }
-    let parts: Vec<_> = platform.split('-').collect();
-    let os = if cfg!(windows) {
-        "win32"
-    } else if cfg!(target_os = "macos") {
-        "darwin"
-    } else {
-        "linux"
-    };
-    let arch = if cfg!(target_arch = "x86_64") {
-        "x64"
-    } else {
-        "arm64"
-    };
-    if parts[0] != os || parts[1] != arch {
+    match (std::env::consts::OS, platform) {
+        ("windows", "win32-x64-msvc")
+        | ("macos", "darwin-x64")
+        | ("linux", "linux-x64-gnu" | "linux-x64-musl") => Ok("x86_64"),
+        ("windows", "win32-arm64-msvc")
+        | ("macos", "darwin-arm64")
+        | ("linux", "linux-arm64-gnu" | "linux-arm64-musl") => Ok("aarch64"),
+        _ => Err("runtime package platform mismatch".into()),
+    }
+}
+
+fn validate_identity(package: &str, version: &str) -> Result<()> {
+    if cached_arch(package, version)? != std::env::consts::ARCH {
         return Err("runtime package platform mismatch".into());
     }
     Ok(())
@@ -422,7 +410,6 @@ fn read(dir: &Dir, name: &str, limit: u64) -> Result<Vec<u8>> {
 }
 fn metadata(dir: &Dir, key: &str) -> Result<Metadata> {
     let meta: Metadata = serde_json::from_slice(&read(dir, "metadata.json", MAX_METADATA)?)?;
-    validate_identity(&meta.package, &meta.version)?;
     if meta.schema != 1
         || !valid_key(&meta.sha256)
         || identity(&meta) != key
@@ -434,6 +421,7 @@ fn metadata(dir: &Dir, key: &str) -> Result<Metadata> {
 }
 fn verified(dir: &Dir, key: &str) -> Result<Metadata> {
     let meta = metadata(dir, key)?;
+    validate_identity(&meta.package, &meta.version)?;
     let bytes = read(dir, EXE, MAX_SOURCE)?;
     if bytes.len() as u64 != meta.bytes || hex(&Sha256::digest(&bytes)) != meta.sha256 {
         return Err("runtime executable digest mismatch".into());
@@ -523,6 +511,7 @@ fn prune(cache: &Cache) -> Result<()> {
         }
         let dir = cache.entry(name)?;
         let meta = metadata(&dir, name)?;
+        cached_arch(&meta.package, &meta.version)?;
         let lease = open_file(&dir, ".lease", false)?;
         match lease.try_lock() {
             Ok(()) => {

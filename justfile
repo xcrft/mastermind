@@ -119,6 +119,7 @@ npm-smoke-native:
         x86_64-unknown-linux-musl) variant=linux-x64-musl; executable=mmcg ;;
         aarch64-unknown-linux-musl) variant=linux-arm64-musl; executable=mmcg ;;
         x86_64-pc-windows-msvc) variant=win32-x64-msvc; executable=mmcg.exe ;;
+        aarch64-pc-windows-msvc) variant=win32-arm64-msvc; executable=mmcg.exe ;;
         *) echo "unsupported native npm smoke target: $target" >&2; exit 2 ;;
     esac
     cargo build --release --manifest-path {{MMCG}}/Cargo.toml --locked
@@ -131,8 +132,8 @@ npm-smoke-native:
     trap 'rm -rf "$smoke_root"' EXIT
     pack_dir="$smoke_root/packed"
     mkdir -p "$pack_dir"
-    (cd npm/mastermind && npm pack --pack-destination "$pack_dir")
-    (cd "npm/platforms/$variant" && npm pack --pack-destination "$pack_dir")
+    (cd npm/mastermind && npm pack --ignore-scripts --pack-destination "$pack_dir")
+    (cd "npm/platforms/$variant" && npm pack --ignore-scripts --pack-destination "$pack_dir")
 
     bash scripts/smoke-packed-npm-release.sh "$pack_dir" npm/mastermind/package.json "$variant"
     MMCG_TEST_BINARY="$native" node --test npm/mastermind/test/runtime-native.test.js npm/mastermind/test/onboarding.test.js

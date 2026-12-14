@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -86,12 +86,43 @@ test("the wrapper dies by the signal that killed the child",
     assert.equal(childAlive(run.childPid()), false, "the child must not outlive the wrapper");
   });
 
+test("Windows resolves the MSVC executable for the Node architecture", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mastermind-windows-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const scope = path.join(directory, "node_modules", "@xcraftmind");
+  const root = path.join(scope, "mastermind");
+  fs.mkdirSync(root, { recursive: true });
+  fs.cpSync(new URL("../bin", import.meta.url), path.join(root, "bin"), { recursive: true });
+  fs.copyFileSync(new URL("../package.json", import.meta.url), path.join(root, "package.json"));
+  const resolve = (arch) => spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { resolveBinary } from "./bin/resolve.js";
+    Object.defineProperty(process, "platform", { value: "win32" });
+    Object.defineProperty(process, "arch", { value: "${arch}" });
+    console.log(resolveBinary());
+  `], { cwd: root, encoding: "utf8", timeout: 5000 });
+
+  for (const arch of ["x64", "arm64"]) {
+    const variant = `win32-${arch}-msvc`;
+    const native = path.join(scope, `mmcg-${variant}`);
+    const exe = path.join(native, "bin", "mmcg.exe");
+    fs.mkdirSync(path.dirname(exe), { recursive: true });
+    fs.writeFileSync(exe, "");
+    fs.copyFileSync(new URL(`../../platforms/${variant}/package.json`, import.meta.url), path.join(native, "package.json"));
+    const result = resolve(arch);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), fs.realpathSync(exe));
+  }
+  const unsupported = resolve("ia32");
+  assert.equal(unsupported.status, 1);
+  assert.match(unsupported.stderr, /unsupported platform: win32-ia32/);
+});
+
 for (const mismatch of ["oversized metadata", "optional dependency version", "public launcher version"]) {
   test(`native resolution refuses ${mismatch} before spawning`, {timeout:5000}, async (t) => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mastermind-resolution-"));
     t.after(() => fs.rmSync(directory, {recursive:true,force:true}));
     const libc = process.platform === "linux" ? `-${process.report.getReport().header.glibcVersionRuntime ? "gnu" : "musl"}` : "";
-    const platform = process.platform === "win32" ? "win32-x64-msvc" : `${process.platform}-${process.arch}${libc}`;
+    const platform = process.platform === "win32" ? `win32-${process.arch}-msvc` : `${process.platform}-${process.arch}${libc}`;
     const name = `@xcraftmind/mmcg-${platform}`;
     const root = path.join(directory, "node_modules", "@xcraftmind", "mastermind");
     const native = path.join(directory, "node_modules", ...name.split("/"));

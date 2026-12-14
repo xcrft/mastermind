@@ -3,7 +3,7 @@
 # binary, set the executable bit, and verify its version matches the Rust crate
 # and package manifest. Used by both:
 #   - local smoke (one platform — your host's triple)
-#   - the GitHub Actions publish workflow (all 7 platforms, one job per target)
+#   - the GitHub Actions publish workflow (one job per target)
 #
 # Usage:
 #   scripts/build-npm-packages.sh <rust-target-triple> <path-to-built-binary>
@@ -40,12 +40,13 @@ case "$TARGET" in
     x86_64-unknown-linux-musl)        VARIANT="linux-x64-musl"   ; EXE="mmcg" ;;
     aarch64-unknown-linux-musl)       VARIANT="linux-arm64-musl" ; EXE="mmcg" ;;
     x86_64-pc-windows-msvc)           VARIANT="win32-x64-msvc"   ; EXE="mmcg.exe" ;;
+    aarch64-pc-windows-msvc)          VARIANT="win32-arm64-msvc" ; EXE="mmcg.exe" ;;
     *)
         echo "error: unknown Rust target triple '$TARGET'" >&2
         echo "       supported: aarch64-apple-darwin, x86_64-apple-darwin," >&2
         echo "                  x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu," >&2
         echo "                  x86_64-unknown-linux-musl, aarch64-unknown-linux-musl," >&2
-        echo "                  x86_64-pc-windows-msvc" >&2
+        echo "                  x86_64-pc-windows-msvc, aarch64-pc-windows-msvc" >&2
         exit 2
         ;;
 esac

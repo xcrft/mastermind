@@ -20,7 +20,9 @@ function packageName() {
 
   if (platform === "darwin" && arch === "arm64") return "@xcraftmind/mmcg-darwin-arm64";
   if (platform === "darwin" && arch === "x64") return "@xcraftmind/mmcg-darwin-x64";
-  if (platform === "win32" && arch === "x64") return "@xcraftmind/mmcg-win32-x64-msvc";
+  if (platform === "win32" && (arch === "x64" || arch === "arm64")) {
+    return `@xcraftmind/mmcg-win32-${arch}-msvc`;
+  }
 
   if (platform === "linux") {
     const libc = detectLibc();

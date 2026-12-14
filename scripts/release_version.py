@@ -27,6 +27,7 @@ PLATFORMS = (
     "linux-x64-musl",
     "linux-arm64-musl",
     "win32-x64-msvc",
+    "win32-arm64-msvc",
 )
 
 # Each pattern has one group for the version and must match the expected

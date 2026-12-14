@@ -41,7 +41,8 @@ groups.
 
 Local Clippy covers only your host target. CI in `.github/workflows/ci-mmcg.yml`
 runs the full suite and an end-to-end smoke against `tests/ci-fixture/` on
-Linux x86_64 and aarch64 with gnu and musl, macOS aarch64 and Windows x86_64.
+Linux (x86_64 and aarch64 with gnu and musl), macOS (aarch64) and Windows
+(x86_64 and aarch64 with MSVC).
 macOS Intel is not tested per pull request. Code under `#[cfg(unix)]` or
 `#[cfg(windows)]` needs a look at the imports it shares with other platforms.
 

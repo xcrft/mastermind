@@ -11,7 +11,7 @@ PACKED_DIR=$(cd "$1" && pwd)
 MANIFEST="$2"
 VARIANT="$3"
 case "$VARIANT" in
-    darwin-arm64|darwin-x64|linux-x64-gnu|linux-arm64-gnu|linux-x64-musl|linux-arm64-musl|win32-x64-msvc) ;;
+    darwin-arm64|darwin-x64|linux-x64-gnu|linux-arm64-gnu|linux-x64-musl|linux-arm64-musl|win32-x64-msvc|win32-arm64-msvc) ;;
     *) echo "error: unsupported host variant $VARIANT" >&2; exit 2 ;;
 esac
 VERSION=$(node - "$MANIFEST" <<'NODE'
@@ -103,7 +103,7 @@ NODE
 test -f "$MASTERMIND_WORKFLOW_HOME/.claude/agents/mastermind-auditor.md"
 test -f "$MASTERMIND_WORKFLOW_HOME/.codex/skills/mastermind-project-map/SKILL.md"
 test ! -d "$MASTERMIND_WORKFLOW_HOME/.codex/agents"
-printf '%s\n' '{"mcpServers":{"mmcg":{"command":"mastermind","args":["serve"]}}}' >"$MASTERMIND_WORKFLOW_HOME/.mcp.json"
+cp .mcp.json "$MASTERMIND_WORKFLOW_HOME/.mcp.json"
 for PROFILE in core frontend security full; do
     ./node_modules/.bin/mastermind update --workflow-only --client all --profile "$PROFILE"
     for CLIENT_ROOT in .claude .codex; do

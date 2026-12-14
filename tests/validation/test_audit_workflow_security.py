@@ -998,7 +998,7 @@ class RepositoryDeliveryContractTests(unittest.TestCase):
             (ROOT / ".github/workflows/publish-npm.yml").read_text(encoding="utf-8")
         )
         publish_steps = workflow["jobs"]["publish"]["steps"]
-        publish = next(step for step in publish_steps if step.get("name") == "Publish or verify all 8 packages")
+        publish = next(step for step in publish_steps if step.get("name") == "Publish or verify all npm packages")
         self.assertIn("scripts/publish-npm-tarballs.sh", publish["run"])
         self.assertNotIn("npm publish", publish["run"])
 
@@ -1056,7 +1056,7 @@ class RepositoryDeliveryContractTests(unittest.TestCase):
         cases = (
             (
                 "publish-npm.yml",
-                "Publish or verify all 8 packages",
+                "Publish or verify all npm packages",
                 "Install from npm registry and run functional smoke",
                 "scripts/smoke-installed-npm-release.sh",
             ),

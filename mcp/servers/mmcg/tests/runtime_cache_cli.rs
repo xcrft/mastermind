@@ -191,6 +191,64 @@ fn preparation_is_immutable_version_bound_and_corruption_is_rejected() {
 }
 
 #[test]
+fn sibling_architecture_is_pruned_separately_and_never_admitted() {
+    let mut f = Fixture::new();
+    let sibling = if cfg!(target_arch = "x86_64") {
+        f.package.replace("-x64", "-arm64")
+    } else {
+        f.package.replace("-arm64", "-x64")
+    };
+    let mut entries = Vec::new();
+    for patch in 0..3 {
+        let version = format!("5.1.{patch}");
+        f.version(&version);
+        let prepared = f.prepare(&version);
+        let entry = Path::new(prepared["executable"].as_str().unwrap())
+            .parent()
+            .unwrap();
+        let file = entry.join("metadata.json");
+        let mut meta: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        meta["package"] = json!(sibling);
+        meta["created"] = json!(patch);
+        let digest = meta["sha256"].as_str().unwrap();
+        let key = mmcg::hex::sha256(format!("{sibling}\0{version}\0{digest}"));
+        fs::write(file, serde_json::to_vec(&meta).unwrap()).unwrap();
+        let destination = entry.with_file_name(key);
+        fs::rename(entry, &destination).unwrap();
+        entries.push(destination);
+    }
+
+    f.prepare("5.1.2");
+    f.version("5.1.3");
+    let result = f.prepare_output("5.1.3");
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        !String::from_utf8_lossy(&result.stderr).contains("cleanup incomplete"),
+        "{result:?}"
+    );
+    assert!(!entries[0].exists());
+    assert!(entries[1].exists() && entries[2].exists());
+
+    let cached = f
+        .command(&entries[2].join(EXE))
+        .arg("--version")
+        .env("MASTERMIND_RUNTIME_KEY", entries[2].file_name().unwrap())
+        .env("MASTERMIND_RUNTIME_NONCE", NONCE)
+        .output()
+        .unwrap();
+    f.package = sibling;
+    f.version("5.1.2");
+    for output in [cached, f.prepare_output("5.1.2")] {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("runtime package platform mismatch"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
 fn active_native_lease_survives_pruning_and_process_exit_releases_it() {
     let f = Fixture::new();
     let first = f.prepare("5.1.0");

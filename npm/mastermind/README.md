@@ -36,7 +36,10 @@ the hook definitions in `/hooks`.
 |---|---|
 | macOS arm64 or x64 | Native tools, hooks and managed mining |
 | Linux arm64 or x64, glibc or musl | Native tools, hooks and managed mining |
-| Windows x64 | Local indexing and client setup with `--mining off`. No native hooks or managed mining |
+| Windows arm64 or x64 | Local indexing and client setup with `--mining off`. No native hooks or managed mining |
+
+npm selects the binary for the Node.js architecture. On Windows ARM64, use
+ARM64 Node.js to run natively. An x64 Node.js install selects the x64 binary.
 
 The platform binaries are separate packages, listed in the
 [package manifest](https://github.com/xcrft/mastermind/blob/main/npm/mastermind/package.json).

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- On Windows ARM64, ARM64 Node.js now runs both `mastermind` and `mmcg` with the native MSVC binary. Use `--mining off` for client setup. Native hooks and managed mining remain unavailable on Windows.
+
 ### Fixed
 
 - Persona hooks no longer name the node and launcher paths of the machine that wrote them. They failed with `node: not found` in a container or sandbox, on another machine, and after a Node update or `mise prune`. Each hook now runs `mastermind` from the client's `PATH`, ends with status 0 when it is missing and keeps the exit status of a launcher that fails. Claude Code hooks take the project from `$CLAUDE_PROJECT_DIR`. Codex hooks use their working directory, and capture belongs to the project whose hook file holds the registration, including a session in a subdirectory or a linked worktree.

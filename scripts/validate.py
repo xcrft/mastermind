@@ -2239,7 +2239,7 @@ def validate_extension_lifecycle_contract() -> list[Issue]:
     surfaces = {
         ".github/workflows/publish-npm.yml": (
             "smoke-installed-npm-release.sh",
-            "Publish or verify all 8 packages",
+            "Publish or verify all npm packages",
         ),
         ".github/workflows/publish-mmcg.yml": (
             "smoke-installed-crate-release.sh",

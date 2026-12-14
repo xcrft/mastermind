@@ -16,6 +16,7 @@ const targets = [
   ["x86_64-unknown-linux-musl", "linux-x64-musl"],
   ["aarch64-unknown-linux-musl", "linux-arm64-musl"],
   ["x86_64-pc-windows-msvc", "win32-x64-msvc"],
+  ["aarch64-pc-windows-msvc", "win32-arm64-msvc"],
 ];
 
 function nativePlatform() {
@@ -88,6 +89,23 @@ test("assembler rejects a longer version with the expected version as its prefix
   }
 });
 
+test("the launcher pins every platform package to its own release", () => {
+  const npm = path.join(repoRoot, "npm");
+  const root = JSON.parse(fs.readFileSync(path.join(npm, "mastermind/package.json"), "utf8"));
+  const expected = {};
+  for (const [, variant] of targets) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(npm, "platforms", variant, "package.json"), "utf8"));
+    const [os, cpu] = variant.split("-");
+    assert.equal(manifest.name, `@xcraftmind/mmcg-${variant}`);
+    assert.equal(manifest.version, root.version);
+    assert.deepEqual(manifest.os, [os]);
+    assert.deepEqual(manifest.cpu, [cpu]);
+    assert.ok(manifest.files.includes("bin/"));
+    expected[manifest.name] = root.version;
+  }
+  assert.deepEqual(root.optionalDependencies, expected);
+});
+
 for (const [target, variant] of targets) {
   test(`assembler accepts matching version evidence for ${target}`, () => {
     const f = fixture(target, variant);
@@ -95,6 +113,9 @@ for (const [target, variant] of targets) {
       const result = f.run();
       assert.equal(result.status, 0, result.stdout + result.stderr);
       assert.match(result.stdout, new RegExp(`assembled ${variant}`));
+      const exe = variant.startsWith("win32-") ? "mmcg.exe" : "mmcg";
+      const binary = path.join(f.root, "npm", "platforms", variant, "bin", exe);
+      assert.deepEqual(fs.readFileSync(binary), fs.readFileSync(path.join(f.root, "fake-mmcg")));
     } finally {
       f.cleanup();
     }

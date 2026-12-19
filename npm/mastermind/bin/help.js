@@ -32,7 +32,7 @@ Use mastermind init for project onboarding.
 
 Options:
   --client claude|codex|all                 Client selection (default: claude)
-  --profile core|frontend|security|full     Preserve the installed profile by default
+  --profile core|frontend|security|lab|full Preserve the installed profile by default
   -h, --help                              Show this help
 
 A new client installation uses the core profile unless selected explicitly.
@@ -45,7 +45,7 @@ Uses the detected global or project npm scope. Other installs receive manual ins
 
 Options:
   --client claude|codex|all                 Client selection (default: installed clients)
-  --profile core|frontend|security|full     Preserve each installed profile by default
+  --profile core|frontend|security|lab|full Preserve each installed profile by default
   --dry-run                              Show a local plan without changes or network calls
   --workflow-only                        Refresh workflows from the current package
   --move-aside                           Move edited, linked or unowned workflow entries
@@ -63,7 +63,7 @@ const LIST = `Usage: mastermind list [options]
 List the bundled skills and Claude subagents without installing them.
 
 Options:
-  --profile core|frontend|security|full     Bundle selection (default: core)
+  --profile core|frontend|security|lab|full Bundle selection (default: core)
   -h, --help                              Show this help
 `;
 
@@ -74,7 +74,7 @@ Use mastermind doctor --help for project and index diagnostics.
 
 Options:
   --client claude|codex|all                 Client selection (default: claude)
-  --profile core|frontend|security|full     Compare the installed profile by default
+  --profile core|frontend|security|lab|full Compare the installed profile by default
   --json                                 Print structured results
   -h, --help                              Show this help
 

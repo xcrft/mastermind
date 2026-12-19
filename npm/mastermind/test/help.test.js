@@ -35,7 +35,7 @@ test("wrapper commands accept both help spellings and the help verb", () => {
 test("command help describes supported selection and read-only controls", () => {
   const install = renderHelp(["install", "--help"]);
   assert.match(install, /--client.*claude\|codex\|all/);
-  assert.match(install, /--profile.*core\|frontend\|security\|full/);
+  assert.match(install, /--profile.*core\|frontend\|security\|lab\|full/);
   assert.match(install, /register MCP/);
   const list = renderHelp(["list", "--help"]);
   assert.match(list, /--profile/);

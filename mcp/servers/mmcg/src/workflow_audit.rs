@@ -1627,7 +1627,9 @@ fn load_installed_manifest(
         let Some(profile) = object
             .get("profile")
             .and_then(serde_json::Value::as_str)
-            .filter(|profile| matches!(*profile, "core" | "frontend" | "security" | "full"))
+            .filter(|profile| {
+                matches!(*profile, "core" | "frontend" | "security" | "lab" | "full")
+            })
         else {
             builder.incomplete(
                 "manifest_invalid",
@@ -3833,7 +3835,7 @@ mod tests {
 
     #[test]
     fn workflow_audit_profiles_are_optional_skill_aware() {
-        for profile in ["core", "frontend", "security", "full"] {
+        for profile in ["core", "frontend", "security", "lab", "full"] {
             let home = tempfile::tempdir().unwrap();
             let install = home.path().join(".claude");
             fs::create_dir_all(install.join("agents")).unwrap();
@@ -3860,6 +3862,24 @@ mod tests {
                     && estimate.unavailable == ["skill:mastermind-optional"]
             }));
         }
+    }
+
+    #[test]
+    fn workflow_audit_rejects_an_unknown_manifest_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let install = home.path().join(".claude");
+        fs::create_dir_all(install.join("agents")).unwrap();
+        fs::create_dir_all(install.join("skills")).unwrap();
+        installed_manifest(&install, "research", &[], &[]);
+
+        let report = audit_workflow(&install);
+
+        assert!(!report.complete);
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "manifest_invalid"
+                && diagnostic.message.contains("profile is unsupported")));
     }
 
     #[test]

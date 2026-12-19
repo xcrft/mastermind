@@ -21,7 +21,7 @@ root, after `just bootstrap` once for the pinned validator dependencies.
 | `evals/persona` | Git attribution and replay corpus membership |
 | `evals/shared` | Real process supervision, pipe limits and strict JSON parsing |
 | `evals/support` | Shared fixtures: disposable repositories, fake runtimes and process-state helpers |
-| `validation` | Release and audit workflow contracts, packaging, the validator, and the project-history helper of [mastermind-project-history](../skills/workflow/mastermind-project-history/SKILL.md) |
+| `validation` | Release and audit workflow contracts, packaging, the validator, the project-history helper of [mastermind-project-history](../skills/workflow/mastermind-project-history/SKILL.md), and the question card helper of [mastermind-lab-ledger](../skills/workflow/mastermind-lab-ledger/SKILL.md) |
 | `ci-fixture` | The repository CI runs its end-to-end smoke against |
 
 POSIX process checks need `ps` and `waitid(WNOWAIT)`, which on macOS means

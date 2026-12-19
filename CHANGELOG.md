@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Measured experiments get an opt-in path beside Direct, Verified and Strict. The new `lab` workflow profile installs the core skills plus `mastermind-lab-ledger` and `mastermind-lab-rescore`. The ledger keeps one Markdown question card per measured question: a plan frozen before the first measurement, attempts that keep a crash or a timeout `unmeasured`, and a verdict only after a measurement. The rescore skill recomputes a promoted claim from saved predictions before it is promoted.
+- The helper `lab_ledger.py` creates, freezes, checks and summarises the cards. See the [lab guide](docs/guides/lab.md).
+- Install the profile with `mastermind update --workflow-only --client claude --profile lab`. `install`, `update`, `list` and `doctor --workflow` accept `--profile lab`.
+
+### Changed
+
+- The `full` profile now also installs `mastermind-lab-ledger` and `mastermind-lab-rescore`. `core`, `frontend` and `security` are unchanged.
+
 ## [5.2.0] - 2026-12-14
 
 ### Added

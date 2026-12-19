@@ -216,7 +216,7 @@ To recover a partial release:
 
 | Script | Runs | What it checks |
 |---|---|---|
-| `smoke-packed-npm-release.sh` | Before publication in CI, and locally through `just npm-smoke-native` | Candidate tarballs installed offline in a temporary project: setup, index, npm update scope and all four workflow profiles |
+| `smoke-packed-npm-release.sh` | Before publication in CI, and locally through `just npm-smoke-native` | Candidate tarballs installed offline in a temporary project: setup, index, npm update scope and all five workflow profiles |
 | `smoke-installed-npm-release.sh` | After publication | Exact npm version, platform binary, indexing, facts adaptation, signing and import, and a two-repository team map |
 | `smoke-installed-crate-release.sh` | After publication | Exact crates.io version, binary version and the shipped facts, team and review commands |
 

@@ -46,6 +46,7 @@ configuration and the sessions Mastermind has seen.
 | Apply your working preferences | [Persona hooks](docs/guides/persona-hooks.md) |
 | Connect Cursor, Continue or another MCP client | [Other MCP clients](docs/integrations/generic-mcp.md) |
 | Pick the reasoning effort for a new agent | [Effort routing](docs/guides/effort-routing.md) |
+| Run a measured experiment on question cards | [Lab guide](docs/guides/lab.md) |
 | Import SCIP, SARIF, coverage, JUnit or OTLP data | [Fact ingestion](docs/fact-ingestion-sdk.md) |
 | Query several local repositories | [Team graph](docs/team-graph.md) |
 | Publish verified audit results from CI | [GitHub audit Action](docs/github-action.md) |

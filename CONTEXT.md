@@ -42,6 +42,18 @@ See [how it works](README.md#how-it-works) for components and trust boundaries.
 - **Source:** Implementation and verification recorded on 2026-10-14.
 - **Reusable lesson:** Enforce a model's output shape where the answer is generated, keep the strict parse as a second check, and version any contract that stored receipts depend on.
 
+### 2026-12-19 — Measured experiments use an opt-in lab profile with Markdown question cards
+
+- **Decision:** Measured research questions run on one Markdown question card per question, kept by two skills in the opt-in `lab` profile (also in `full`) and a standard-library Python helper. The path sits outside the task controller: no task state, no `run-task`, no new CLI command, schema or subagent. The plan is frozen by a digest before the first measurement, a failed attempt keeps the verdict `unmeasured`, and a promoted claim needs an independent re-score with `review: match`.
+- **Why:** A task's lifecycle state cannot express an unmeasured outcome, because a technical stop is neither success nor failure of the question. The installed workflow block and the planner skill sit at their byte budgets, so a fourth path cannot join the default install without changing routing in every project.
+- **Status:** active
+- **Supersedes:** none
+- **Provenance:** A contributor's field report from a research campaign run with Mastermind, received on 2026-12-19. It reports no measured saving, and the outcome it asks for has no instrument yet.
+- **Evidence:** [lab guide](docs/guides/lab.md), [lab ledger skill](skills/workflow/mastermind-lab-ledger/SKILL.md), [lab rescore skill](skills/workflow/mastermind-lab-rescore/SKILL.md), [helper tests](tests/validation/test_lab_ledger.py), [install.js](npm/mastermind/bin/install.js).
+- **Alternatives rejected:** Native `mastermind` commands for cards (a CLI and record contract before maintainers agree on the format; the card format stays valid if the helper later moves to Rust), a fourth row in the installed workflow block (the block is 9,992 of 10,000 bytes and would change routing in every project), a new `mode` in the task controller (branches the closing path and puts cards in front of `status` and `ci`), and a subagent (Codex installs none).
+- **Source:** Implementation and verification recorded on 2026-12-19.
+- **Reusable lesson:** Keep a new workflow out of the default install until its routing is measured.
+
 ## Domain glossary
 
 | Term | Meaning |

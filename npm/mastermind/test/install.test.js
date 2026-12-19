@@ -280,18 +280,29 @@ test("workflow profiles are bounded and closed over linked skills", () => {
       PROFILE_NAMES.map((profile) => [profile, profileBundle(bundle, profile, f.share)]),
     );
 
-    assert.deepEqual(PROFILE_NAMES, ["core", "frontend", "security", "full"]);
-    assert.equal(bundle.skills.length, 32);
+    const labSkills = ["mastermind-lab-ledger", "mastermind-lab-rescore"];
+    assert.deepEqual(PROFILE_NAMES, ["core", "frontend", "security", "lab", "full"]);
+    assert.equal(bundle.skills.length, 34);
     assert.equal(profiles.core.skills.length, 23);
     assert.equal(profiles.frontend.skills.length, 24);
     assert.equal(profiles.security.skills.length, 28);
-    assert.equal(profiles.full.skills.length, 32);
+    assert.equal(profiles.lab.skills.length, 25);
+    assert.equal(profiles.full.skills.length, 34);
     assert.deepEqual(profiles.full.skills, bundle.skills);
     assert.deepEqual(profiles.frontend.subagents, bundle.subagents);
     assert.deepEqual(profiles.security.subagents, bundle.subagents);
+    assert.deepEqual(profiles.lab.subagents, bundle.subagents);
     for (const skill of profiles.core.skills) {
       assert.equal(profiles.frontend.skills.includes(skill), true, skill);
       assert.equal(profiles.security.skills.includes(skill), true, skill);
+      assert.equal(profiles.lab.skills.includes(skill), true, skill);
+    }
+    for (const skill of labSkills) {
+      assert.equal(profiles.lab.skills.includes(skill), true, skill);
+      assert.equal(profiles.full.skills.includes(skill), true, skill);
+      for (const profile of ["core", "frontend", "security"]) {
+        assert.equal(profiles[profile].skills.includes(skill), false, `${profile} installs ${skill}`);
+      }
     }
     const router = fs.readFileSync(
       path.join(REPO_ROOT, "agents", "claude-md", "mastermind-workflow.md"),
@@ -375,10 +386,10 @@ test("legacy manifests migrate as full without silently dropping skills", () => 
     const migrated = readManifest(manifestPath(f, "claude"));
 
     assert.equal(result.profile, "full");
-    assert.equal(result.skills, 32);
+    assert.equal(result.skills, 34);
     assert.equal(migrated.schema_version, 2);
     assert.equal(migrated.profile, "full");
-    assert.equal(migrated.artifacts.skills.length, 32);
+    assert.equal(migrated.artifacts.skills.length, 34);
   } finally {
     f.cleanup();
   }
@@ -448,6 +459,28 @@ test("explicit profile switches reconcile owned skills and preserve user files",
       ),
       true,
     );
+    assert.equal(fs.readFileSync(path.join(userSkill, "SKILL.md"), "utf8"), "user\n");
+
+    const skillsRoot = path.join(f.home, ".claude", "skills");
+    const ledgerFiles = ["scripts/lab_ledger.py", "references/question-card.md"];
+    const [lab] = copyAll({
+      home: f.home,
+      share: f.share,
+      client: "claude",
+      version: "5.0.0",
+      profile: "lab",
+    });
+    assert.equal(lab.skills, 25);
+    assert.equal(readManifest(manifestPath(f, "claude")).profile, "lab");
+    for (const file of ledgerFiles) {
+      assert.equal(fs.existsSync(path.join(skillsRoot, "mastermind-lab-ledger", file)), true, file);
+    }
+    assert.equal(fs.existsSync(path.join(skillsRoot, "mastermind-lab-rescore", "SKILL.md")), true);
+    assert.equal(fs.existsSync(path.join(skillsRoot, "mastermind-agent-security-review")), false);
+
+    copyAll({ home: f.home, share: f.share, client: "claude", version: "6.0.0", profile: "core" });
+    assert.equal(fs.existsSync(path.join(skillsRoot, "mastermind-lab-ledger")), false);
+    assert.equal(fs.existsSync(path.join(skillsRoot, "mastermind-lab-rescore")), false);
     assert.equal(fs.readFileSync(path.join(userSkill, "SKILL.md"), "utf8"), "user\n");
   } finally {
     f.cleanup();

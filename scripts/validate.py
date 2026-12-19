@@ -2543,6 +2543,8 @@ UNTRUSTED_CONTENT_COVERED: tuple[str, ...] = (
     "skills/workflow/mastermind-codegraph-research/SKILL.md",
     "skills/workflow/mastermind-component-research/SKILL.md",
     "skills/workflow/mastermind-critical-review/SKILL.md",
+    "skills/workflow/mastermind-lab-ledger/SKILL.md",
+    "skills/workflow/mastermind-lab-rescore/SKILL.md",
     "skills/workflow/mastermind-product-intake/SKILL.md",
     "skills/workflow/mastermind-project-history/SKILL.md",
     "skills/workflow/mastermind-project-map/SKILL.md",

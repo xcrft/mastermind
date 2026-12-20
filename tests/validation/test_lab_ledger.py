@@ -480,6 +480,11 @@ class FindingCodeTests(LabTestCase):
     def test_an_empty_table_row_is_not_a_separator(self):
         self.assertIn("attempt_invalid", self.codes(self.card(rows=["| | | | | |"])))
 
+    def test_a_note_with_a_pipe_among_the_attempts_is_reported_as_a_row(self):
+        note = "Reran with `sort | uniq` on the ids."
+        path = self.card(rows=[row(1, "failed", "boom"), note])
+        self.assertEqual(self.codes(path), ["attempt_invalid"])
+
     def test_an_escaped_pipe_stays_inside_its_cell(self):
         command = "rerun `python run.py \\| tee log`"
         with_pipe = row(1, "failed", "boom").replace("| resume |", f"| {command} |")

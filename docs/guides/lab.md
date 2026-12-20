@@ -68,7 +68,7 @@ other headings are optional free text. Give each named field a single
 | Attempt column | Rule |
 |---|---|
 | Table lines | A line whose first cell is `#` is the header. Every other table line that is not a separator is an attempt row, so a table without its header loses no row. A line with the wrong number of cells is an invalid row and does not shift the numbering of the others |
-| Pipes | The opening and closing pipes are optional. Write a pipe inside a cell as `\|` |
+| Pipes | The opening and closing pipes are optional, so every line of the section with an unescaped pipe is a table line. Write a pipe inside a cell as `\|` and keep notes in a cell |
 | `#` | Counts 1, 2, 3 without gaps |
 | `UTC` | `YYYY-MM-DDTHH:MMZ`, seconds optional |
 | `Outcome` | `running` only on the last row, `measured`, or `failed` |

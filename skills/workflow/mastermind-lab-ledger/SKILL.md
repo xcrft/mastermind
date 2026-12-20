@@ -67,6 +67,7 @@ Row format, enforced by `check`:
 | `UTC` | `YYYY-MM-DDTHH:MMZ`, seconds optional |
 | Evidence or error | Required for `measured` and `failed`. A `measured` row names its evidence path in backticks |
 | A pipe inside a cell | Written `\|` |
+| Any other line with a pipe | Read as a row. Keep notes in a cell |
 
 A technical stop without a measurement is `failed` even at a budget limit.
 Keep the verdict `unmeasured`. Record the error, fix and resume point, verify

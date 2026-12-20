@@ -10,7 +10,11 @@ use std::collections::HashSet;
 pub const EXTRACTOR_VERSION: &str = "context-decision-log-v3";
 const DECISION_PREFIX: &str = "- **Decision:**";
 const STATUS_PREFIX: &str = "- **Status:**";
-const STATEMENT_MAX_CHARS: usize = 400;
+pub(crate) const STATEMENT_MAX_CHARS: usize = 400;
+
+pub(crate) fn valid_statement_length(text: &str) -> bool {
+    !text.is_empty() && text.chars().count() <= STATEMENT_MAX_CHARS
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ProjectClaimCandidate {
@@ -122,8 +126,7 @@ pub fn extract(sections: &[DocumentSection], source_body: &str) -> ExtractedProj
             continue;
         }
         if decisions.len() != 1
-            || decisions[0].1.is_empty()
-            || decisions[0].1.chars().count() > STATEMENT_MAX_CHARS
+            || !valid_statement_length(decisions[0].1)
             || statuses.len() != 1
             || declared_status(statuses[0]).is_none()
             || crate::indexer::secret_like_documentation(&section.body)

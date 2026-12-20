@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `mastermind context doctor` now names decisions whose text is empty or longer than 400 characters. One such entry prevents `mmcg_project_profile` from returning any decisions. Keep the decision on one line, move details to `Why` or `Evidence`, then run `mastermind index .`.
+- Mastermind's own reference guide and decision log now index completely. A sample query parameter triggered the secret filter, and two decisions exceeded the length limit. The secret filter and the limit are unchanged.
+
 ## [5.3.0] - 2026-12-20
 
 ### Added

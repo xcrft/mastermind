@@ -64,6 +64,13 @@ indexed 3 (unchanged 124, purged 1, skipped binary 2, skipped large 1, failed 0)
 `index` and `ci` exit 1 when any source fails, after they print the failed
 paths. The rest of the run is still committed.
 
+If `doctor` reports incomplete history, check `skipped` and `truncated` beside
+`history entries` and the [history limits](mcp.md#history-search). A Markdown
+example that assigns a literal token can exclude the entire guide from the
+index. Describe the parameter without a value and run `mastermind index .`
+again. The `secret omitted` count under `documentation documents` covers
+source code documentation separately.
+
 Every `query`, `map`, `repo-map` and `impact` first compares the source tree
 with the index and warns on stderr when the index is not current. The check
 walks the whole source inventory, so on a large repository it can take seconds
@@ -465,7 +472,7 @@ the findings in [Commands](#commands) too. A server also gets these:
 | Reason | Severity | Examples that are reported |
 |---|---|---|
 | A container with host access | error | `docker run -v /:/host …`, `docker run --privileged …`, `--pid=host`, `--userns=host`, `--cap-add=SYS_ADMIN`, a mounted Docker socket |
-| A secret in the URL or headers | warn | `?access_token=abc`, `https://user:pass@host`, a literal `Authorization` header. `${VAR}` references are clean, and the value is never printed |
+| A secret in the URL or headers | warn | A literal value in the `access_token` query parameter, `https://user:pass@host`, a literal `Authorization` header. `${VAR}` references are clean, and the value is never printed |
 | Plain HTTP to a remote host | warn | `http://mcp.example/mcp`. `localhost` and `127.0.0.1` are clean |
 | A Codex server or app whose tools are approved without asking | warn | `default_tools_approval_mode` or a `tools.<tool>.approval_mode` set to `"approve"` or `"auto"` on any server, local or remote, an app, `apps._default` or a plugin server. Codex does not document what `auto` decides, so it is reported too |
 | A Codex app whose destructive tools are allowed | warn | `destructive_enabled = true` in `apps._default` or `apps.<id>` |

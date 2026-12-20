@@ -32,7 +32,7 @@ See [how it works](README.md#how-it-works) for components and trust boundaries.
 
 ### 2026-10-14 — The native reviewer answers through a schema-validated structured output
 
-- **Decision:** `review-task run` passes Claude Code `--json-schema` with the closed `NativeAssessment` schema. The reviewer answers through Claude Code's `StructuredOutput` tool, which re-prompts the same model when the answer does not match. Mastermind still parses `result` strictly and requires it to equal `structured_output`; a rejected `StructuredOutput` attempt is not a tool error. New review receipts use policy v2 (Claude Code 2.1.290 or later); v1 stays frozen for historical admission.
+- **Decision:** In `review-task run`, Claude Code gets the closed `NativeAssessment` schema via `--json-schema`. A rejected `StructuredOutput` call re-prompts the same model without a tool error. Mastermind strictly parses `result` and requires it to equal `structured_output`. New receipts use policy v2 (Claude Code 2.1.290 or later). Policy v1 stays frozen for historical admission.
 - **Why:** Prompt-only output rules failed in practice. A reviewer fenced its JSON and added a field, and the whole paid review was discarded.
 - **Status:** active
 - **Supersedes:** none
@@ -44,7 +44,7 @@ See [how it works](README.md#how-it-works) for components and trust boundaries.
 
 ### 2026-12-19 — Measured experiments use an opt-in lab profile with Markdown question cards
 
-- **Decision:** Measured research questions run on one Markdown question card per question, kept by two skills in the opt-in `lab` profile (also in `full`) and a standard-library Python helper. The path sits outside the task controller: no task state, no `run-task`, no new CLI command, schema or subagent. The plan is frozen by a digest before the first measurement, a failed attempt keeps the verdict `unmeasured`, and a promoted claim needs an independent re-score with `review: match`.
+- **Decision:** Use one Markdown card per measured question. Two skills in the opt-in `lab` and `full` profiles use a Python standard-library helper outside the task controller. Freeze the plan digest before measuring. Failed attempts stay `unmeasured`. Promotion requires an independent re-score with `review: match`. This adds no task state, `run-task` step, CLI command, schema or subagent.
 - **Why:** A task's lifecycle state cannot express an unmeasured outcome, because a technical stop is neither success nor failure of the question. The installed workflow block and the planner skill sit at their byte budgets, so a fourth path cannot join the default install without changing routing in every project.
 - **Status:** active
 - **Supersedes:** none

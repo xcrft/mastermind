@@ -281,9 +281,9 @@ under `docs/adr`, `docs/adrs`, `docs/decisions`, `adr`, `adrs` and
 | Output | Contract |
 |---|---|
 | Section excerpts | Headings with full-section line ranges. `excerpt_truncated` and `heading_truncated` mark shortened text |
-| `claim_candidates` | One-line `Decision` and `Status` fields of decision-log entries, with citations, digests and `status: candidate` |
+| `claim_candidates` | Each entry under `## Decision log` needs one single-line `Decision` (up to 400 characters) and one `Status` (`active`, `draft`, `proposed`, `deprecated` or `superseded`). Candidates include citations, digests and `status: candidate` |
 | `source_status`, `review_status` | The Markdown value, and `unknown` because nobody reviewed it here |
-| Stale or incomplete extraction | All text is withheld. An older index needs `mastermind index .` |
+| Stale or incomplete extraction | All profile text is withheld. If `claim_candidates_omitted` is nonzero, run `mastermind context doctor` to find missing fields and overlong decisions in `CONTEXT.md`. Run `mastermind index .` after edits or an extractor upgrade |
 | Secret-like or malformed decision entries | Extraction becomes incomplete |
 
 ## Bounded role briefs

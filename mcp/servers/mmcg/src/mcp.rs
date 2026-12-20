@@ -7352,6 +7352,24 @@ mod checks {
     }
 
     #[test]
+    fn mastermind_reference_and_decision_log_are_fully_indexed() {
+        let (root, mut store) = fresh_test_store();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        std::fs::create_dir_all(root.path().join("docs/reference")).unwrap();
+        for path in ["CONTEXT.md", "docs/reference/mmcg.md"] {
+            std::fs::copy(repo.join(path), root.path().join(path)).unwrap();
+        }
+        let stats = crate::indexer::Indexer::new(root.path())
+            .index_project_history(&mut store)
+            .unwrap();
+        assert_eq!(stats.indexed, 2);
+        let profile = queries::project_profile(&store, None, 12).unwrap();
+        assert_eq!(profile.claim_candidates_omitted, 0);
+        assert_eq!(profile.status, "ok");
+        assert!(!profile.claim_candidates.is_empty());
+    }
+
+    #[test]
     fn project_profile_returns_only_fresh_context_sections() {
         let (root, mut store) = fresh_test_store();
         let context = root.path().join("CONTEXT.md");

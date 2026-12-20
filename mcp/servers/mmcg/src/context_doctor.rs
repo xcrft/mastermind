@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::document_sections::prose_lines;
+use crate::project_claims::{valid_statement_length, STATEMENT_MAX_CHARS};
 use crate::terminal::escape as escape_terminal;
 
 const MAX_LESSONS_SIZE: u64 = crate::indexer::MAX_HISTORY_ARTIFACT_SIZE;
@@ -427,13 +428,20 @@ fn check_decision_schema(body: Option<&str>) -> Check {
     }
     let mut problems = Vec::new();
     for (title, block) in entries {
-        let missing: Vec<&str> = REQUIRED_DECISION_FIELDS
-            .iter()
-            .copied()
-            .filter(|field| !has_field(block, field))
-            .collect();
-        if !missing.is_empty() {
-            problems.push(format!("{title}: {}", missing.join(", ")));
+        let mut issues = Vec::new();
+        for &field in REQUIRED_DECISION_FIELDS {
+            match field_value(block, field) {
+                None => issues.push(field.to_owned()),
+                Some(value) if field == "Decision" && !valid_statement_length(value) => {
+                    issues.push(format!(
+                        "Decision must be 1 to {STATEMENT_MAX_CHARS} characters for mmcg_project_profile"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if !issues.is_empty() {
+            problems.push(format!("{title}: {}", issues.join(", ")));
         }
     }
     if problems.is_empty() {
@@ -449,7 +457,7 @@ fn check_decision_schema(body: Option<&str>) -> Check {
             name: "decision schema",
             status: Status::Warn,
             message: format!("incomplete decision entries: {}", problems.join("; ")),
-            hint: Some("add the missing fields; use `decision only — not technically verified` when appropriate".into()),
+            hint: Some("correct the listed fields and move longer explanations to Why or Evidence. Use `decision only — not technically verified` when appropriate".into()),
         }
     }
 }
@@ -902,10 +910,6 @@ fn markdown_blocks<'a>(text: &'a str, prefix: &str) -> Vec<(&'a str, &'a str)> {
         .collect()
 }
 
-fn has_field(block: &str, field: &str) -> bool {
-    field_value(block, field).is_some()
-}
-
 fn field_value<'a>(body: &'a str, field: &str) -> Option<&'a str> {
     let marker = format!("- **{field}:**");
     let mut value = None;
@@ -1085,6 +1089,25 @@ mod tests {
         assert!(check.message.contains("identity"));
         assert!(check.message.contains("active goals"));
         assert!(check.message.contains("decision log"));
+    }
+
+    #[test]
+    fn decision_schema_reports_overlong_decisions_without_echoing_them() {
+        let entry = |title: &str, size| {
+            format!(
+                "### {title}\n- **Decision:** {}\n- **Why:** Local use\n- **Status:** active\n- **Supersedes:** none\n- **Provenance:** Review\n- **Evidence:** Tests\n- **Reusable lesson:** Check limits.\n",
+                "é".repeat(size)
+            )
+        };
+        let mut body = format!("{}{}", context(), entry("At limit", 400));
+        assert_eq!(check_decision_schema(Some(&body)).status, Status::Ok);
+        body.push_str(&entry("Over limit", 401));
+        let check = check_decision_schema(Some(&body));
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.message.contains("Over limit"));
+        assert!(check.message.contains("400 characters"));
+        assert!(!check.message.contains("At limit"));
+        assert!(!check.message.contains('é'));
     }
 
     #[test]

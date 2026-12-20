@@ -252,6 +252,16 @@ class FreezeTests(LabTestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(sorted(os.listdir(self.dir)), listing)
 
+    def test_freeze_cannot_push_a_readable_card_over_the_size_limit(self):
+        draft = card_text(frozen=False)
+        path = self.write("Q001-card.md", draft + "x" * (lab.MAX_CARD_BYTES - len(draft.encode())))
+        before = path.read_bytes()
+        self.assertEqual(self.codes(path), [])
+        code, out, _ = invoke("freeze", str(path))
+        self.assertEqual(code, 1)
+        self.assertIn("card_unreadable", out)
+        self.assertEqual(path.read_bytes(), before)
+
     def test_refuses_a_card_that_already_has_an_attempt(self):
         path = self.card(frozen=False, rows=[row(1, "failed", "boom")])
         before = path.read_bytes()

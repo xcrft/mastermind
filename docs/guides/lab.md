@@ -126,7 +126,7 @@ the last attempt cut to 80 characters.
 
 | Code | Meaning | Fix |
 |---|---|---|
-| `card_unreadable` | The file cannot be read, is not UTF-8 or is larger than 1 MiB | Repair or split the file |
+| `card_unreadable` | The file cannot be read, is not UTF-8 or exceeds 1 MiB before or after adding the digest | Repair the file or move large logs into separate artifacts |
 | `header_invalid` | The header is malformed, has an unknown or repeated key, a missing key, or an invalid value, or `id` differs from the file name prefix | Correct the header |
 | `section_invalid` | A required section is missing or appears more than once | Restore the section |
 | `id_duplicate` | A directory scan, `check` without a named card or `status`, found two cards with the same number. Each of them reports it and names the other file | Rename one card to the next free number and its `id` |

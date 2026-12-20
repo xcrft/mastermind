@@ -488,14 +488,14 @@ def scan_directory(
     return scanned
 
 
-def atomic_write(path: Path, text: str) -> None:
+def atomic_write(path: Path, data: bytes) -> None:
     """Write a temporary file beside `path`, copy its mode and replace `path` with it.
     On any failure the temporary file is removed and `path` is left as it was. Nothing is synced to disk.
     """
     descriptor, temporary = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
         with os.fdopen(descriptor, "wb") as handle:
-            handle.write(text.encode("utf-8"))
+            handle.write(data)
         shutil.copymode(str(path), temporary)
         os.replace(temporary, str(path))
     except BaseException:
@@ -557,7 +557,11 @@ def run_freeze(args: argparse.Namespace) -> int:
         print_findings(refusals)
         return 1
     if not card.digest:
-        atomic_write(path, with_digest(card, plan_digest(card.sections["Plan"])))
+        data = with_digest(card, plan_digest(card.sections["Plan"])).encode("utf-8")
+        if len(data) > MAX_CARD_BYTES:
+            print(Finding(card.name, "card_unreadable", "the frozen card would exceed 1 MiB").text())
+            return 1
+        atomic_write(path, data)
     return 0
 
 

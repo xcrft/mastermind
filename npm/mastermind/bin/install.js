@@ -729,7 +729,7 @@ function registerMcp(client) {
   const result = spawnSync(
     process.execPath,
     [wrapper, "setup", CLIENTS[client].mcpClient, "--scope", "user", "--write"],
-    { stdio: "inherit" },
+    { stdio: "inherit", argv0: process.argv0 },
   );
   return result.status === 0;
 }

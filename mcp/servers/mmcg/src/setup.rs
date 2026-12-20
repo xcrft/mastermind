@@ -1250,9 +1250,11 @@ fn run_native(request: &Request, entry: &Value) -> Outcome {
         );
     }
 
-    if present {
+    // Codex replaces by name. Removing first leaves project tool rules without a transport.
+    let remove_first = present && (request.remove || request.client == Client::Claude);
+    if remove_first {
         let remove_args = native_remove_args(request.client);
-        match run_native_checked(&program, &identity, &remove_args) {
+        match run_native_checked(request.client, &program, &identity, &remove_args) {
             Ok(output) if output.status.success() => {}
             _ => {
                 return finish_error(
@@ -1286,7 +1288,7 @@ fn run_native(request: &Request, entry: &Value) -> Outcome {
         };
     }
     let add_args = native_add_args(request.client, entry);
-    match run_native_checked(&program, &identity, &add_args) {
+    match run_native_checked(request.client, &program, &identity, &add_args) {
         Ok(output) if output.status.success() => {
             match native_inspect(request.client, &program, &identity, entry) {
                 Ok(NativeState::Canonical(_)) => finish_setup_outcome(
@@ -1308,8 +1310,8 @@ fn run_native(request: &Request, entry: &Value) -> Outcome {
             }
         }
         _ => {
-            let class = if present {
-                failed_add_class(request.client, &program, &identity, entry, &inspected)
+            let class = if remove_first {
+                restore_claude_after_failed_add(&program, &identity, entry, &inspected)
             } else {
                 "native_add_failed"
             };
@@ -1319,11 +1321,20 @@ fn run_native(request: &Request, entry: &Value) -> Outcome {
 }
 
 fn run_native_checked(
+    client: Client,
     program: &Path,
     identity: &ExecutableIdentity,
     args: &[String],
 ) -> Result<BoundedOutput, String> {
     identity.verify(program)?;
+    if client == Client::Codex {
+        // A project overlay can prevent even `mcp list` from loading a missing user entry.
+        if std::env::var_os("CODEX_HOME").is_some_and(|path| Path::new(&path).is_relative()) {
+            return Err("config_directory_must_be_absolute".into());
+        }
+        let home = setup_home_dir().ok_or("home_directory_unavailable")?;
+        return run_bounded_at(program, args, Some(&home), PROCESS_TIMEOUT);
+    }
     run_bounded(program, args)
 }
 
@@ -1341,7 +1352,7 @@ fn native_inspect(
         Client::Codex => vec!["mcp".into(), "list".into(), "--json".into()],
         _ => return Err("invalid_native_client".into()),
     };
-    let output = run_native_checked(program, identity, &args)?;
+    let output = run_native_checked(client, program, identity, &args)?;
     match client {
         Client::Codex => codex_list_matches(&output, entry),
         Client::Claude => native_matches(client, &output, entry),
@@ -1656,18 +1667,21 @@ fn parse_codex_native_value(value: &Value) -> Result<ParsedNativeState, String> 
     })
 }
 
-// Setup removes the prior entry before it adds the new one. When that add fails,
-// it adds the removed entry back and confirms the result by inspecting again.
-fn failed_add_class(
-    client: Client,
+fn restore_claude_after_failed_add(
     program: &Path,
     identity: &ExecutableIdentity,
     entry: &Value,
     prior: &NativeState,
 ) -> &'static str {
-    let restored = restorable_entry(prior).is_some_and(|restore| {
-        run_native_checked(program, identity, &native_add_args(client, &restore))
-            .is_ok_and(|output| output.status.success())
+    let client = Client::Claude;
+    let restored = restorable_claude_entry(prior).is_some_and(|restore| {
+        run_native_checked(
+            client,
+            program,
+            identity,
+            &native_add_args(client, &restore),
+        )
+        .is_ok_and(|output| output.status.success())
             && native_inspect(client, program, identity, entry).is_ok_and(|state| state == *prior)
     });
     if restored {
@@ -1677,39 +1691,26 @@ fn failed_add_class(
     }
 }
 
-// Only an entry the add command can express is restorable: an enabled stdio
-// server with no settings beyond command, args and environment.
-fn restorable_entry(state: &NativeState) -> Option<Value> {
+fn restorable_claude_entry(state: &NativeState) -> Option<Value> {
     let (NativeState::Canonical(parsed)
     | NativeState::ProfileUpgrade(parsed)
     | NativeState::Customized(parsed)) = state
     else {
         return None;
     };
-    let (command, args, profile) = match parsed {
-        // ponytail: `claude mcp get` joins args with spaces, so an argument that
-        // contains a space comes back split. Read the user config file directly
-        // if such entries need an exact restore.
-        ParsedNativeState::Claude {
-            command_fields,
-            args_fields,
-            profile,
-        } => match (command_fields.as_slice(), args_fields.as_slice()) {
-            ([command], [args]) => (
-                command.clone(),
-                args.split_whitespace().map(str::to_string).collect(),
-                profile,
-            ),
-            _ => return None,
-        },
-        ParsedNativeState::Codex {
-            enabled: true,
-            command,
-            args,
-            profile,
-        } => (command.clone(), args.clone(), profile),
-        ParsedNativeState::Codex { .. } => return None,
+    let ParsedNativeState::Claude {
+        command_fields,
+        args_fields,
+        profile,
+    } = parsed
+    else {
+        return None;
     };
+    let ([command], [args]) = (command_fields.as_slice(), args_fields.as_slice()) else {
+        return None;
+    };
+    // `claude mcp get` joins arguments with spaces, so embedded spaces cannot be recovered.
+    let args: Vec<_> = args.split_whitespace().collect();
     (profile.customized == json!({}))
         .then(|| json!({"command": command, "args": args, "env": profile.environment}))
 }
@@ -2170,7 +2171,7 @@ fn error_hint(class: &str) -> Option<String> {
                 .to_string(),
         ),
         "native_add_failed_not_restored" => Some(
-            "The new MCP entry could not be added and the previous mmcg entry could not be put back, so the client may have no mmcg entry or a different one. Run `claude mcp get mmcg` or `codex mcp list --json` to see it, then rerun setup, or add the entry with the client's `mcp add` command."
+            "Claude Code could not add the new mmcg entry or restore the previous one. Run `claude mcp get mmcg` to check the saved entry before retrying setup."
                 .to_string(),
         ),
         "native_remove_not_confirmed" => Some(
@@ -4602,7 +4603,12 @@ esac
                 run_with_profile_client(&request, Path::new("/bin/mmcg"), Some(name)),
                 Outcome::RefusedOverwrite
             );
-            assert_eq!(fs::read_to_string(mutations).unwrap(), "remove\nadd\n");
+            let expected = if client == Client::Codex {
+                "add\n"
+            } else {
+                "remove\nadd\n"
+            };
+            assert_eq!(fs::read_to_string(mutations).unwrap(), expected, "{name}");
             assert_eq!(
                 run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
                 Outcome::RefusedOverwrite,
@@ -4864,7 +4870,50 @@ esac
 
     #[cfg(unix)]
     #[test]
-    fn a_failed_native_add_restores_the_replaced_registration() {
+    fn failed_codex_replacement_never_removes_or_replays_the_old_entry() {
+        let _entry =
+            TestCanonicalEntryGuard::new(json!({"command": "/bin/mmcg", "args": ["serve"]}));
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        let project = temp.path().join("project");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&project).unwrap();
+        let _native = TestNativeBinGuard::new(bin.clone());
+        let script = r#"#!/bin/sh
+case "$2" in
+  list)
+    printf '[{"name":"mmcg","enabled":true,"transport":{"type":"stdio","command":"/bin/old","args":["serve"]}}]\n'
+    ;;
+  add|remove)
+    printf '%s\n' "$2" >> "$0.mutations"
+    [ "$2" = remove ]
+    ;;
+  *) exit 2;;
+esac
+"#;
+        crate::test_executable::write_executable(bin.join("codex"), script);
+        let request = Request {
+            client: Client::Codex,
+            scope: Scope::User,
+            root: project,
+            config: None,
+            write: true,
+            remove: false,
+            force: true,
+        };
+        assert_eq!(
+            run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+            Outcome::Error
+        );
+        assert_eq!(
+            fs::read_to_string(bin.join("codex.mutations")).unwrap(),
+            "add\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_claude_add_restores_the_replaced_registration() {
         let _entry = TestCanonicalEntryGuard::new(json!({
             "command": "/bin/mmcg", "args": ["serve"],
         }));
@@ -4883,10 +4932,6 @@ case "$2" in
     [ "$state" != removed ] || exit 1
     printf '  Scope: User config\n  Type: stdio\n  Command: /bin/old\n  Args: serve --verbose\n'
     ;;
-  list)
-    if [ "$state" = removed ]; then printf '[]\n'; exit 0; fi
-    printf '[{"name":"mmcg","enabled":true,"transport":{"type":"stdio","command":"/bin/old","args":["serve","--verbose"],"env":null,"env_vars":[],"cwd":null}}]\n'
-    ;;
   remove) printf 'removed\n' > "$0.state" ;;
   add)
     printf '%s\n' "$@" > "$0.argv"
@@ -4902,49 +4947,44 @@ case "$2" in
 esac
 "#;
         let entry = json!({"command": "/bin/mmcg", "args": ["serve"]});
-        for client in [Client::Claude, Client::Codex] {
-            let name = client_label(client);
-            let program = bin.join(name);
-            crate::test_executable::write_executable(&program, script);
-            let identity = ExecutableIdentity::capture(&program).unwrap();
-            let state = bin.join(format!("{name}.state"));
-            let request = Request {
-                client,
-                scope: Scope::User,
-                root: request_root.clone(),
-                config: None,
-                write: true,
-                remove: false,
-                force: true,
-            };
-            let failed_add = || {
-                let _ = fs::remove_file(&state);
-                let prior = native_inspect(client, &program, &identity, &entry).unwrap();
-                run_native_checked(&program, &identity, &native_remove_args(client)).unwrap();
-                failed_add_class(client, &program, &identity, &entry, &prior)
-            };
+        let client = Client::Claude;
+        let program = bin.join("claude");
+        crate::test_executable::write_executable(&program, script);
+        let identity = ExecutableIdentity::capture(&program).unwrap();
+        let state = bin.join("claude.state");
+        let request = Request {
+            client,
+            scope: Scope::User,
+            root: request_root.clone(),
+            config: None,
+            write: true,
+            remove: false,
+            force: true,
+        };
+        let failed_add = || {
+            let _ = fs::remove_file(&state);
+            let prior = native_inspect(client, &program, &identity, &entry).unwrap();
+            run_native_checked(client, &program, &identity, &native_remove_args(client)).unwrap();
+            restore_claude_after_failed_add(&program, &identity, &entry, &prior)
+        };
 
-            assert_eq!(
-                run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
-                Outcome::Error
-            );
-            assert_eq!(fs::read_to_string(&state).unwrap(), "old\n", "{name}");
-            let argv = fs::read_to_string(bin.join(format!("{name}.argv"))).unwrap();
-            assert!(
-                argv.ends_with("--\n/bin/old\nserve\n--verbose\n"),
-                "{name}: {argv}"
-            );
-            assert_eq!(failed_add(), "native_add_failed_restored", "{name}");
+        assert_eq!(
+            run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+            Outcome::Error
+        );
+        assert_eq!(fs::read_to_string(&state).unwrap(), "old\n");
+        let argv = fs::read_to_string(bin.join("claude.argv")).unwrap();
+        assert!(argv.ends_with("--\n/bin/old\nserve\n--verbose\n"), "{argv}");
+        assert_eq!(failed_add(), "native_add_failed_restored");
 
-            fs::write(bin.join(format!("{name}.restore-fails")), b"").unwrap();
-            fs::remove_file(&state).unwrap();
-            assert_eq!(
-                run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
-                Outcome::Error
-            );
-            assert_eq!(fs::read_to_string(&state).unwrap(), "removed\n", "{name}");
-            assert_eq!(failed_add(), "native_add_failed_not_restored", "{name}");
-        }
+        fs::write(bin.join("claude.restore-fails"), b"").unwrap();
+        fs::remove_file(&state).unwrap();
+        assert_eq!(
+            run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
+            Outcome::Error
+        );
+        assert_eq!(fs::read_to_string(&state).unwrap(), "removed\n");
+        assert_eq!(failed_add(), "native_add_failed_not_restored");
         fs::remove_dir_all(root).ok();
         fs::remove_dir_all(request_root).ok();
     }
@@ -4952,19 +4992,38 @@ esac
     #[cfg(unix)]
     #[test]
     fn native_writes_require_observed_postconditions() {
-        let root = tmp("native-postcondition");
+        let _entry =
+            TestCanonicalEntryGuard::new(json!({"command": "/bin/mmcg", "args": ["serve"]}));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = root.join("project");
+        fs::create_dir(&project).unwrap();
+        let _home = TestHomeDirGuard::new(root.to_path_buf());
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let executable = bin.join("codex");
         crate::test_executable::write_executable(
             &executable,
-            "#!/bin/sh\nSTATE_FILE=\"$0.state\"\nif [ \"$2\" = \"list\" ]; then [ -f \"$STATE_FILE\" ] || { printf '%s\\n' '[]'; exit 0; }; printf '%s\\n' '[{\"name\":\"mmcg\",\"enabled\":true,\"transport\":{\"type\":\"stdio\",\"command\":\"/bin/mmcg\",\"args\":[\"serve\"]}}]'; exit 0; fi\nif [ \"$2\" = \"add\" ] || [ \"$2\" = \"remove\" ]; then exit 0; fi\nexit 1\n",
+            r#"#!/bin/sh
+[ "$PWD" -ef "${0%/bin/codex}" ] || exit 1
+case "$2" in
+  list)
+    if [ -f "$0.state" ]; then
+      printf '[{"name":"mmcg","enabled":true,"transport":{"type":"stdio","command":"/bin/mmcg","args":["serve"]}}]\n'
+    else
+      printf '[]\n'
+    fi
+    ;;
+  add|remove) printf '%s\n' "$2" >> "$0.mutations" ;;
+  *) exit 2;;
+esac
+"#,
         );
         let _native_bin = TestNativeBinGuard::new(bin);
         let mut request = Request {
             client: Client::Codex,
             scope: Scope::User,
-            root: root.clone(),
+            root: project,
             config: None,
             write: true,
             remove: false,
@@ -4982,7 +5041,10 @@ esac
             run_with_profile_client(&request, Path::new("/bin/mmcg"), None),
             Outcome::Error
         );
-        fs::remove_dir_all(root).ok();
+        assert_eq!(
+            fs::read_to_string(executable.with_extension("mutations")).unwrap(),
+            "add\nremove\n"
+        );
     }
 
     #[test]
@@ -5060,8 +5122,13 @@ esac
             crate::test_executable::write_executable(&replacement, body);
             fs::rename(replacement, &script).unwrap();
             assert_eq!(
-                run_native_checked(&script, &identity, &[marker.to_string_lossy().into_owned()])
-                    .unwrap_err(),
+                run_native_checked(
+                    Client::Claude,
+                    &script,
+                    &identity,
+                    &[marker.to_string_lossy().into_owned()]
+                )
+                .unwrap_err(),
                 "native_executable_changed"
             );
             assert!(!marker.exists());

@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `full` profile now also installs `mastermind-lab-ledger` and `mastermind-lab-rescore`. `core`, `frontend` and `security` are unchanged.
 
+### Fixed
+
+- `mastermind setup codex` now replaces the user registration for `mmcg` in place. Previously a failed update could leave it missing and cause Codex to report `invalid transport` in projects with tool rules for `mmcg`. Run `mastermind setup codex --scope user --profile-client codex --write` to restore a missing entry.
+- When you launch the npm CLI through a mise Node major version path such as `node/24/bin/node`, setup keeps that path if it points to the running Node binary. The MCP registration then survives a Node patch update and removal of the old patch.
+
 ## [5.2.0] - 2026-12-14
 
 ### Added

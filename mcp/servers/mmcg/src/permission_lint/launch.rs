@@ -2189,10 +2189,9 @@ pub(crate) struct Installs {
     pub(crate) programs: Vec<std::path::PathBuf>,
     /// `bin/mastermind.js` of the npm package that started doctor.
     pub(crate) scripts: Vec<std::path::PathBuf>,
-    /// The node that started doctor through npm (`MASTERMIND_NODE`, which
-    /// the npm launcher sets to its `process.execPath`), the node of the
-    /// global npm prefix doctor's own binary is installed under, and the
-    /// system nodes in [`SYSTEM_NODES`].
+    /// Canonical paths of the Node executable that started doctor through npm,
+    /// the Node executable in the global npm prefix and the system nodes in
+    /// [`SYSTEM_NODES`].
     pub(crate) nodes: Vec<std::path::PathBuf>,
 }
 

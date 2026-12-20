@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { resolveBinary, runBinary } from "./resolve.js";
+import { registrationNode, resolveBinary, runBinary } from "./resolve.js";
 import { printHelp } from "./help.js";
 
 if (printHelp(process.argv.slice(2))) process.exit(0);
@@ -115,7 +115,7 @@ const env = {
   MASTERMIND_SHARE_DIR: path.join(pkgRoot, "share"),
   MASTERMIND_INSTALLER_JS: path.join(pkgRoot, "bin", "install.js"),
   MASTERMIND_LAUNCHER_JS: path.join(pkgRoot, "bin", "mastermind.js"),
-  MASTERMIND_NODE: process.execPath,
+  MASTERMIND_NODE: registrationNode(process.execPath, process.argv0),
 };
 
 runBinary(bin, process.argv.slice(2), env);

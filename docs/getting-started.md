@@ -91,17 +91,33 @@ version.
 
 ## Register MCP without init
 
-`setup` previews the change, and `--write` applies it. It keeps unrelated
-entries. A customized entry needs `--force` with `--write`, which saves a
-backup under `~/.mastermind/setup-backups/`. To remove a registration, run the
-same command with `--remove`.
+`setup` previews the change. Use `--write` to apply it or `--remove --write`
+to remove the registration. Both keep unrelated entries. Replacing a
+customized entry also requires `--force`. Save any custom settings you need
+before replacing it. Mastermind backs up files it edits directly under
+`~/.mastermind/setup-backups/`. The Codex and Claude Code CLIs manage their
+own user registrations.
 
 | Client | Command | Where it goes |
 |---|---|---|
 | Claude Code, user scope (default) | `mastermind setup claude --scope user` | Native `claude mcp` registration |
 | Claude Code, project scope | `mastermind setup claude --scope project --root .` | The repository's `.mcp.json` |
-| Codex, user scope only | `mastermind setup codex --scope user` | `codex mcp`, then a check of the enabled `mmcg` entry. `doctor` reads it from `[mcp_servers.mmcg]` in `~/.codex/config.toml` |
+| Codex, user scope only | `mastermind setup codex --scope user` | `codex mcp add` creates or replaces `[mcp_servers.mmcg]` in `~/.codex/config.toml` by default. Setup checks that the saved entry is enabled. |
 | Cursor, Continue, any JSON client | See [other MCP clients](integrations/generic-mcp.md) | |
+
+If Codex reports `invalid transport` for `mcp_servers.mmcg`, a project may
+have tool rules for a missing user registration. Run
+`mastermind setup codex --scope user --profile-client codex` to preview the
+repair, then repeat with `--write`. Setup runs the Codex commands from your
+home directory so project rules cannot block the repair. If you set
+`CODEX_HOME`, use an absolute path. Check the effective entry inside the
+project with `codex mcp get mmcg`.
+
+If you use mise, start the npm launcher through the Node major version path,
+for example `~/.local/share/mise/installs/node/24/bin/node`. When this path resolves to the running
+Node binary in the matching version directory, setup keeps it in the MCP
+entry. The entry then follows patch updates. The npm package itself must
+also stay at the registered path.
 
 Capture hooks and workflow skills have their own commands:
 `mastermind miner hooks setup --client claude --project-root . --write` and,
@@ -187,9 +203,9 @@ mastermind setup codex --scope user --write
 For Claude project scope, use `--scope project --root .`. The preview shows the
 command and arguments setup will write. If setup reports a customized entry,
 compare it with your saved configuration before adding `--write --force`.
-That option replaces the `mmcg` entry and saves a backup under
-`~/.mastermind/setup-backups/`. Keep custom arguments or environment settings
-unless you choose to replace them. Setup leaves other servers unchanged.
+That option replaces the `mmcg` entry, including custom arguments and
+environment settings. For Codex, use setup directly. Removing the old entry
+first can break projects that have tool rules for `mmcg`.
 Restart the client and run `mastermind doctor` to check the registration and MCP
 handshake. Later updates preserve sessions started through the package launcher.
 

@@ -5,8 +5,34 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { registrationNode } from "../bin/resolve.js";
 
 const SOURCE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+test("MCP keeps a Node major alias only when it started this version", {
+  skip: process.platform === "win32" && "Unix Node install layout",
+}, (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "mastermind-node-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const version = process.versions.node;
+  const major = version.split(".")[0];
+  const binary = path.join(root, version, "bin", "node");
+  fs.mkdirSync(path.dirname(binary), { recursive: true });
+  fs.writeFileSync(binary, "");
+  const link = path.join(root, major);
+  const alias = path.join(link, "bin", "node");
+  fs.symlinkSync(version, link);
+  assert.equal(registrationNode(binary, alias), alias);
+  assert.equal(registrationNode(binary, binary), binary);
+  const other = path.join(root, "unrelated");
+  fs.symlinkSync(version, other);
+  assert.equal(registrationNode(binary, path.join(other, "bin", "node")), binary);
+  fs.unlinkSync(link);
+  assert.equal(registrationNode(binary, alias), binary);
+  fs.mkdirSync(path.join(link, "bin"), { recursive: true });
+  fs.writeFileSync(alias, "");
+  assert.equal(registrationNode(binary, alias), binary);
+});
 
 function updateFixture(t, mode) {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "mastermind-entry-"));
@@ -135,6 +161,7 @@ test("public update leaves npx and unowned node_modules installations manual", (
 test("native routing receives the canonical launcher and project installation hints", (t) => {
   const f = updateFixture(t, "project");
   fs.writeFileSync(path.join(f.packageRoot, "bin", "resolve.js"), `
+export { registrationNode } from ${JSON.stringify(new URL("../bin/resolve.js", import.meta.url).href)};
 export function resolveBinary() { return "synthetic-native"; }
 export function runBinary(binary, args, env) {
   console.log(JSON.stringify({ binary, args, hints: Object.fromEntries([

@@ -64,8 +64,8 @@ The first Windows upgrade may need old MCP sessions stopped once because older
 launchers run the executable inside `node_modules`. Existing direct-native MCP
 registrations need migration too. Preview the appropriate `mastermind setup`
 command, then apply it with `--write`. If setup reports a customized entry,
-review it before using `--write --force`, which saves a backup and replaces the
-`mmcg` entry. See [update and migration steps](https://github.com/xcrft/mastermind/blob/main/docs/getting-started.md#native-processes-during-an-update).
+save any custom settings you need before using `--write --force` to replace
+the `mmcg` entry. See [update and migration steps](https://github.com/xcrft/mastermind/blob/main/docs/getting-started.md#native-processes-during-an-update).
 
 ## Documentation
 

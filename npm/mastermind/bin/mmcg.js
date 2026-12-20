@@ -9,10 +9,10 @@
 
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { resolveBinary, runBinary } from "./resolve.js";
+import { registrationNode, resolveBinary, runBinary } from "./resolve.js";
 
 runBinary(resolveBinary(), process.argv.slice(2), {
   ...process.env,
   MASTERMIND_LAUNCHER_JS: fileURLToPath(new URL("./mastermind.js", import.meta.url)),
-  MASTERMIND_NODE: process.execPath,
+  MASTERMIND_NODE: registrationNode(process.execPath, process.argv0),
 });

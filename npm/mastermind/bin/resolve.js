@@ -6,6 +6,21 @@ import process from "node:process";
 
 const require = createRequire(import.meta.url);
 
+export function registrationNode(execPath, argv0) {
+  // mise resolves node/24 to a patch directory that can disappear on upgrade.
+  const versionDir = path.dirname(path.dirname(execPath));
+  if (path.basename(versionDir) !== process.versions.node) return execPath;
+  const major = process.versions.node.split(".")[0];
+  const alias = path.join(path.dirname(versionDir), major, "bin", "node");
+  if (argv0 !== alias) return execPath;
+  try {
+    return fs.realpathSync.native(alias) === execPath ? alias : execPath;
+  } catch (error) {
+    if (error.code === "ENOENT") return execPath;
+    throw error;
+  }
+}
+
 // Prefer a failed musl package lookup to silently selecting an incompatible binary.
 function detectLibc() {
   if (process.platform !== "linux") return null;

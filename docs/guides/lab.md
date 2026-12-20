@@ -49,8 +49,10 @@ with the helper, then fill it in.
 | `## Decision` | Result and Decision, one `- Key: value` line each |
 | `## Independent check` | Reviewer, Recomputed and Discrepancies, filled by the re-score |
 
-Other headings are free text. The [card template](../../skills/workflow/mastermind-lab-ledger/references/question-card.md)
-holds the exact layout.
+Plan, Attempts, Decision and Independent check must each appear once. Run and
+other headings are optional free text. Give each named field a single
+`- Key: value` line in its section, as in the
+[card template](../../skills/workflow/mastermind-lab-ledger/references/question-card.md).
 
 | Header key | Allowed values |
 |---|---|
@@ -128,7 +130,7 @@ the last attempt cut to 80 characters.
 |---|---|---|
 | `card_unreadable` | The card is a symbolic link, cannot be read, is not UTF-8 or exceeds 1 MiB before or after adding the digest | Use a regular UTF-8 file and keep large logs in separate artifacts |
 | `header_invalid` | The header is malformed, has an unknown or repeated key, a missing key, or an invalid value, or `id` differs from the file name prefix | Correct the header |
-| `section_invalid` | A required section is missing or appears more than once | Restore the section |
+| `section_invalid` | A required section is missing or repeated, or a named field occurs twice in its section | Restore the section and remove ambiguous entries |
 | `id_duplicate` | A directory scan, `check` without a named card or `status`, found two cards with the same number. Each of them reports it and names the other file | Rename one card to the next free number and its `id` |
 | `plan_incomplete` | A Plan key has no value. `freeze` refuses it, and `check` reports it on a card that carries a digest | Fill every Plan key. A frozen card with an unfilled key needs a new card |
 | `plan_not_frozen` | An attempt exists but the plan has no digest | Open a new card, freeze it, then run |

@@ -53,7 +53,12 @@ PLAN_KEYS = (
     "Useful effect",
     "Stop rules",
 )
-REQUIRED_SECTIONS = ("Plan", "Attempts", "Decision", "Independent check")
+REQUIRED_SECTIONS = {
+    "Plan": PLAN_KEYS,
+    "Attempts": (),
+    "Decision": ("Result", "Decision"),
+    "Independent check": ("Reviewer", "Recomputed", "Discrepancies"),
+}
 OUTCOMES = ("running", "measured", "failed")
 ATTEMPT_COLUMNS = 5
 STAGES = ("draft", "frozen", "measured", "decided", "abandoned")
@@ -82,6 +87,7 @@ class Card(NamedTuple):
     header: Dict[str, str]
     header_index: Dict[str, int]
     sections: Dict[str, List[str]]
+    fields: Dict[str, str]
     attempts: List[List[str]]
 
     @property
@@ -92,14 +98,6 @@ class Card(NamedTuple):
     def digest(self) -> str:
         return self.header[DIGEST_KEY]
 
-    @property
-    def decision(self) -> Dict[str, str]:
-        return bullets(self.sections["Decision"])
-
-    @property
-    def independent_check(self) -> Dict[str, str]:
-        return bullets(self.sections["Independent check"])
-
 
 def split_lines(text: str) -> List[str]:
     """Split on CRLF, LF and CR, keeping each line ending."""
@@ -108,16 +106,6 @@ def split_lines(text: str) -> List[str]:
 
 def content(line: str) -> str:
     return line.rstrip("\r\n")
-
-
-def bullets(body: List[str]) -> Dict[str, str]:
-    """Map each `- Key: value` line to its trimmed value. The first occurrence of a key wins."""
-    found: Dict[str, str] = {}
-    for line in body:
-        match = BULLET.match(line.rstrip())
-        if match:
-            found.setdefault(match.group(1).strip(), match.group(2).strip())
-    return found
 
 
 def plan_digest(body: List[str]) -> str:
@@ -203,13 +191,23 @@ def parse_sections(lines: List[str], start: int) -> Dict[str, List[List[str]]]:
     return sections
 
 
-def section_problems(sections: Dict[str, List[List[str]]]) -> List[str]:
+def section_fields(sections: Dict[str, List[List[str]]]) -> Tuple[Dict[str, str], List[str]]:
+    fields: Dict[str, str] = {}
     problems = []
-    for name in REQUIRED_SECTIONS:
-        count = len(sections.get(name, []))
-        if count != 1:
-            problems.append(f"section `## {name}` must appear exactly once, found {count}")
-    return problems
+    for name, keys in REQUIRED_SECTIONS.items():
+        bodies = sections.get(name, [])
+        if len(bodies) != 1:
+            problems.append(f"section `## {name}` must appear exactly once, found {len(bodies)}")
+            continue
+        for line in bodies[0]:
+            match = BULLET.match(line)
+            if not match or match.group(1).strip() not in keys:
+                continue
+            key = match.group(1).strip()
+            if key in fields:
+                problems.append(f"field `{key}` is repeated in `## {name}`")
+            fields[key] = match.group(2).strip()
+    return fields, problems
 
 
 def attempt_rows(body: List[str]) -> List[List[str]]:
@@ -244,11 +242,12 @@ def parse_card(path: Path) -> Tuple[Optional[Card], List[Finding]]:
         problems = header_value_problems(header, file_match.group(1) if file_match else "")
     findings = [Finding(str(path), "header_invalid", problem) for problem in problems]
     grouped = parse_sections(lines, body_start)
-    findings += [Finding(str(path), "section_invalid", problem) for problem in section_problems(grouped)]
+    fields, problems = section_fields(grouped)
+    findings += [Finding(str(path), "section_invalid", problem) for problem in problems]
     if findings:
         return None, findings
     sections = {name: bodies[0] for name, bodies in grouped.items()}
-    return Card(path, lines, header, index, sections, attempt_rows(sections["Attempts"])), []
+    return Card(path, lines, header, index, sections, fields, attempt_rows(sections["Attempts"])), []
 
 
 def is_utc(value: str) -> bool:
@@ -260,10 +259,6 @@ def is_utc(value: str) -> bool:
     except ValueError:
         return False
     return True
-
-
-def has_filled(values: Dict[str, str], key: str) -> bool:
-    return bool(values.get(key))
 
 
 def is_measured(cells: List[str]) -> bool:
@@ -282,7 +277,7 @@ def stage_of(card: Card) -> str:
     """A filled Decision decides first: `decided`, or `abandoned` while the verdict is `unmeasured`.
     Otherwise no digest is `draft`, a measured row is `measured`, and the rest is `frozen`.
     """
-    if has_filled(card.decision, "Decision"):
+    if card.fields.get("Decision"):
         return "decided" if card.header["verdict"] != "unmeasured" else "abandoned"
     if not card.digest:
         return "draft"
@@ -310,8 +305,7 @@ def row_problems(position: int, cells: List[str], is_last: bool) -> List[str]:
 
 
 def plan_incomplete(card: Card) -> List[Finding]:
-    plan = bullets(card.sections["Plan"])
-    missing = [key for key in PLAN_KEYS if not plan.get(key)]
+    missing = [key for key in PLAN_KEYS if not card.fields.get(key)]
     if not missing:
         return []
     return [Finding(card.name, "plan_incomplete", "the Plan has no value for " + ", ".join(missing))]
@@ -349,7 +343,7 @@ def attempt_invalid(card: Card) -> List[Finding]:
 
 def attempt_still_running(card: Card) -> List[Finding]:
     running = bool(card.attempts) and card.attempts[-1][2:3] == ["running"]
-    closed = card.header["verdict"] != "unmeasured" or has_filled(card.decision, "Decision")
+    closed = card.header["verdict"] != "unmeasured" or card.fields.get("Decision")
     if running and closed:
         return [Finding(card.name, "attempt_still_running", "the last attempt is running but the card has a verdict or a decision")]
     return []
@@ -362,7 +356,7 @@ def verdict_without_measurement(card: Card) -> List[Finding]:
 
 
 def result_missing(card: Card) -> List[Finding]:
-    if card.header["verdict"] == "unmeasured" or has_filled(card.decision, "Result"):
+    if card.header["verdict"] == "unmeasured" or card.fields.get("Result"):
         return []
     return [Finding(card.name, "result_missing", f"verdict `{card.header['verdict']}` needs a filled Result")]
 
@@ -390,8 +384,7 @@ def review_not_passed(card: Card) -> List[Finding]:
 def review_record_missing(card: Card) -> List[Finding]:
     if card.header["review"] == "none":
         return []
-    record = card.independent_check
-    missing = [key for key in ("Reviewer", "Recomputed") if not record.get(key)]
+    missing = [key for key in ("Reviewer", "Recomputed") if not card.fields.get(key)]
     if not missing:
         return []
     return [Finding(card.name, "review_record_missing", "Independent check has no value for " + ", ".join(missing))]

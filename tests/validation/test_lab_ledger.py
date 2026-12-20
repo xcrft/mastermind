@@ -391,6 +391,19 @@ class FindingCodeTests(LabTestCase):
         text = card_text().replace("## Run", "## Notes\n\n## Run")
         self.assertEqual(self.codes(self.write("Q001-card.md", text)), [])
 
+    def test_conflicting_card_fields_do_not_silently_pick_the_first_value(self):
+        draft = card_text(frozen=False).replace("- Control:", "- Control: different\n- Control:")
+        path = self.write("Q001-card.md", draft)
+        self.assertEqual(invoke("freeze", str(path))[0], 1)
+        self.assertEqual(path.read_text(encoding="utf-8"), draft)
+        reviewed = card_text(verdict="refuted", result="loss", decision="stop", claim="promoted",
+                             review="match", reviewer="agent", recomputed="loss",
+                             rows=[row(1, "measured", "`scores`")])
+        for key in ("Result", "Recomputed"):
+            with self.subTest(key=key):
+                text = reviewed.replace(f"- {key}: loss", f"- {key}: loss\n- {key}: win")
+                self.assertEqual(self.codes(self.write("Q001-card.md", text)), ["section_invalid"])
+
     def test_plan_not_frozen_for_an_attempt_on_an_unfrozen_card(self):
         path = self.card(frozen=False, rows=[row(1, "failed", "boom")])
         self.assertEqual(self.codes(path), ["plan_not_frozen"])

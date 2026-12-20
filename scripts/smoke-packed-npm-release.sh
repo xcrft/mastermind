@@ -49,15 +49,6 @@ node -e 'const assert = require("node:assert/strict"); const d = require("./manu
 # Emulate a direct registry dependency without replacing the candidate bytes.
 npm pkg set "devDependencies.@xcraftmind/mastermind=$VERSION"
 ./node_modules/.bin/mastermind setup claude --scope project --root . --write
-node <<'NODE'
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const entry = JSON.parse(fs.readFileSync(".mcp.json", "utf8")).mcpServers.mmcg;
-assert.deepEqual(entry, {
-  command: process.execPath,
-  args: [fs.realpathSync("node_modules/@xcraftmind/mastermind/bin/mastermind.js"), "serve"],
-});
-NODE
 ./node_modules/.bin/mastermind update --dry-run --json >project-update.json
 node <<'NODE'
 const assert = require("node:assert/strict");
@@ -69,14 +60,18 @@ assert.ok(d.package.command.argv.includes("--save-dev"));
 NODE
 
 ./node_modules/.bin/mmcg setup claude --scope project --root "$SMOKE_ROOT/compat" --write
-node - "$SMOKE_ROOT/compat/.mcp.json" <<'NODE'
+node - .mcp.json "$SMOKE_ROOT/compat/.mcp.json" <<'NODE'
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
-const entry = JSON.parse(fs.readFileSync(process.argv[2], "utf8")).mcpServers.mmcg;
-assert.deepEqual(entry, {
-  command: process.execPath,
-  args: [fs.realpathSync("node_modules/@xcraftmind/mastermind/bin/mastermind.js"), "serve"],
-});
+const [major] = process.versions.node.split(".");
+const expanded = process.argv0.replace(`/${major}/bin/node`, `/${process.versions.node}/bin/node`);
+const command = expanded === process.execPath ? process.argv0 : process.execPath;
+const launcher = fs.realpathSync("node_modules/@xcraftmind/mastermind/bin/mastermind.js");
+for (const file of process.argv.slice(2)) {
+  const entry = JSON.parse(fs.readFileSync(file, "utf8")).mcpServers.mmcg;
+  assert.deepEqual(entry, { command, args: [launcher, "serve"] }, file);
+  assert.equal(fs.realpathSync.native(entry.command), process.execPath, file);
+}
 NODE
 
 printf 'pub fn release_smoke() {}\n' >src/lib.rs

@@ -525,6 +525,23 @@ class EvidenceTests(LabTestCase):
         inner.mkdir()
         self.assertEqual(self.codes(self.path, "--evidence", "--root", str(inner)), ["evidence_missing"])
 
+    def test_unresolvable_evidence_does_not_abort_or_hide_other_findings(self):
+        names = ["bad\0path", "x" * 5000, "missing"]
+        evidence = " ".join(f"`{name}`" for name in names)
+        path = self.card(2, rows=[row(1, "measured", evidence)])
+        code, out, _ = invoke("check", str(path), "--evidence", "--root", str(self.root), "--json")
+        self.assertEqual(code, 1)
+        self.assertEqual([f["code"] for f in json.loads(out)["findings"]], ["evidence_missing"] * len(names))
+
+    @unittest.skipUnless(os.name == "posix", "creating symlinks may require privileges on Windows")
+    def test_evidence_must_exist_before_and_after_resolving_links(self):
+        (self.dir / "loop").symlink_to("loop")
+        (self.dir / "outside").symlink_to(self.root)
+        (self.dir / "inside").symlink_to(self.path)
+        paths = "`loop` `outside` `inside` `missing/../inside` `inside/`"
+        path = self.card(2, rows=[row(1, "measured", paths)])
+        self.assertEqual(self.codes(path, "--evidence", "--root", str(self.dir)), ["evidence_missing"] * 4)
+
     def test_failed_rows_are_not_checked_for_evidence(self):
         path = self.card(2, rows=[row(1, "failed", "`gone.log` boom")])
         self.assertEqual(self.codes(path, "--evidence", "--root", str(self.root)), [])

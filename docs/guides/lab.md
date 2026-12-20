@@ -101,7 +101,7 @@ later and no package.
 | Option | Applies to | Meaning |
 |---|---|---|
 | `--dir` | all | Base directory for relative card paths. Without it, pass the path printed by `new`. Creation and directory scans default to `lab` |
-| `--evidence` | `check` | Requires every backticked path of a `measured` row to exist |
+| `--evidence` | `check` | Requires each backticked path on a `measured` row to exist and resolve inside `--root`, including through symbolic links |
 | `--root` | `check` | The directory evidence paths are relative to. Default the current directory |
 | `--json` | `check`, `status` | Structured output with `schema_version` 1 |
 

@@ -397,8 +397,13 @@ def review_record_missing(card: Card) -> List[Finding]:
 
 def exists_under(root: Path, name: str) -> bool:
     """Resolve symlinks and absolute names; true only when the target lies inside `root` and exists."""
-    target = (root / name).resolve()
-    return target.is_relative_to(root.resolve()) and target.exists()
+    target = os.path.join(root, name)
+    if not os.path.exists(target):
+        return False
+    try:
+        return Path(target).resolve(strict=True).is_relative_to(root.resolve(strict=True))
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def evidence_missing(card: Card, root: Path) -> List[Finding]:

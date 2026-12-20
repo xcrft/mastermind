@@ -126,8 +126,9 @@ owner's authorization.
 ## 9. Commands and limits
 
 Run the [helper](scripts/lab_ledger.py) with `python3`, or `python` or `py -3`
-on Windows. `--dir` names the card directory and defaults to `lab`. The card
-format is in the [card template](references/question-card.md).
+on Windows. Creation and scans default to `lab`. Pass the path printed by
+`new` to `freeze` and `check`, or use `--dir` with a relative file name.
+See the [card template](references/question-card.md).
 
 | Command | Does |
 |---|---|

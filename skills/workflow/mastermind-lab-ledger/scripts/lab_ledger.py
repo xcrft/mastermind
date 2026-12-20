@@ -540,7 +540,7 @@ def run_new(args: argparse.Namespace) -> int:
 
 
 def run_freeze(args: argparse.Namespace) -> int:
-    path = Path(args.card)
+    path = Path(args.dir) / args.card
     if not path.is_file():
         return usage_error(f"no such card: {path}")
     card, findings = parse_card(path)
@@ -559,10 +559,11 @@ def run_freeze(args: argparse.Namespace) -> int:
 def run_check(args: argparse.Namespace) -> int:
     root = Path(args.root) if args.evidence else None
     if args.card:
-        missing = [name for name in args.card if not Path(name).is_file()]
+        paths = [Path(args.dir) / name for name in args.card]
+        missing = [str(path) for path in paths if not path.is_file()]
         if missing:
             return usage_error(f"no such card: {', '.join(missing)}")
-        findings = [finding for name in args.card for finding in check_card(Path(name), root)[1]]
+        findings = [finding for path in paths for finding in check_card(path, root)[1]]
     else:
         directory = Path(args.dir)
         if not directory.is_dir():
@@ -650,7 +651,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def command(name: str, help_text: str) -> argparse.ArgumentParser:
         sub = commands.add_parser(name, help=help_text)
-        sub.add_argument("--dir", default=DEFAULT_DIR, help=f"card directory (default {DEFAULT_DIR})")
+        sub.add_argument("--dir", help=f"base for named cards (default .) or directory for new and scans (default {DEFAULT_DIR})")
         return sub
 
     new = command("new", "create the next card")
@@ -677,6 +678,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     try:
         args = build_parser().parse_args(argv)
+        if args.dir is None:
+            args.dir = "." if getattr(args, "card", None) else DEFAULT_DIR
     except SystemExit as stop:
         return stop.code if isinstance(stop.code, int) else 2
     try:

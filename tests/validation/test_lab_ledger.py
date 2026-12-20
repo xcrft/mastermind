@@ -1,6 +1,6 @@
 """Question card contracts for the lab ledger helper; stdlib only, no model calls."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 import hashlib
@@ -166,6 +166,19 @@ class NewCommandTests(LabTestCase):
 
 
 class FreezeTests(LabTestCase):
+    def test_explicit_directory_selects_the_named_card_for_freeze_and_check(self):
+        chosen = self.card(frozen=False)
+        other = self.root / chosen.name
+        other.write_text(card_text(frozen=False), encoding="utf-8")
+        before = other.read_bytes()
+        with chdir(self.root):
+            self.assertEqual(invoke("freeze", "--dir", "lab", chosen.name)[0], 0)
+            self.assertEqual(other.read_bytes(), before)
+            self.assertIn("Q001 frozen", invoke("status")[1])
+            other.write_text("invalid", encoding="utf-8")
+            self.assertEqual(invoke("check", "--dir", "lab", chosen.name)[0], 0)
+            self.assertEqual(invoke("check", "lab/" + chosen.name)[0], 0)
+
     def test_stores_the_digest_of_the_normalized_plan_and_nothing_else(self):
         text = card_text(frozen=False, plan={"Prediction": "a  ", "Control": "b\t"})
         path = self.write("Q001-card.md", text)

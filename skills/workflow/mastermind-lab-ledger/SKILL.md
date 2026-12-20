@@ -1,6 +1,6 @@
 ---
 name: mastermind-lab-ledger
-description: "Use when a question is settled by a measurement on data or a model run: an experiment, ablation or benchmark comparison. Not for repository facts (use mastermind-codegraph-research) or changes to shared code (use mastermind-task-planning). Freezes the plan, resumes after a crash, records a verdict."
+description: "Use when a question needs a measured answer from an experiment, ablation or benchmark comparison. Not for a fix, repair or changes to shared code (use mastermind-task-planning) or repository facts (use mastermind-codegraph-research). Freezes the plan before a run and resumes after a crash."
 metadata:
   version: 0.1.0
   authors: [mastermind]

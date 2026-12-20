@@ -43,10 +43,11 @@ minutes, mostly for the first index.
 
 Claude Code gets skills, named subagents and the workflow block in `CLAUDE.md`.
 Codex gets the same skills and the block in `AGENTS.md`, without subagent
-files. A fresh install uses the `core` skill profile, and
-`mastermind update --workflow-only --client claude --profile frontend` switches
-it to `frontend`, `security`, `lab` or `full`. The `lab` profile adds two skills for
-measured experiments, see the [lab guide](guides/lab.md).
+files. A fresh install uses the `core` skill profile. Run
+`mastermind update --workflow-only --client claude --profile frontend` to
+switch Claude Code to `frontend`. Substitute `codex` for the other client or
+choose `core`, `security`, `lab` or `full` as the profile. Both `lab` and
+`full` include the two [measured experiment skills](guides/lab.md).
 
 ## Choose mining and profile access
 

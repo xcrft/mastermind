@@ -30,7 +30,7 @@ flowchart LR
 | Direct | Small reversible changes | Run `mastermind impact --since main`, implement, run the checks the repository needs. No task state |
 | Verified | An explicit contract or delegated execution | The steps below |
 | Strict | High impact or a hard rollback | `mastermind new-spec "<title>" --mode strict`, then the steps below with alternatives, threat and failure cases, a rollback plan and an independent review. Auth, secrets, permissions, delegation and supply chain changes also get a security review |
-| Lab | A measured research question, with the opt-in `lab` profile | A question card and a helper instead of a task. There is no task state, see the [lab guide](guides/lab.md) |
+| Lab | A measured research question with the `lab` or `full` profile | Keep a question card with the [lab helper](guides/lab.md). There is no task state |
 
 ## Verified task
 

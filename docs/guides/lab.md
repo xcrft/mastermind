@@ -3,9 +3,9 @@
 With this guide you keep a measured research question on one Markdown card: the
 plan is frozen before the first measurement, a technical failure stays an
 attempt and never becomes a result, and a claim is promoted only after an
-independent re-score. The path has no task state. It uses no controller, no
-`mastermind` command for cards and no model call, only the skills and one Python
-helper.
+independent re-score. The Python helper makes no model calls and creates no
+task state. You run the helper directly. Your client supplies the agent for
+an independent review.
 
 ## Choose the path
 
@@ -30,10 +30,14 @@ The `full` profile installs them too. `core`, `frontend` and `security` never do
 mastermind update --workflow-only --client claude --profile lab
 ```
 
-Pass `--profile lab` to `install`, `update` and `list`, and to
-`doctor --workflow`. A profile applies to one client home, so the choice is per
-machine. The skill asks the owner once before it creates the first card in a
-repository that has no card directory and no instruction-file entry for this path.
+Use the npm package. For Codex, substitute `--client codex`. Restart the client
+after switching profiles. A profile replaces the previous selection for that
+client across repositories. Choose `full` to keep all optional skills or
+`core` to return to the default. Cards stay in your repository.
+
+`install`, `update`, `list` and `doctor --workflow` accept `--profile lab`.
+The skill asks the owner once before it creates the first card in a repository
+with no card directory and no instruction-file entry for this path.
 
 ## Cards
 
@@ -111,9 +115,9 @@ later and no package.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | `check` found nothing, `freeze` stored or confirmed the digest, or `status` ran, with or without findings |
-| 1 | `check` found a problem, or `freeze` refused |
-| 2 | Bad usage, a missing card or card directory, or a failed read or write |
+| 0 | `new` created a card, `check` found nothing, `freeze` stored or confirmed the digest, or `status` ran, with or without findings |
+| 1 | `check` found a problem or `freeze` refused, including an unreadable card |
+| 2 | Bad usage, a missing card or directory, or a failed command such as a write error |
 
 The Plan digest is the SHA-256 of the lines after `## Plan` up to the next `## `
 heading, with CRLF read as LF, trailing whitespace removed from every line,

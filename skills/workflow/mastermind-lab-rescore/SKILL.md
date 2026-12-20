@@ -1,6 +1,6 @@
 ---
 name: mastermind-lab-rescore
-description: "Use when a claimed experiment result must be checked independently before it is promoted, published or submitted. Not for planning or running the experiment (use mastermind-lab-ledger). Recomputes the result from saved predictions without retraining and reports match or mismatch."
+description: "Use when a fresh reviewer must check an experiment score from saved predictions before publication or submission. Not for planning or running the experiment (use mastermind-lab-ledger) or fixing code (use mastermind-task-planning). Recomputes the result independently without retraining."
 metadata:
   version: 0.1.0
   authors: [mastermind]

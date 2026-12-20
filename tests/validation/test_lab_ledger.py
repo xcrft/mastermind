@@ -418,6 +418,19 @@ class FindingCodeTests(LabTestCase):
         self.assertEqual(self.codes(stray), ["attempt_invalid"])
         self.assertEqual(lab.parse_card(stray)[0].attempts[1][2], "failed")
 
+    def test_optional_outer_pipes_cannot_hide_attempts_or_make_separators_attempts(self):
+        table = "# | UTC | Outcome | Evidence | Fix\n| :--- | --- | --- | --- | ---:"
+        failed = "1 | 2026-12-19T10:01Z | failed | disk full | retry"
+        path = self.card(frozen=False, rows=[failed])
+        self.assertEqual(self.codes(path), ["plan_not_frozen"])
+        self.assertEqual(invoke("freeze", str(path))[0], 1)
+        path = self.card(rows=[table, failed, "2 | 2026-12-19T10:04Z | running | out | run |"],
+                         decision="stop")
+        self.assertEqual(self.codes(path), ["attempt_still_running"])
+
+    def test_an_empty_table_row_is_not_a_separator(self):
+        self.assertIn("attempt_invalid", self.codes(self.card(rows=["| | | | | |"])))
+
     def test_an_escaped_pipe_stays_inside_its_cell(self):
         command = "rerun `python run.py \\| tee log`"
         with_pipe = row(1, "failed", "boom").replace("| resume |", f"| {command} |")

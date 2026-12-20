@@ -33,7 +33,7 @@ BACKTICKED = re.compile(r"`([^`]+)`")
 UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z\Z")
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 CARD_ID = re.compile(r"Q\d{3,}\Z")
-SEPARATOR = re.compile(r"\|[\s:|-]+\|\Z")
+SEPARATOR_CELL = re.compile(r":?-+:?")
 CELL_SEPARATOR = re.compile(r"(?<!\\)\|")
 HEADER_CELL = "#"
 
@@ -215,16 +215,17 @@ def attempt_rows(body: List[str]) -> List[List[str]]:
     rows = []
     for line in body:
         text = line.strip()
-        if text.startswith("|") and not SEPARATOR.match(text):
-            cells = split_cells(text)
-            if cells[0] != HEADER_CELL:
-                rows.append(cells)
+        if not CELL_SEPARATOR.search(text):
+            continue
+        cells = split_cells(text)
+        if cells[0] != HEADER_CELL and not all(SEPARATOR_CELL.fullmatch(cell) for cell in cells):
+            rows.append(cells)
     return rows
 
 
 def split_cells(line: str) -> List[str]:
     """Split a table line on pipes that no backslash escapes; `\\|` becomes a literal pipe."""
-    inner = line[1:]
+    inner = line.removeprefix("|")
     if inner.endswith("|") and not inner.endswith("\\|"):
         inner = inner[:-1]
     return [cell.strip().replace("\\|", "|") for cell in CELL_SEPARATOR.split(inner)]

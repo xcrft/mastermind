@@ -62,7 +62,7 @@ holds the exact layout.
 | Attempt column | Rule |
 |---|---|
 | Table lines | A line whose first cell is `#` is the header. Every other table line that is not a separator is an attempt row, so a table without its header loses no row. A line with the wrong number of cells is an invalid row and does not shift the numbering of the others |
-| A pipe in a cell | Written `\|`. It stays inside its cell. A line without its closing pipe reads the same |
+| Pipes | The opening and closing pipes are optional. Write a pipe inside a cell as `\|` |
 | `#` | Counts 1, 2, 3 without gaps |
 | `UTC` | `YYYY-MM-DDTHH:MMZ`, seconds optional |
 | `Outcome` | `running` only on the last row, `measured`, or `failed` |

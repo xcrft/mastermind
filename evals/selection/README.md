@@ -65,7 +65,7 @@ to the wrong skill, a prompt pasted from another case and gibberish.
 It cannot catch:
 
 - a wrong label on a case with a `lexical_exception`. The exception is a
-  claim a reviewer has to read. 25 of the 91 cases have one, mostly
+  claim a reviewer has to read. 27 of the 102 cases have one, mostly
   paraphrases and the meaning-based cases that make the corpus worth having
 - a wrong label whose prompt happens to share more rare words with the wrong
   skill than with the rejected ones

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Mastermind Lab Ledger"
+  short_description: "Freeze a plan and log attempts for a measured question"
+  default_prompt: "Use $mastermind-lab-ledger to keep a question card for this measured experiment."

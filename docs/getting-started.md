@@ -43,9 +43,11 @@ minutes, mostly for the first index.
 
 Claude Code gets skills, named subagents and the workflow block in `CLAUDE.md`.
 Codex gets the same skills and the block in `AGENTS.md`, without subagent
-files. A fresh install uses the `core` skill profile, and
-`mastermind update --workflow-only --client claude --profile frontend` switches
-it to `frontend`, `security` or `full`.
+files. A fresh install uses the `core` skill profile. Run
+`mastermind update --workflow-only --client claude --profile frontend` to
+switch Claude Code to `frontend`. Substitute `codex` for the other client or
+choose `core`, `security`, `lab` or `full` as the profile. Both `lab` and
+`full` include the two [measured experiment skills](guides/lab.md).
 
 ## Choose mining and profile access
 
@@ -120,7 +122,7 @@ project to replace them, and the same with `--client codex`.
 | `--dry-run --json` | Local read-only plan, with no network calls and no install |
 | `--workflow-only` | Refreshes workflows from the current package. Run it once if you upgraded with npm directly |
 | `--client claude`, `codex` or `all` | Picks the clients. By default the installed ownership manifests decide |
-| `--profile core`, `frontend`, `security` or `full` | Changes the workflow profile. By default each installed profile stays |
+| `--profile core`, `frontend`, `security`, `lab` or `full` | Changes the workflow profile. By default each installed profile stays |
 | A workflow entry you edited, linked or that Mastermind didn't install | Never overwritten. The update stops before any write, lists every such entry with its kind and path, and prints one `Next:` step |
 | `--move-aside` | Moves each listed entry to `<client root>/.mastermind-preserved/<time>/<kind>/<name>`, where `<kind>` is `edited`, `linked`, `unowned` or `unsupported_entry`, then installs the bundled copies |
 | npx, manual or unknown install | Returns `manual_required` with the steps to do by hand |

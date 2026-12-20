@@ -104,7 +104,7 @@ test -f "$MASTERMIND_WORKFLOW_HOME/.claude/agents/mastermind-auditor.md"
 test -f "$MASTERMIND_WORKFLOW_HOME/.codex/skills/mastermind-project-map/SKILL.md"
 test ! -d "$MASTERMIND_WORKFLOW_HOME/.codex/agents"
 cp .mcp.json "$MASTERMIND_WORKFLOW_HOME/.mcp.json"
-for PROFILE in core frontend security full; do
+for PROFILE in core frontend security lab full; do
     ./node_modules/.bin/mastermind update --workflow-only --client all --profile "$PROFILE"
     for CLIENT_ROOT in .claude .codex; do
         ./node_modules/.bin/mastermind workflow audit --root "$MASTERMIND_WORKFLOW_HOME/$CLIENT_ROOT" --json >workflow-audit.json
@@ -118,4 +118,4 @@ assert.deepEqual(d.diagnostics.filter(item => item.severity === "error"), []);
 NODE
     done
 done
-echo "Packed npm smoke passed for $VARIANT ($VERSION): setup, index, update scope, and four workflow profiles"
+echo "Packed npm smoke passed for $VARIANT ($VERSION): setup, index, update scope, and five workflow profiles"

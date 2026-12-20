@@ -96,6 +96,16 @@ that matches the work. Claude Code-specific roles are listed in
 |---|---|
 | [`mastermind-prompt-refiner`](prompt-engineering/mastermind-prompt-refiner/SKILL.md) | Rewrites prompts or handoffs while preserving the original request. |
 
+## Run a measured experiment
+
+These skills install with the opt-in `lab` profile and with `full`. The
+[lab guide](../docs/guides/lab.md) covers when to use them.
+
+| Skill | Description |
+|---|---|
+| [`mastermind-lab-ledger`](workflow/mastermind-lab-ledger/SKILL.md) | Keeps one question card per measured question: a frozen plan, logged attempts and a verdict. |
+| [`mastermind-lab-rescore`](workflow/mastermind-lab-rescore/SKILL.md) | Recomputes a promoted result from saved predictions and records match or mismatch. |
+
 ## Write or change a skill
 
 A host loads only the name and description of every installed skill, so the

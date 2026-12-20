@@ -61,11 +61,18 @@ const SECURITY_SKILLS = [
   "mastermind-security-research",
 ].sort();
 
-export const PROFILE_NAMES = Object.freeze(["core", "frontend", "security", "full"]);
+const LAB_SKILLS = [
+  ...CORE_SKILLS,
+  "mastermind-lab-ledger",
+  "mastermind-lab-rescore",
+].sort();
+
+export const PROFILE_NAMES = Object.freeze(["core", "frontend", "security", "lab", "full"]);
 export const PROFILE_SKILLS = Object.freeze({
   core: Object.freeze(CORE_SKILLS),
   frontend: Object.freeze(FRONTEND_SKILLS),
   security: Object.freeze(SECURITY_SKILLS),
+  lab: Object.freeze(LAB_SKILLS),
 });
 
 const tty = process.stdout.isTTY && !process.env.NO_COLOR;

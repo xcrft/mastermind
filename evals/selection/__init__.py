@@ -77,6 +77,10 @@ ADJACENT_PAIRS = frozenset(
         ("design-intake", "product-intake"),
         ("architecture-review", "runtime-research"),
         ("task-executor", "structured-report-contract"),
+        ("lab-ledger", "task-planning"),
+        ("lab-ledger", "investigation-ledger"),
+        ("lab-ledger", "codegraph-research"),
+        ("lab-rescore", "lab-ledger"),
     )
 )
 

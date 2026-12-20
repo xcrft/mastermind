@@ -1,0 +1,4 @@
+interface:
+  display_name: "Mastermind Lab Rescore"
+  short_description: "Recompute a promoted result from saved predictions"
+  default_prompt: "Use $mastermind-lab-rescore to check this promoted claim independently."

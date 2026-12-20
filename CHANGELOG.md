@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The new `lab` workflow profile installs the core skills plus `mastermind-lab-ledger` and `mastermind-lab-rescore`. Each measured question has a Markdown card with a plan frozen before the first measurement. A crash or timeout without a result leaves the verdict `unmeasured`. Before promotion, a fresh reviewer recomputes the result from saved predictions.
+- The helper `lab_ledger.py` creates, freezes, checks and summarises the cards. See the [lab guide](docs/guides/lab.md).
+- Install the profile with `mastermind update --workflow-only --client claude --profile lab`. `install`, `update`, `list` and `doctor --workflow` accept `--profile lab`.
+
+### Changed
+
+- The `full` profile now also installs `mastermind-lab-ledger` and `mastermind-lab-rescore`. `core`, `frontend` and `security` are unchanged.
+
 ## [5.2.0] - 2026-12-14
 
 ### Added

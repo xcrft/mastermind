@@ -122,12 +122,8 @@ def bullets(body: List[str]) -> Dict[str, str]:
 
 def plan_digest(body: List[str]) -> str:
     """SHA-256 of the Plan lines: trailing whitespace removed, outer blank lines dropped, LF joined."""
-    lines = [line.rstrip() for line in body]
-    while lines and not lines[0]:
-        lines.pop(0)
-    while lines and not lines[-1]:
-        lines.pop()
-    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    normalized = "\n".join(line.rstrip() for line in body).strip("\n")
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def evidence_paths(cell: str) -> List[str]:

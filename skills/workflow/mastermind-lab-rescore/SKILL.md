@@ -37,8 +37,10 @@ fresh agent does the review. Planning and running belong to
 - The group or split manifest and the metric definition.
 
 Run `check --evidence` on the card first, with the helper that
-[[mastermind-lab-ledger]] describes. A missing artifact makes the review
-`could_not_verify`. Name the conclusion that cannot be checked without it.
+[[mastermind-lab-ledger]] describes. A new promoted claim returns exit 1
+with `review_pending`. Continue the review in that case. A missing artifact
+makes the review `could_not_verify`. Name the conclusion that cannot be checked
+without it. Report any broken card rule to the owner before recording a match.
 
 ## 3. Order
 
@@ -61,15 +63,17 @@ Run `check --evidence` on the card first, with the helper that
 
 | Review | When |
 |---|---|
-| `match` | Every recomputed figure agrees within the tolerance the Plan states, or exactly when it states none, and coverage is complete |
-| `mismatch` | A figure disagrees. List example IDs |
+| `match` | Coverage is complete, fit exposure respects the Plan and each figure agrees within the planned tolerance, exactly by default |
+| `mismatch` | A figure, ID set or fit boundary disagrees. List example IDs |
 | `could_not_verify` | An input is missing or the check cannot be completed |
 
 ## 6. Record and report
 
 1. Fill the three Independent check bullets: Reviewer, Recomputed and
    Discrepancies. Set the `review` header value.
-2. Run `check` and fix a finding in your own record.
+2. Run `check --evidence` again. Correct only errors in your record.
+   Expect `review_not_passed` for `mismatch` or `could_not_verify`. Preserve
+   that finding and report it.
 3. Report in this shape:
 
 ```markdown

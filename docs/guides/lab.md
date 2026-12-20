@@ -152,22 +152,26 @@ the last attempt cut to 80 characters.
 1. The session that produced the result sets `claim: promoted` and stops. It
    never fills Independent check.
 2. A fresh agent starts with [`mastermind-lab-rescore`](../../skills/workflow/mastermind-lab-rescore/SKILL.md)
-   and runs `check --evidence` on the card.
+   and runs `check --evidence` on the card. Exit 1 with `review_pending` is
+   expected at this point. Investigate every other finding.
 3. It reads Plan and Attempts, recomputes the cohort and ID coverage, the
    fit-exposure boundary, the metric, the paired difference with its
    uncertainty and the direction from the saved predictions, and only then reads
    Result and Decision. It never retrains, refits or reruns the measurement and
    never edits the card outside the review record.
 4. It fills Reviewer, Recomputed and Discrepancies, sets `review`, and runs
-   `check`.
+   `check --evidence` again. Keep and report `review_not_passed` if the
+   result does not pass.
 
 | Review | When |
 |---|---|
-| `match` | Every recomputed figure agrees within the tolerance the Plan states, or exactly when it states none, and coverage is complete |
-| `mismatch` | A figure disagrees. The record lists example IDs |
-| `could_not_verify` | An input is missing. The record names the conclusion that cannot be checked |
+| `match` | Coverage is complete, fit exposure respects the Plan and each figure agrees within the planned tolerance, exactly by default |
+| `mismatch` | A figure, ID set or fit boundary disagrees. The record lists example IDs |
+| `could_not_verify` | A missing input or another obstacle prevents the check. The record names the conclusion that cannot be checked |
 
-A promoted claim stands only with `review: match`.
+Promote only with `review: match` and a clean `check --evidence`. The digest
+covers only the Plan. If predictions or results change, preserve the old
+record in the history, reset `review` to `none` and request a fresh review.
 
 ## Limits
 

@@ -116,8 +116,10 @@ A routine card needs only `check`. Before a result is promoted (final
 selection, publication, or the base of later questions) set `claim: promoted`
 and hand the card to a fresh agent that uses [[mastermind-lab-rescore]]. The
 session that produced the result never fills Independent check. Promote only
-with `review: match`. A `mismatch` or `could_not_verify` blocks the promotion:
-resolve it with a new attempt, or set the claim back to `routine`.
+with `review: match` and a clean `check --evidence`. A `mismatch` or
+`could_not_verify` blocks promotion even if the claim returns to `routine`.
+Keep the review in the history. If predictions or results change, set
+`review: none` and obtain a fresh review before promotion.
 
 ## 8. Authority
 

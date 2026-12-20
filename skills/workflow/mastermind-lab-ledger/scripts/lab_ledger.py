@@ -502,11 +502,13 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 
 def with_digest(card: Card, digest: str) -> str:
-    """The card text with only the digest line replaced, keeping its line ending."""
+    """Insert the digest without reformatting the header or changing line endings."""
     position = card.header_index[DIGEST_KEY]
     raw = card.lines[position]
+    prefix = content(raw)
+    space = " " if prefix.endswith(":") else ""
     lines = list(card.lines)
-    lines[position] = f"{DIGEST_KEY}: {digest}{raw[len(content(raw)):]}"
+    lines[position] = f"{prefix}{space}{digest}{raw[len(prefix):]}"
     return "".join(lines)
 
 

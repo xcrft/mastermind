@@ -189,13 +189,12 @@ class FreezeTests(LabTestCase):
         self.assertEqual(path.read_text(encoding="utf-8"),
                          text.replace("frozen_plan_sha256: \n", f"frozen_plan_sha256: {digest}\n"))
 
-    def test_keeps_crlf_line_endings(self):
-        path = self.write("Q001-card.md", card_text(frozen=False, eol="\r\n"))
+    def test_keeps_header_spacing_and_crlf_line_endings(self):
+        text = card_text(frozen=False, eol="\r\n").replace("frozen_plan_sha256: ", "  frozen_plan_sha256:\t ")
+        path = self.write("Q001-card.md", text)
         before = path.read_bytes()
         self.assertEqual(invoke("freeze", str(path))[0], 0)
-        after = path.read_bytes()
-        self.assertEqual(after.count(b"\r\n"), before.count(b"\r\n"))
-        self.assertEqual(after.count(b"\n"), before.count(b"\n"))
+        self.assertEqual(re.sub(rb"[0-9a-f]{64}", b"", path.read_bytes(), count=1), before)
         self.assertEqual(self.codes(path), [])
 
     def test_plan_incomplete_names_the_unfilled_keys(self):

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.3.0] - 2026-12-20
+
 ### Added
 
 - The new `lab` workflow profile installs the core skills plus `mastermind-lab-ledger` and `mastermind-lab-rescore`. Each measured question has a Markdown card with a plan frozen before the first measurement. A crash or timeout without a result leaves the verdict `unmeasured`. Before promotion, a fresh reviewer recomputes the result from saved predictions.
@@ -1610,7 +1612,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give each Mastermind native hook an event-specific label in the client review
   screen. Re-running hook setup updates previous labels without duplicate hooks.
 
-[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.2.0...HEAD
+[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.3.0...HEAD
+[5.3.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.3.0
 [5.2.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.2.0
 [5.1.3]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.3
 [5.1.2]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.2

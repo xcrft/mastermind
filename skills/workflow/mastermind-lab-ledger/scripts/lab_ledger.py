@@ -134,8 +134,14 @@ def evidence_paths(cell: str) -> List[str]:
     return [path.strip() for path in BACKTICKED.findall(cell) if path.strip()]
 
 
+def is_card_file(path: Path) -> bool:
+    return path.is_symlink() or path.is_file()
+
+
 def read_text(path: Path) -> Tuple[Optional[str], List[Finding]]:
     try:
+        if path.is_symlink():
+            return None, [Finding(str(path), "card_unreadable", "the card is a symbolic link")]
         with path.open("rb") as handle:
             data = handle.read(MAX_CARD_BYTES + 1)
     except OSError as error:
@@ -455,7 +461,7 @@ def numbered_cards(directory: Path) -> List[Tuple[int, Path]]:
     cards = []
     for path in directory.iterdir():
         match = CARD_NAME.match(path.name)
-        if match and path.is_file():
+        if match and is_card_file(path):
             cards.append((int(match.group(2)), path))
     return sorted(cards, key=lambda card: (card[0], card[1].name))
 
@@ -546,7 +552,7 @@ def run_new(args: argparse.Namespace) -> int:
 
 def run_freeze(args: argparse.Namespace) -> int:
     path = Path(args.dir) / args.card
-    if not path.is_file():
+    if not is_card_file(path):
         return usage_error(f"no such card: {path}")
     card, findings = parse_card(path)
     if card is None:
@@ -569,7 +575,7 @@ def run_check(args: argparse.Namespace) -> int:
     root = Path(args.root) if args.evidence else None
     if args.card:
         paths = [Path(args.dir) / name for name in args.card]
-        missing = [str(path) for path in paths if not path.is_file()]
+        missing = [str(path) for path in paths if not is_card_file(path)]
         if missing:
             return usage_error(f"no such card: {', '.join(missing)}")
         findings = [finding for path in paths for finding in check_card(path, root)[1]]

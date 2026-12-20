@@ -252,6 +252,19 @@ class FreezeTests(LabTestCase):
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(sorted(os.listdir(self.dir)), listing)
 
+    @unittest.skipUnless(os.name == "posix", "creating symlinks may require privileges on Windows")
+    def test_freeze_does_not_replace_a_symbolic_link(self):
+        target = self.root / "original.md"
+        target.write_text(card_text(frozen=False), encoding="utf-8")
+        before = target.read_bytes()
+        link = self.dir / "Q001-linked.md"
+        link.symlink_to(target)
+        self.assertEqual(invoke("freeze", str(link))[0], 1)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_bytes(), before)
+        target.unlink()
+        self.assertIn("card_unreadable", invoke("status", "--dir", str(self.dir))[1])
+
     def test_freeze_cannot_push_a_readable_card_over_the_size_limit(self):
         draft = card_text(frozen=False)
         path = self.write("Q001-card.md", draft + "x" * (lab.MAX_CARD_BYTES - len(draft.encode())))

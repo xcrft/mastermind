@@ -70,10 +70,12 @@ other headings are optional free text. Give each named field a single
 | `Outcome` | `running` only on the last row, `measured`, or `failed` |
 | `Evidence or error` | Not empty on a `measured` or `failed` row. A `measured` row names at least one path in backticks |
 
-`measured` means the frozen measurement completed, or a frozen stop rule fired.
-Every other end of an attempt is `failed`. Record the error, the fix and the
-resume point, and resume the same question. A changed cohort, metric, control,
-treatment or threshold is a new card.
+Start a `running` row with its own output directory and recovery command.
+Update that row to `measured` when the measurement completes or a frozen
+early stop rule yields a result. Cite the rule and evidence. A crash or
+budget limit without a measurement is `failed`. Record the error, fix and
+resume point, then resume the same question. Changing any Plan field
+requires a new card. Record previous exposure to the evaluation data.
 
 The stage of a card is derived and never stored. The first row that applies wins:
 
@@ -173,7 +175,7 @@ A promoted claim stands only with `review: match`.
 |---|---|
 | Records are local and unsigned | A check finds a broken rule. It does not prove that a result is true or that nobody edited a card |
 | The digest covers the Plan only | Run, Attempts, Result and Decision can change without a finding |
-| Attempts rely on numbering and Git history | Commit the card after each attempt. A deleted row shows up only in the history |
+| Attempts rely on numbering and Git history | With the owner's authorization, commit the card after each attempt. Only the history can show a deleted last row |
 | The check reads each card on its own | It compares cards only for duplicate numbers. It does not count how many questions were tried |
 | No task state | `mastermind status` and `run-task` do not see cards |
 | No commit, push, publication, spending or external submission | Each needs the owner's authorization |

@@ -41,14 +41,14 @@ before you create the first card.
 ## 2. One question, one card
 
 1. `new` creates the card in the card directory.
-2. Fill the Plan with the scientific bindings: prediction, control, treatment,
-   cohort and split, fit exposure, metric and operating point, useful effect and
-   stop rules. Fill Run with the command, the output directory, the environment
-   and the budget.
+2. Record the prediction, control, treatment, cohort and split, fit exposure,
+   metric and operating point, useful effect and stop rules in Plan. Identify
+   the data and split versions and any previous exposure to the evaluation
+   data. Fill Run with the command, output directory, environment and budget.
 3. `freeze` before the first measurement.
 
-A changed cohort, metric, control, treatment or threshold is a new card. A
-repair of the run path belongs in Run and in a new attempt.
+Changing any Plan field requires a new card. A repair that preserves the Plan
+belongs in Run and in a new attempt. Keep the outputs of each attempt separate.
 
 ## 3. Attempts
 
@@ -56,7 +56,7 @@ repair of the run path belongs in Run and in a new attempt.
 |---|---|
 | Start | Add a `running` row with its output directory and the recovery command |
 | End | Turn the same row into `measured` or `failed` |
-| `measured` | The frozen measurement completed, or a frozen stop rule fired. Cite the rule and the evidence path |
+| `measured` | The measurement completed or a frozen early stop rule yielded a result. Cite the rule and the evidence path |
 | `failed` | Everything else: a crash, a timeout, a missing key, a broken assumption, a failed telemetry command |
 
 Row format, enforced by `check`:
@@ -65,13 +65,14 @@ Row format, enforced by `check`:
 |---|---|
 | `#` | Counts from 1 without gaps |
 | `UTC` | `YYYY-MM-DDTHH:MMZ`, seconds optional |
-| Evidence or error | Not empty. A `measured` row names its evidence path in backticks |
+| Evidence or error | Required for `measured` and `failed`. A `measured` row names its evidence path in backticks |
 | A pipe inside a cell | Written `\|` |
 
-A failed attempt leaves the verdict `unmeasured`. Record the error, the fix and
-the resume point, then resume the same question. Never drop a key, a row or a
-fold to make a run pass, never delete or renumber an earlier row, and commit the
-card after each attempt.
+A technical stop without a measurement is `failed` even at a budget limit.
+Keep the verdict `unmeasured`. Record the error, fix and resume point, verify
+the checkpoint and resume the same question. Never drop a key, row or fold to
+make a run pass. Preserve earlier rows and their numbers. With the owner's
+authorization, commit the card after each attempt.
 
 | Excuse | Check |
 |---|---|
@@ -133,7 +134,7 @@ See the [card template](references/question-card.md).
 | Command | Does |
 |---|---|
 | `new "<question>"` | Creates the next numbered card and prints its path |
-| `freeze <card>` | Stores the digest of the Plan after every Plan key has a value. Refuses a card that already has an attempt and a frozen card whose Plan changed |
+| `freeze <card>` | Stores the digest of the filled Plan before any attempt. An unchanged frozen Plan passes again without a write. A changed Plan fails |
 | `check [card ...] [--evidence] [--root DIR] [--json]` | Prints one line per finding and exits 1 when there is any |
 | `status [--json]` | Counts the cards per stage and lists the open ones |
 
@@ -144,7 +145,7 @@ attempts rely on their numbering and on Git history.
 
 ```markdown
 Card: <path>
-Stage: <draft | frozen | measured | decided | abandoned>
+Stage: <draft | frozen | measured | decided | abandoned | invalid>
 Verdict: <verdict>  Claim: <claim>  Review: <review>
 Last attempt: <# outcome and evidence | none>
 Findings: <check output | none>

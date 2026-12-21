@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.3.1] - 2026-12-21
+
 ### Fixed
 
 - `mastermind context doctor` now names decisions whose text is empty or longer than 400 characters. One such entry prevents `mmcg_project_profile` from returning any decisions. Keep the decision on one line, move details to `Why` or `Evidence`, then run `mastermind index .`.
@@ -1617,7 +1619,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give each Mastermind native hook an event-specific label in the client review
   screen. Re-running hook setup updates previous labels without duplicate hooks.
 
-[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.3.0...HEAD
+[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.3.1...HEAD
+[5.3.1]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.3.1
 [5.3.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.3.0
 [5.2.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.2.0
 [5.1.3]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.1.3

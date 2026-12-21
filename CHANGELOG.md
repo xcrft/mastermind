@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.3.2] - 2026-12-21
+
 ### Added
 
 - `mastermind doctor --review-settings` lists all permission and hook warnings for the current project. Use `--accept-settings <ID>` to mark them as reviewed. They stay visible and warn again when settings change or you run `--forget-settings-review`. See [Review settings warnings](docs/reference/mmcg.md#review-settings-warnings).
@@ -1627,7 +1629,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give each Mastermind native hook an event-specific label in the client review
   screen. Re-running hook setup updates previous labels without duplicate hooks.
 
-[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.3.1...HEAD
+[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.3.2...HEAD
+[5.3.2]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.3.2
 [5.3.1]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.3.1
 [5.3.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.3.0
 [5.2.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.2.0

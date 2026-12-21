@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `mastermind doctor --review-settings` lists all permission and hook warnings for the current project. Use `--accept-settings <ID>` to mark them as reviewed. They stay visible and warn again when settings change or you run `--forget-settings-review`. See [Review settings warnings](docs/reference/mmcg.md#review-settings-warnings).
+
+### Fixed
+
+- `mastermind doctor` no longer reports Codex hook trust records in `[hooks.state]` as malformed event handlers.
+
 ## [5.3.1] - 2026-12-21
 
 ### Fixed

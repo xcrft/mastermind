@@ -41,6 +41,9 @@ use std::path::{Path, PathBuf};
 pub mod hooks;
 mod launch;
 pub mod project;
+pub mod review;
+
+use review::Scan;
 
 /// How bad a finding is. An error lets a repository, a remote host or the
 /// agent itself run code or read secrets with no prompt, and fails doctor. A
@@ -240,6 +243,7 @@ impl Kind {
             | Kind::WritesShellStartup
             | Kind::OverridesLauncher
             | Kind::WritesAutostart
+            | Kind::HookLimit
             | Kind::ShellPrefix => Severity::Error,
             Kind::RepoConfigTool => Severity::Info,
             _ => Severity::Warn,
@@ -844,6 +848,9 @@ fn claude_pattern(spec: &str) -> Pattern {
 /// is a rule for another tool; `Err` is an entry Claude Code could not apply.
 fn parse_claude_rule(rule: &str) -> Result<Option<(String, String)>, ()> {
     let rule = rule.trim();
+    if rule.is_empty() {
+        return Err(());
+    }
     let (tool, spec) = match rule.split_once('(') {
         Some((tool, rest)) => (tool, rest.strip_suffix(')').ok_or(())?),
         None => (rule, "*"),
@@ -1411,6 +1418,7 @@ pub enum FileLint {
 #[derive(Debug, Default)]
 struct ClaudeSettings {
     allow: Vec<Option<String>>,
+    invalid: usize,
     /// Normalised `(tool, specifier)` of every deny and ask rule. Rules for
     /// other tools keep their trimmed text as the tool and an empty
     /// specifier.
@@ -1580,10 +1588,39 @@ fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {
         .collect()
 }
 
+fn valid_approvals(value: &serde_json::Value) -> bool {
+    value
+        .get("enableAllProjectMcpServers")
+        .is_none_or(serde_json::Value::is_boolean)
+        && ["enabledMcpjsonServers", "disabledMcpjsonServers"]
+            .iter()
+            .all(|key| value.get(*key).is_none_or(project::is_string_list))
+}
+
 fn parse_claude_settings(bytes: &[u8]) -> Result<ClaudeSettings, &'static str> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "invalid_json")?;
     let object = value.as_object().ok_or("invalid_shape")?;
     let mut settings = ClaudeSettings {
+        invalid: usize::from(
+            !valid_approvals(&value)
+                || ["disableAllHooks", "skipDangerousModePermissionPrompt"]
+                    .iter()
+                    .any(|key| object.get(*key).is_some_and(|v| !v.is_boolean()))
+                || object.get("env").is_some_and(|v| !project::string_map(v))
+                || ["extraKnownMarketplaces", "additionalMarketplaces"]
+                    .iter()
+                    .any(|key| object.get(*key).is_some_and(|v| !v.is_object()))
+                || CLAUDE_HELPERS.iter().any(|key| {
+                    object
+                        .get(*key)
+                        .is_some_and(|v| !project::nonempty_string(v))
+                })
+                || CLAUDE_COMMAND_OBJECTS.iter().any(|key| {
+                    object
+                        .get(*key)
+                        .is_some_and(|v| !v.get("command").is_some_and(project::nonempty_string))
+                }),
+        ),
         skip_prompt: object.get("skipDangerousModePermissionPrompt")
             == Some(&serde_json::Value::Bool(true)),
         // Approves every `.mcp.json` server once the folder is trusted:
@@ -1600,6 +1637,11 @@ fn parse_claude_settings(bytes: &[u8]) -> Result<ClaudeSettings, &'static str> {
         Some(serde_json::Value::Object(permissions)) => permissions,
         Some(_) => return Err("invalid_shape"),
     };
+    settings.invalid += usize::from(
+        permissions
+            .get("defaultMode")
+            .is_some_and(|v| !project::nonempty_string(v)),
+    );
     settings.bypass_mode = permissions
         .get("defaultMode")
         .and_then(serde_json::Value::as_str)
@@ -1620,7 +1662,7 @@ fn parse_claude_settings(bytes: &[u8]) -> Result<ClaudeSettings, &'static str> {
                 Some((rule, Ok(None))) => settings
                     .guards
                     .push((rule.trim().to_string(), String::new())),
-                _ => {}
+                _ => settings.invalid += 1,
             }
         }
     }
@@ -1628,7 +1670,7 @@ fn parse_claude_settings(bytes: &[u8]) -> Result<ClaudeSettings, &'static str> {
 }
 
 fn lint_claude(settings: &ClaudeSettings, guards: &BTreeSet<(String, String)>) -> FileLint {
-    let mut invalid = 0;
+    let mut invalid = settings.invalid;
     let mut covered = 0;
     let mut findings = Vec::new();
     if settings.bypass_mode {
@@ -2099,12 +2141,15 @@ fn codex_user_commands(table: &toml::Table) -> Vec<(String, Finding)> {
 }
 
 fn parse_codex_config(bytes: &[u8]) -> Result<CodexConfig, &'static str> {
-    parse_codex_layer(bytes, true)
+    parse_codex_layer(&codex_table(bytes)?, true)
 }
 
-fn parse_codex_layer(bytes: &[u8], user_level: bool) -> Result<CodexConfig, &'static str> {
+fn codex_table(bytes: &[u8]) -> Result<toml::Table, &'static str> {
     let text = std::str::from_utf8(bytes).map_err(|_| "invalid_encoding")?;
-    let table: toml::Table = toml::from_str(text).map_err(|_| "invalid_toml")?;
+    toml::from_str(text).map_err(|_| "invalid_toml")
+}
+
+fn parse_codex_layer(table: &toml::Table, user_level: bool) -> Result<CodexConfig, &'static str> {
     let never_asks = table
         .get("approval_policy")
         .map(|value| value.as_str() == Some("never"));
@@ -2206,7 +2251,7 @@ fn parse_codex_layer(bytes: &[u8], user_level: bool) -> Result<CodexConfig, &'st
         ));
     }
     if user_level {
-        servers.extend(codex_user_commands(&table));
+        servers.extend(codex_user_commands(table));
     }
     Ok(CodexConfig {
         layer: CodexLayer {
@@ -2356,7 +2401,7 @@ impl Locations {
 
     /// Claude Code managed settings: `managed-settings.json` and the files in
     /// `managed-settings.d`, merged by Claude Code.
-    pub(crate) fn claude_managed_files(&self) -> Vec<(String, PathBuf)> {
+    fn claude_managed_files(&self, scan: &mut Scan) -> Vec<(String, PathBuf)> {
         let Some(dir) = &self.claude_managed_dir else {
             return Vec::new();
         };
@@ -2364,7 +2409,8 @@ impl Locations {
             "claude-managed".to_string(),
             dir.join("managed-settings.json"),
         )];
-        let (dropins, _) = listed_files(&dir.join("managed-settings.d"), ".json");
+        let (dropins, dropped) = listed_files(&dir.join("managed-settings.d"), ".json", scan);
+        scan.incomplete |= dropped > 0;
         files.extend(
             dropins
                 .into_iter()
@@ -2418,12 +2464,11 @@ pub(crate) const DIRECTORY_FILE_LIMIT: usize = 64;
 
 /// Files in `dir` whose names end with `suffix`, sorted, with the count left
 /// out by the limit.
-fn listed_files(dir: &Path, suffix: &str) -> (Vec<(String, PathBuf)>, usize) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (Vec::new(), 0);
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
+fn listed_files(dir: &Path, suffix: &str, scan: &mut Scan) -> (Vec<(String, PathBuf)>, usize) {
+    let mut files: Vec<PathBuf> = scan
+        .entries(dir)
+        .into_iter()
+        .inspect(|entry| scan.incomplete |= entry.file_name().to_str().is_none())
         .map(|entry| entry.path())
         .filter(|path| {
             path.file_name()
@@ -2469,6 +2514,7 @@ pub(crate) struct Summary {
     total: usize,
     worst: Option<Severity>,
     unreadable: bool,
+    incomplete: bool,
 }
 
 impl Summary {
@@ -2478,6 +2524,7 @@ impl Summary {
     }
 
     pub(crate) fn finding(&mut self, label: &str, position: Option<usize>, finding: &Finding) {
+        self.incomplete |= matches!(finding.kind, Kind::MalformedHookGroup | Kind::HookLimit);
         self.total += 1;
         let severity = finding.kind.severity();
         self.worst = self.worst.max(Some(severity));
@@ -2507,6 +2554,7 @@ impl Summary {
             } => {
                 let mut status = format!("{label}={rules} {unit}");
                 if invalid > 0 {
+                    self.incomplete = true;
                     status.push_str(&format!(", {invalid} unparsed"));
                 }
                 if covered > 0 {
@@ -2542,7 +2590,12 @@ impl Summary {
 /// local-scope servers and the `.mcp.json` approvals Claude Code saves:
 /// <https://code.claude.com/docs/en/mcp#mcp-installation-scopes>. Only those
 /// keys are parsed into findings; account details and history are ignored.
-fn lint_claude_json(path: &Path, root: &Path, summary: &mut Summary) -> Option<ClaudeSettings> {
+fn lint_claude_json(
+    path: &Path,
+    root: &Path,
+    summary: &mut Summary,
+    scan: &mut Scan,
+) -> Option<ClaudeSettings> {
     let value: serde_json::Value = match read(path) {
         Ok(None) => return None,
         Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
@@ -2557,21 +2610,39 @@ fn lint_claude_json(path: &Path, root: &Path, summary: &mut Summary) -> Option<C
             return None;
         }
     };
-    if let Some(servers) = value
-        .get("mcpServers")
-        .and_then(serde_json::Value::as_object)
-    {
-        project::add_servers(summary, "mcp-user", servers);
-    }
-    let projects = value
-        .get("projects")
-        .and_then(serde_json::Value::as_object)?;
+    let projects = value.get("projects");
     let canonical = std::fs::canonicalize(root).ok();
     let entry = [Some(root.to_path_buf()), canonical]
         .into_iter()
         .flatten()
-        .find_map(|root| projects.get(root.to_string_lossy().as_ref()))?
-        .as_object()?;
+        .find_map(|root| projects?.get(root.to_string_lossy().as_ref()));
+    let local = |key: &str| entry?.get(key);
+    let user = value.get("mcpServers");
+    scan.incomplete |= !value.is_object()
+        || projects.is_some_and(|p| !p.is_object())
+        || entry.is_some_and(|p| !p.is_object())
+        || [user, local("mcpServers")]
+            .into_iter()
+            .flatten()
+            .any(|servers| !servers.is_object())
+        || entry.is_some_and(|p| !valid_approvals(p));
+    let relevant = [
+        user,
+        local("mcpServers"),
+        local("enableAllProjectMcpServers"),
+        local("enabledMcpjsonServers"),
+        local("disabledMcpjsonServers"),
+    ];
+    if relevant.iter().any(Option::is_some) {
+        scan.observe(
+            path,
+            Some(&serde_json::to_vec(&relevant).expect("JSON settings")),
+        );
+    }
+    if let Some(servers) = user.and_then(serde_json::Value::as_object) {
+        project::add_servers(summary, "mcp-user", servers);
+    }
+    let entry = entry?.as_object()?;
     if let Some(servers) = entry
         .get("mcpServers")
         .and_then(serde_json::Value::as_object)
@@ -2643,13 +2714,20 @@ fn approved_flagged_servers(
 /// An error finding fails the check; a warning finding or a file doctor could
 /// not read warns.
 pub fn check(locations: &Locations) -> crate::doctor::Check {
+    scan_rules(locations, &mut Scan::new(locations))
+}
+
+fn scan_rules(locations: &Locations, scan: &mut Scan) -> crate::doctor::Check {
     let mut summary = Summary::default();
 
     let mut claude = Vec::new();
-    let mut claude_files = locations.claude_managed_files();
+    let mut claude_files = scan.managed.clone();
     claude_files.extend(locations.claude_files());
     for (label, path) in claude_files {
-        match read(&path).map(|bytes| bytes.map(|bytes| parse_claude_settings(&bytes))) {
+        match scan
+            .read(&path)
+            .map(|bytes| bytes.map(|bytes| parse_claude_settings(&bytes)))
+        {
             Ok(None) => {}
             Ok(Some(Ok(settings))) => claude.push((label, settings)),
             Ok(Some(Err(class))) | Err(class) => summary.unreadable(&label, class),
@@ -2662,22 +2740,27 @@ pub fn check(locations: &Locations) -> crate::doctor::Check {
     for (label, settings) in &claude {
         summary.add(label, lint_claude(settings, &guards));
     }
-    let flagged_project_servers = project::lint_project(&locations.root, &mut summary);
+    let flagged_project_servers = project::lint_project(&locations.root, &mut summary, scan);
     let mut approvals: Vec<(String, ClaudeSettings)> = claude.into_iter().collect();
     if let Some(dir) = &locations.claude_managed_dir {
-        project::lint_server_file(&dir.join("managed-mcp.json"), "mcp-managed", &mut summary);
+        project::lint_server_file(
+            &dir.join("managed-mcp.json"),
+            "mcp-managed",
+            &mut summary,
+            scan,
+        );
     }
     if let Some(path) = &locations.claude_json {
-        if let Some(project_entry) = lint_claude_json(path, &locations.root, &mut summary) {
+        if let Some(project_entry) = lint_claude_json(path, &locations.root, &mut summary, scan) {
             approvals.push(("claude-json:project".into(), project_entry));
         }
     }
     approved_flagged_servers(&approvals, &flagged_project_servers, &mut summary);
 
     // Enabled plugins start their own servers with no prompt.
-    for (name, dir) in hooks::plugin_directories(locations) {
+    for (name, dir) in scan.plugins.clone() {
         let label = format!("claude-plugin:{name}:mcp");
-        match hooks::plugin_servers(&dir) {
+        match hooks::plugin_servers(&dir, scan) {
             Ok((servers, skipped)) => {
                 if !servers.is_empty() {
                     project::add_servers(&mut summary, &label, &servers);
@@ -2689,7 +2772,7 @@ pub fn check(locations: &Locations) -> crate::doctor::Check {
             Err(class) => summary.unreadable(&label, class),
         }
         let label = format!("claude-plugin:{name}:lsp");
-        match hooks::plugin_lsp_servers(&dir) {
+        match hooks::plugin_lsp_servers(&dir, scan) {
             Ok(servers) if servers.is_empty() => {}
             Ok(servers) => {
                 project::add_servers(&mut summary, &label, &servers);
@@ -2697,7 +2780,7 @@ pub fn check(locations: &Locations) -> crate::doctor::Check {
             Err(class) => summary.unreadable(&label, class),
         }
         let label = format!("claude-plugin:{name}:monitors");
-        match hooks::plugin_monitors(&dir) {
+        match hooks::plugin_monitors(&dir, scan) {
             Ok(monitors) if monitors.is_empty() => {}
             Ok(monitors) => {
                 let findings = monitors
@@ -2728,8 +2811,9 @@ pub fn check(locations: &Locations) -> crate::doctor::Check {
     let mut project_config = CodexLayer::default();
     let mut profiles = Vec::new();
     for (layer, dir) in locations.codex_layers() {
-        match read(&dir.join("config.toml"))
-            .map(|bytes| bytes.map(|bytes| parse_codex_layer(&bytes, layer == "codex-user")))
+        match scan
+            .codex(&dir.join("config.toml"))
+            .map(|table| table.map(|table| parse_codex_layer(&table, layer == "codex-user")))
         {
             Ok(None) => {}
             Ok(Some(Ok(config))) => {
@@ -2763,13 +2847,16 @@ pub fn check(locations: &Locations) -> crate::doctor::Check {
         }
         if layer == "codex-user" {
             // Profile files live only beside the user configuration.
-            let (files, dropped) = listed_files(&dir, ".config.toml");
+            let (files, dropped) = listed_files(&dir, ".config.toml", scan);
             if dropped > 0 {
                 summary.unreadable(&format!("{layer}:profiles"), "over_64_files_not_read");
             }
             for (name, path) in files {
                 let label = format!("{layer}:{name}");
-                match read(&path).map(|bytes| bytes.map(|bytes| parse_codex_config(&bytes))) {
+                match scan
+                    .codex(&path)
+                    .map(|table| table.map(|table| parse_codex_layer(&table, true)))
+                {
                     Ok(None) => {}
                     Ok(Some(Ok(profile))) => {
                         // A profile file can name its own commands, servers
@@ -2798,13 +2885,13 @@ pub fn check(locations: &Locations) -> crate::doctor::Check {
                 }
             }
         }
-        let (files, dropped) = listed_files(&dir.join("rules"), ".rules");
+        let (files, dropped) = listed_files(&dir.join("rules"), ".rules", scan);
         if dropped > 0 {
             summary.unreadable(&format!("{layer}:rules"), "over_64_files_not_read");
         }
         for (name, path) in files {
             let label = format!("{layer}:{name}");
-            let parsed = read(&path).and_then(|bytes| {
+            let parsed = scan.read(&path).and_then(|bytes| {
                 bytes
                     .map(|bytes| {
                         std::str::from_utf8(&bytes)
@@ -2867,6 +2954,8 @@ pub fn check(locations: &Locations) -> crate::doctor::Check {
             message.push_str(&format!(", and {} more", summary.total - shown.len()));
         }
     }
+    scan.incomplete |= summary.unreadable || summary.incomplete;
+    scan.record(&summary.shown);
     let worst = summary.worst;
     let status = match worst {
         Some(Severity::Error) => crate::doctor::Status::Fail,

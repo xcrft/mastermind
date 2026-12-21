@@ -227,7 +227,11 @@ fn private(file: &File, created: bool, _strict: bool) -> io::Result<()> {
     windows_private::check(file, created, false)
 }
 
-fn home_directory(home: &Path) -> Result<Dir> {
+pub(crate) fn check_directory(dir: &Dir, strict: bool) -> io::Result<()> {
+    private(&dir.try_clone()?.into_std_file(), false, strict)
+}
+
+pub(crate) fn home_directory(home: &Path) -> Result<Dir> {
     let root = home
         .ancestors()
         .last()
@@ -281,7 +285,7 @@ fn create_file(dir: &Dir, name: &str, _executable: bool) -> io::Result<File> {
     windows_private::create(dir, name, false)
 }
 
-fn open_file(dir: &Dir, name: &str, create: bool) -> Result<File> {
+pub(crate) fn open_file(dir: &Dir, name: &str, create: bool) -> Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(create).follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -307,7 +311,7 @@ fn open_file(dir: &Dir, name: &str, create: bool) -> Result<File> {
     Ok(file)
 }
 
-fn directory(parent: &Dir, name: &str, strict: bool) -> Result<Dir> {
+pub(crate) fn directory(parent: &Dir, name: &str, strict: bool) -> Result<Dir> {
     #[cfg(unix)]
     let new_dir = {
         use cap_std::fs::{DirBuilder, DirBuilderExt};
@@ -343,7 +347,7 @@ impl Cache {
         }
         let home = home.canonicalize()?;
         let home_dir = home_directory(&home)?;
-        private(&home_dir.try_clone()?.into_std_file(), false, false)?;
+        check_directory(&home_dir, false)?;
         let mastermind = directory(&home_dir, ".mastermind", false)?;
         let runtimes = directory(&mastermind, "runtimes", true)?;
         let dir = directory(&runtimes, "v1", true)?;
@@ -388,7 +392,7 @@ impl Cache {
         }
         self.verify()?;
         let dir = self.dir.open_dir_nofollow(key)?;
-        private(&dir.try_clone()?.into_std_file(), false, true)?;
+        check_directory(&dir, true)?;
         Ok(dir)
     }
     fn rename(&self, old: &str, new: &str) -> Result<()> {
@@ -407,7 +411,7 @@ impl Drop for Lease {
         let _ = self.0.unlock();
     }
 }
-fn read(dir: &Dir, name: &str, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read(dir: &Dir, name: &str, limit: u64) -> Result<Vec<u8>> {
     let file = open_file(dir, name, false)?;
     let before = crate::bounded_fs::stable_file_identity(&file)?;
     if file.metadata()?.len() > limit {
@@ -450,11 +454,27 @@ fn nonce() -> Result<String> {
 }
 fn write(dir: &Dir, name: &str, bytes: &[u8], executable: bool) -> Result<()> {
     let mut file = create_file(dir, name, executable)?;
-    private(&file, true, true)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let result = private(&file, true, true)
+        .and_then(|_| file.write_all(bytes))
+        .and_then(|_| file.sync_all());
+    if let Err(error) = result {
+        drop(file);
+        dir.remove_file(name)?;
+        return Err(error.into());
+    }
     Ok(())
 }
+
+pub(crate) fn replace_private_file(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
+    let temp = nonce()?;
+    write(dir, &temp, bytes, false)?;
+    if let Err(error) = dir.rename(&temp, dir, name) {
+        dir.remove_file(&temp)?;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 fn scratch_name(name: &str) -> bool {
     name.strip_prefix(".staging-")
         .or_else(|| name.strip_prefix(".tombstone-"))
@@ -470,7 +490,7 @@ fn remove_staging(cache: &Cache, name: &str) -> Result<()> {
         return Err("unrecognized runtime cleanup name".into());
     }
     let dir = cache.dir.open_dir_nofollow(name)?;
-    private(&dir.try_clone()?.into_std_file(), false, true)?;
+    check_directory(&dir, true)?;
     let mut names = Vec::new();
     for entry in dir.entries()?.take(5) {
         let entry = entry?;

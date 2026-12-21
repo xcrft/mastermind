@@ -668,6 +668,20 @@ struct DoctorArgs {
     /// Claude config path, and hints for every check (not just failing ones).
     #[arg(long)]
     explain: bool,
+    /// List all reviewable permission and hook findings with a project-specific ID.
+    #[arg(long, group = "settings", conflicts_with = "explain")]
+    review_settings: bool,
+    /// Mark these warnings as reviewed if the current settings still match the ID.
+    #[arg(
+        long,
+        group = "settings",
+        conflicts_with = "explain",
+        value_name = "ID"
+    )]
+    accept_settings: Option<String>,
+    /// Restore the original warnings for this project.
+    #[arg(long, group = "settings", conflicts_with = "explain")]
+    forget_settings_review: bool,
 }
 
 #[derive(clap::Args)]
@@ -3293,10 +3307,42 @@ fn run_cli_inner(
             root,
             json,
             explain,
+            review_settings,
+            accept_settings,
+            forget_settings_review,
         }) => {
+            use mmcg::permission_lint::review;
             let root = root
                 .canonicalize()
                 .map_err(|e| format!("canonicalize {}: {e}", root.display()))?;
+            if review_settings {
+                let preview = review::preview(&root)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&preview)?);
+                } else {
+                    for finding in preview.findings {
+                        println!("  {finding}");
+                    }
+                    println!("Inspect the original settings before accepting these warnings.");
+                    println!("Review ID: {}", preview.id);
+                }
+                return Ok(());
+            }
+            if accept_settings.is_some() || forget_settings_review {
+                let message = if let Some(id) = accept_settings {
+                    review::accept(&root, &id)?;
+                    "Settings warnings marked as reviewed for this project"
+                } else {
+                    review::forget(&root)?;
+                    "Settings review cleared for this project"
+                };
+                if json {
+                    println!("{}", serde_json::json!({"message":message}));
+                } else {
+                    println!("{message}");
+                }
+                return Ok(());
+            }
             let index_path = index_path_for_root(index_override.as_deref(), &root);
             let me = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
             let report = mmcg::doctor::run_with_index(&root, &me, &index_path);

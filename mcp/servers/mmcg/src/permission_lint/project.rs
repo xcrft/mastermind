@@ -14,7 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{hooks, launch, FileLint, Finding, Kind, DIRECTORY_FILE_LIMIT};
+use super::{hooks, launch, FileLint, Finding, Kind, Scan, DIRECTORY_FILE_LIMIT};
 
 /// A server, skill or file name that is safe to print, or `?`.
 pub(crate) fn safe_name(name: &str) -> String {
@@ -28,6 +28,60 @@ pub(crate) fn safe_name(name: &str) -> String {
     } else {
         "?".to_string()
     }
+}
+
+pub(super) fn is_string_list(value: &serde_json::Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|items| items.iter().all(serde_json::Value::is_string))
+}
+
+pub(super) fn nonempty_string(value: &serde_json::Value) -> bool {
+    value.as_str().is_some_and(|text| !text.trim().is_empty())
+}
+
+pub(super) fn string_map(value: &serde_json::Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.values().all(serde_json::Value::is_string))
+}
+
+pub(super) fn valid_approval_fields(value: &serde_json::Value) -> bool {
+    value.is_object()
+        && ["default_tools_approval_mode", "approvals_reviewer"]
+            .iter()
+            .all(|key| value.get(*key).is_none_or(nonempty_string))
+        && ["destructive_enabled", "open_world_enabled"]
+            .iter()
+            .all(|key| value.get(*key).is_none_or(serde_json::Value::is_boolean))
+        && value.get("tools").is_none_or(|tools| {
+            tools.as_object().is_some_and(|map| {
+                map.values().all(|tool| {
+                    tool.is_object()
+                        && ["approval_mode", "approvals_reviewer"]
+                            .iter()
+                            .all(|key| tool.get(*key).is_none_or(nonempty_string))
+                })
+            })
+        })
+}
+
+fn valid_server(server: &serde_json::Value) -> bool {
+    valid_server_fields(server) && (server.get("command").is_some() || server.get("url").is_some())
+}
+
+pub(super) fn valid_server_fields(server: &serde_json::Value) -> bool {
+    valid_approval_fields(server)
+        && ["command", "url", "headersHelper", "http_headers_helper"]
+            .iter()
+            .all(|key| server.get(*key).is_none_or(nonempty_string))
+        && server.get("args").is_none_or(is_string_list)
+        && server
+            .get("env_vars")
+            .is_none_or(|v| is_string_list(v) || string_map(v))
+        && ["headers", "http_headers", "env"]
+            .iter()
+            .all(|key| server.get(*key).is_none_or(string_map))
 }
 
 fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {
@@ -292,7 +346,17 @@ fn allowed_tools(value: Option<&serde_json::Value>) -> Vec<String> {
 /// Lint one skill's or subagent's frontmatter.
 pub fn lint_artifact(frontmatter: &serde_json::Value, subagent: bool) -> FileLint {
     let mut findings = Vec::new();
-    let mut invalid = 0;
+    let mut invalid = usize::from(
+        !frontmatter.is_object()
+            || frontmatter
+                .get("allowed-tools")
+                .is_some_and(|v| !nonempty_string(v) && !is_string_list(v))
+            || (subagent
+                && (frontmatter.get("mcpServers").is_some_and(|v| !v.is_array())
+                    || frontmatter
+                        .get("permissionMode")
+                        .is_some_and(|v| !nonempty_string(v)))),
+    );
     let tools = allowed_tools(frontmatter.get("allowed-tools"));
     for (index, rule) in tools.iter().enumerate() {
         match super::classify_claude_allow(rule) {
@@ -326,15 +390,27 @@ pub fn lint_artifact(frontmatter: &serde_json::Value, subagent: bool) -> FileLin
         ));
     }
     match hooks::lint_hooks(frontmatter, None) {
-        Ok(file) => findings.extend(file.findings.into_iter().map(|(_, position, finding)| {
-            (
-                Some(position),
-                Finding {
-                    program: "hooks",
-                    ..finding
-                },
-            )
-        })),
+        Ok(file) => {
+            invalid += file.unlisted;
+            if file.unlisted_worst == Some(super::Severity::Error) {
+                findings.push((
+                    None,
+                    Finding {
+                        program: "hooks",
+                        kind: Kind::HookLimit,
+                    },
+                ));
+            }
+            findings.extend(file.findings.into_iter().map(|(_, position, finding)| {
+                (
+                    Some(position),
+                    Finding {
+                        program: "hooks",
+                        ..finding
+                    },
+                )
+            }));
+        }
         Err(_) => invalid += 1,
     }
     if subagent {
@@ -345,6 +421,7 @@ pub fn lint_artifact(frontmatter: &serde_json::Value, subagent: bool) -> FileLin
             .flatten()
         {
             if let Some(servers) = entry.as_object() {
+                invalid += servers.values().filter(|v| !valid_server(v)).count();
                 findings.extend(lint_servers(servers).into_iter().map(|(_, finding)| {
                     (
                         None,
@@ -354,6 +431,8 @@ pub fn lint_artifact(frontmatter: &serde_json::Value, subagent: bool) -> FileLin
                         },
                     )
                 }));
+            } else if !entry.is_string() {
+                invalid += 1;
             }
         }
     }
@@ -365,8 +444,8 @@ pub fn lint_artifact(frontmatter: &serde_json::Value, subagent: bool) -> FileLin
     }
 }
 
-fn parse_artifact(path: &Path) -> Result<Option<serde_json::Value>, &'static str> {
-    let Some(bytes) = super::read(path)? else {
+fn parse_artifact(path: &Path, scan: &mut Scan) -> Result<Option<serde_json::Value>, &'static str> {
+    let Some(bytes) = scan.read(path)? else {
         return Ok(None);
     };
     let text = std::str::from_utf8(&bytes).map_err(|_| "invalid_encoding")?;
@@ -379,19 +458,18 @@ fn parse_artifact(path: &Path) -> Result<Option<serde_json::Value>, &'static str
 
 /// Subagent files under `.claude/agents`, which Claude Code scans
 /// recursively. The walk stops at a fixed depth and file count.
-fn agent_files(dir: &Path) -> (Vec<PathBuf>, usize) {
+fn agent_files(dir: &Path, scan: &mut Scan) -> (Vec<PathBuf>, usize) {
     let mut files = Vec::new();
     let mut pending = vec![(dir.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        let mut entries = scan.entries(&dir);
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
             let Ok(kind) = entry.file_type() else {
+                scan.incomplete = true;
                 continue;
             };
+            scan.incomplete |= kind.is_symlink() || (kind.is_dir() && depth >= 3);
             let path = entry.path();
             if kind.is_dir() && depth < 3 {
                 pending.push((path, depth + 1));
@@ -406,13 +484,18 @@ fn agent_files(dir: &Path) -> (Vec<PathBuf>, usize) {
     (files, dropped)
 }
 
-fn skill_files(dir: &Path) -> (Vec<(String, PathBuf)>, usize) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (Vec::new(), 0);
-    };
-    let mut files: Vec<(String, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+fn skill_files(dir: &Path, scan: &mut Scan) -> (Vec<(String, PathBuf)>, usize) {
+    let mut files: Vec<(String, PathBuf)> = scan
+        .entries(dir)
+        .into_iter()
+        .filter(|entry| {
+            let Ok(kind) = entry.file_type() else {
+                scan.incomplete = true;
+                return false;
+            };
+            scan.incomplete |= kind.is_symlink();
+            kind.is_dir()
+        })
         .map(|entry| {
             (
                 safe_name(&entry.file_name().to_string_lossy()),
@@ -433,6 +516,7 @@ pub(super) fn add_servers(
     label: &str,
     servers: &serde_json::Map<String, serde_json::Value>,
 ) -> Vec<String> {
+    summary.incomplete |= !servers.values().all(valid_server);
     let findings = lint_servers(servers);
     let mut names = Vec::new();
     for (name, _) in &findings {
@@ -458,8 +542,9 @@ pub(super) fn lint_server_file(
     path: &Path,
     label: &str,
     summary: &mut super::Summary,
+    scan: &mut Scan,
 ) -> Vec<String> {
-    let bytes = match super::read(path) {
+    let bytes = match scan.read(path) {
         Ok(None) => return Vec::new(),
         Ok(Some(bytes)) => bytes,
         Err(class) => {
@@ -474,6 +559,7 @@ pub(super) fn lint_server_file(
             return Vec::new();
         }
     };
+    summary.incomplete |= !value.is_object();
     match value.get("mcpServers") {
         None => {
             summary.statuses.push(format!("{label}=0 servers"));
@@ -504,17 +590,19 @@ const SKIPPED_DIRECTORIES: &[&str] = &[
 /// works on files in that subdirectory:
 /// <https://code.claude.com/docs/en/skills#discovery-from-parent-and-nested-directories>.
 /// The walk stops at a fixed depth and file count.
-fn nested_skill_files(root: &Path) -> (Vec<(String, PathBuf)>, usize) {
+fn nested_skill_files(root: &Path, scan: &mut Scan) -> (Vec<(String, PathBuf)>, usize) {
     let mut files = Vec::new();
     let mut pending = vec![(root.to_path_buf(), String::new(), 0usize)];
     while let Some((dir, relative, depth)) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        let mut entries = scan.entries(&dir);
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries {
-            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let Ok(kind) = entry.file_type() else {
+                scan.incomplete = true;
+                continue;
+            };
+            if !kind.is_dir() {
+                scan.incomplete |= kind.is_symlink() && entry.file_name() == ".claude";
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -524,7 +612,9 @@ fn nested_skill_files(root: &Path) -> (Vec<(String, PathBuf)>, usize) {
             let path = entry.path();
             if name == ".claude" {
                 if depth > 0 {
-                    for (skill, file) in skill_files(&path.join("skills")).0 {
+                    let (skills, dropped) = skill_files(&path.join("skills"), scan);
+                    scan.incomplete |= dropped > 0;
+                    for (skill, file) in skills {
                         files.push((format!("claude-nested:{relative}:skill:{skill}"), file));
                     }
                 }
@@ -549,14 +639,18 @@ fn nested_skill_files(root: &Path) -> (Vec<(String, PathBuf)>, usize) {
 
 /// Lint every repository artifact and add it to `summary`. Returns the
 /// names of the flagged `.mcp.json` servers.
-pub(super) fn lint_project(root: &Path, summary: &mut super::Summary) -> Vec<String> {
-    let flagged = lint_server_file(&root.join(".mcp.json"), "mcp-project", summary);
+pub(super) fn lint_project(
+    root: &Path,
+    summary: &mut super::Summary,
+    scan: &mut Scan,
+) -> Vec<String> {
+    let flagged = lint_server_file(&root.join(".mcp.json"), "mcp-project", summary, scan);
     let claude = root.join(".claude");
-    let (skills, dropped) = skill_files(&claude.join("skills"));
+    let (skills, dropped) = skill_files(&claude.join("skills"), scan);
     if dropped > 0 {
         summary.unreadable("claude-project:skills", "over_64_files_not_read");
     }
-    let (nested, nested_dropped) = nested_skill_files(root);
+    let (nested, nested_dropped) = nested_skill_files(root, scan);
     if nested_dropped > 0 {
         summary.unreadable("claude-nested:skills", "over_64_files_not_read");
     }
@@ -565,7 +659,7 @@ pub(super) fn lint_project(root: &Path, summary: &mut super::Summary) -> Vec<Str
         .map(|(name, path)| (format!("claude-project:skill:{name}"), path))
         .chain(nested);
     for (label, path) in skills {
-        match parse_artifact(&path) {
+        match parse_artifact(&path, scan) {
             Ok(None) => {}
             Ok(Some(frontmatter)) => {
                 summary.add_artifact(&label, lint_artifact(&frontmatter, false))
@@ -573,7 +667,7 @@ pub(super) fn lint_project(root: &Path, summary: &mut super::Summary) -> Vec<Str
             Err(class) => summary.unreadable(&label, class),
         }
     }
-    let (agents, dropped) = agent_files(&claude.join("agents"));
+    let (agents, dropped) = agent_files(&claude.join("agents"), scan);
     if dropped > 0 {
         summary.unreadable("claude-project:agents", "over_64_files_not_read");
     }
@@ -583,7 +677,7 @@ pub(super) fn lint_project(root: &Path, summary: &mut super::Summary) -> Vec<Str
             .map(|stem| safe_name(&stem.to_string_lossy()))
             .unwrap_or_else(|| "?".into());
         let label = format!("claude-project:agent:{name}");
-        match parse_artifact(&path) {
+        match parse_artifact(&path, scan) {
             Ok(None) => {}
             Ok(Some(frontmatter)) => {
                 summary.add_artifact(&label, lint_artifact(&frontmatter, true))

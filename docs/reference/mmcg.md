@@ -628,14 +628,56 @@ in the client.
   hooks. Codex `features.hooks = false` turns off Codex hooks. Turned-off
   hooks are still listed, at most as warnings, with `turned off` after them,
   so a dangerous hook stays visible before someone turns hooks back on.
-- Codex runs a hook only after the person trusts its hash. Doctor cannot see
-  that trust state, so it reports every hook it finds.
+- Doctor reports every configured Codex hook, even when Codex has a saved
+  trust decision. It reads `[hooks.state]` as metadata, so those records
+  do not count as event handlers.
 - A hook in `~/.claude/settings.json` or `~/.codex/hooks.json` applies to every
   project, so one bad user hook now fails `doctor` in every project.
 
 When Mastermind's own hooks are not installed but other hooks are, the
 `Claude hook readiness` and `Codex hook readiness` checks say how many other
 hooks there are instead of only "not configured".
+
+### Review settings warnings
+
+If you want to keep specific settings, you can mark the current warnings in
+`permission rules` and `client hooks` as reviewed together. Run these commands
+from the project root.
+
+1. Run `mastermind doctor --review-settings`. It lists every finding, including
+   those beyond the first 20 in each check. With `--json` you get `findings`
+   and `id`. Neither the preview nor ordinary `doctor` saves a review.
+2. Check the original rules and commands in the named files. The preview
+   leaves out arguments, URLs and credentials. If you accept all the warnings,
+   run `mastermind doctor --accept-settings <ID>` with the ID from the preview.
+3. Run `mastermind doctor`. The two checks keep their usual summaries. A
+   matching warning now shows `reviewed for this project` with status `ok`.
+   Use `--review-settings` again to see the full list.
+
+To restore the warnings, run `mastermind doctor --forget-settings-review`.
+These actions only change how doctor reports warnings. Client permissions,
+hook trust, capture grants and all other checks stay the same.
+
+Doctor saves one digest per project in `~/.mastermind/doctor-reviews/`.
+It checks the canonical root, review policy version, input paths, settings,
+findings and the resolved `mastermind` launcher on its own `PATH`. Changes
+to any of these bring the warnings back. A stale ID cannot replace a review.
+The digest covers the Codex settings sections listed above, including hook
+state. For `.claude.json` it covers only user servers and this project's
+servers and approvals. It ignores account and history changes. Changing the
+contents of an external script or executable at the same path can go undetected.
+
+Doctor refuses a review on errors, including errors in disabled hooks, and
+on incomplete scans. Resolve unreadable files, malformed entries and missing
+plugin components before trying again. If an enabled Claude plugin has
+several different installation paths for the current user or project, doctor
+still checks the first selected installation but refuses to record a review.
+Resolve the conflicting installations and preview the settings again.
+
+The review requires all findings to fit within the scan limits, including 64 plugins, 512 hook findings per source,
+4,096 input paths and 1,024 findings of up to 512 bytes each. A linked,
+corrupt or incorrectly owned record cannot suppress a warning. Check the
+directory and record permissions before retrying.
 
 ### Commands
 

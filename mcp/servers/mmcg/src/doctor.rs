@@ -239,7 +239,7 @@ pub fn run_with_index(root: &Path, mmcg_binary: &Path, index_path: &Path) -> Rep
     let workflow_audit = crate::workflow_audit::audit_workflow_for_doctor(root);
     let index = DoctorIndex::inspect(index_path);
     let locations = crate::permission_lint::Locations::from_environment(root);
-    let hooks = crate::permission_lint::hooks::read_all(&locations);
+    let (hooks, [permissions, client_hooks]) = crate::permission_lint::review::checks(&locations);
     let mut checks = vec![
         check_binary(),
         check_path_entries(),
@@ -252,8 +252,8 @@ pub fn run_with_index(root: &Path, mmcg_binary: &Path, index_path: &Path) -> Rep
     checks.extend(instruction_checks(root));
     checks.extend([
         check_mcp_config(root),
-        crate::permission_lint::check(&locations),
-        crate::permission_lint::hooks::check(&hooks),
+        permissions,
+        client_hooks,
         check_mcp_handshake(index_path, mmcg_binary, &index),
         check_workflow_mcp_contract(&workflow_audit),
         check_workflow_runtime_contract(&workflow_audit),

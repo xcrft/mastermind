@@ -153,10 +153,7 @@ pub fn with_workflow_block(text: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// Strip the HTML-comment "instructions to the user" block from a template so
-/// the written file contains only what the adopter uses. Looks for
-/// `<!-- ─── COPY FROM HERE ─── -->` … `<!-- ─── COPY TO HERE ─── -->`; returns
-/// the text unchanged if absent.
+/// Return the marked part of the template, or the whole file if it has no opening marker.
 pub fn strip_comment(text: &str) -> String {
     const MARKER_OPEN: &str = "<!-- ─── COPY FROM HERE ─── -->";
     const MARKER_CLOSE: &str = "<!-- ─── COPY TO HERE ─── -->";
@@ -416,10 +413,7 @@ mod tests {
         assert_eq!(workflow_block_state(&file).unwrap(), WorkflowBlock::Current);
     }
 
-    /// CONTEXT stays stack-agnostic: one scaffold for every detected stack.
-    /// Stack facts and commands are derivable and belong in CLAUDE.md;
-    /// per-stack templates caused unverified assumptions and schema drift in
-    /// durable project memory.
+    // Stack-specific commands belong in the client instructions.
     #[test]
     fn context_template_carries_the_lean_contract() {
         for heading in ["## Identity", "## Active goals", "## Decision log"] {

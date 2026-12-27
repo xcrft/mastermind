@@ -1,5 +1,3 @@
-//! A small coordinator over scaffold, setup, hooks and the managed miner.
-
 use mmcg::miner::hooks::{self, background, RefinerConfig};
 use mmcg::onboarding::{self, Mining, Session, Settings};
 use serde_json::{json, Value};
@@ -17,10 +15,11 @@ pub struct Options {
     /// Client to connect. Defaults to the active client, or installed native clients.
     #[arg(long, value_parser = ["claude", "codex", "all", "none"])]
     client: Option<String>,
-    /// task mines in the current agent task, on starts a separate miner, capture records locally, off disables hooks.
+    /// Pick how to learn preferences. Use task for the active agent, on for a
+    /// separate worker, capture to record locally or off to disable hooks.
     #[arg(long, value_parser = ["off", "capture", "task", "on"])]
     mining: Option<String>,
-    /// native uses each captured client's login and model for mining and refinement.
+    /// Use native to run mining and refinement with each client’s login and model.
     #[arg(long, value_parser = ["native", "claude", "codex"])]
     provider: Option<String>,
     /// Maximum provider attempts per client run. Repeated init never renews a run.

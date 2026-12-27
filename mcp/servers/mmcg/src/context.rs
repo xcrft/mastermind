@@ -778,7 +778,6 @@ mod tests {
 
     #[test]
     fn shrink_person_budget_shrinks_even_when_the_given_budget_had_slack() {
-        // Regression: shrinking a 2327 budget by 4 still held the same 2212-token view.
         let view_tokens = 2212;
         let overflow = 4;
         let reduced = shrink_person_budget(view_tokens, overflow);
@@ -981,8 +980,6 @@ mod tests {
         })
     }
 
-    /// Builds a packet the way `fit_person_layer` would with a single,
-    /// un-shrunk call, for the two pre-fix comparisons below.
     fn fake_packet_with_person(budget: u32, person_budget_tokens: usize) -> Value {
         let mut packet = fake_packet(budget);
         packet["layers"]["person"] = fake_view(person_budget_tokens).unwrap();
@@ -1020,7 +1017,7 @@ mod tests {
 
     #[test]
     fn fit_person_layer_fixes_the_shrink_from_initial_and_whole_layer_regressions() {
-        // Tuned to overflow on the first call; both pre-fix formulas stay over budget.
+        // Neither the initial allowance nor the wrapper size measures the payload itself.
         let budget = 3220u32;
         let initial = (budget as u64).saturating_sub(FAKE_NON_PERSON_TOKENS) as usize;
 
@@ -1032,7 +1029,6 @@ mod tests {
         );
         let overflow = estimated - budget as u64;
 
-        // Pre-fix #1: shrink from `initial`.
         let old_reduced = initial.saturating_sub((overflow + PERSON_SHRINK_SLACK_TOKENS) as usize);
         let old_packet = fake_packet_with_person(budget, old_reduced);
         let old_estimated = old_packet["budget"]["estimated_tokens"].as_u64().unwrap();
@@ -1041,7 +1037,6 @@ mod tests {
             "shrinking from `initial` must still be over budget at {budget}"
         );
 
-        // Pre-fix #2: shrink from the whole wrapped layer.
         let whole_layer_tokens = serde_json::to_vec(&packet["layers"]["person"])
             .unwrap()
             .len()
@@ -1057,7 +1052,6 @@ mod tests {
             "shrinking from the whole wrapped layer must still be over budget at {budget}"
         );
 
-        // The fix: shrink from the view's own payload.
         let mut fixed_packet = fake_packet(budget);
         fit_person_layer(&mut fixed_packet, budget, initial, fake_view).unwrap();
         let fixed_estimated = fixed_packet["budget"]["estimated_tokens"].as_u64().unwrap();

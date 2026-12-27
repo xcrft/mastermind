@@ -287,9 +287,7 @@ pub fn scaffold(root: &Path, opts: InitOpts) -> Result<ScaffoldReport, Box<dyn s
                         stats.files_failed
                     ));
                 }
-                // Report the index's *totals* (from the db), not just this run's
-                // delta — an incremental no-op indexes 0 files but the index is
-                // still fully populated, and "indexed 0 files" reads as empty.
+                // An unchanged index still has files and symbols to report.
                 let files = store.file_count().unwrap_or(stats.files_indexed);
                 let symbols = store.symbol_count().unwrap_or(stats.symbols_total);
                 if stats.files_indexed == 0 {
@@ -390,9 +388,7 @@ fn refresh_project_history(root: &Path, db_path: &Path) -> Result<u32, String> {
         .map_err(|error| error.to_string())
 }
 
-/// A detected stack: a rich human label (`node (react)`, `python (django)`,
-/// `rust`) plus the lean CONTEXT.md template to scaffold (bespoke where we ship
-/// one, else the generic scaffold).
+/// The stack label guides the optional draft. All stacks use the same context template.
 struct Stack {
     label: String,
     warnings: Vec<String>,

@@ -535,7 +535,7 @@ pub struct IndexStats {
     pub concept_contract_rebuilt: bool,
     /// Languages whose owned documentation contributes normalized concept terms.
     pub concept_documentation_supported_languages: String,
-    /// Searchable documentation documents present after the run.
+    /// Searchable documentation entries present after the run.
     pub concept_documentation_indexed: u32,
     /// Candidates omitted because they matched a credential pattern.
     pub concept_documentation_secret_omitted: u32,
@@ -763,7 +763,6 @@ impl Indexer {
         store.clear_indexed_commit().map_err(store_error)?;
         let commit_before = self.worktree_commit(store)?;
 
-        // Phase 1: walk filesystem
         let inventory = {
             let interrupted = || store.work_interrupted();
             let control = ReadControl {
@@ -796,8 +795,6 @@ impl Indexer {
         };
         let candidates = inventory.sources;
 
-        // Phase 2: classify candidates serially (cheap — one lookup per file).
-        // Builds (to_parse, current_paths) for phases 3-5.
         let mut to_parse: Vec<PathBuf> = Vec::new();
         let mut current_paths: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(candidates.len());
@@ -842,7 +839,6 @@ impl Indexer {
                     stats.files_failed += 1;
                     push_failed_source(&mut stats.failed_sources, &rel, &error);
                     if is_unindexable_source(inspection_root, path, control) {
-                        // Never indexed, so phase 5 purges any old rows.
                         stats.files_unindexable += 1;
                         push_path_sample(&mut stats.unindexable_paths, &rel);
                     } else {
@@ -975,7 +971,6 @@ impl Indexer {
                         }
                     }
                     // Parsing checks the whole file, admission only a prefix.
-                    // A skipped source leaves the index in phase 5.
                     Err(IndexError::Skipped(IndexSkipReason::Binary)) => {
                         current_paths.remove(&rel);
                         stats.files_skipped_binary += 1;
@@ -996,8 +991,7 @@ impl Indexer {
             }
         }
 
-        // Phase 5: purge orphans (in index, no longer on disk). Safe only after a
-        // FULL root scan — a partial scan would wrongly purge the unscanned subtree.
+        // Only a full scan can distinguish a deleted file from an unvisited one.
         ensure_indexing_active(store)?;
         let indexed = store.indexed_paths().map_err(store_error)?;
         for path in indexed {
@@ -1010,9 +1004,6 @@ impl Indexer {
         ensure_indexing_active(store)?;
         self.reconcile_opaque_enums_locked(store)?;
 
-        // Phase 6: refresh the one durable Markdown search corpus. Task specs
-        // are indexed as `task_spec` rows and queried through the same bounded
-        // inventory and freshness contract as the rest of project history.
         ensure_indexing_active(store)?;
         let history = self.project_history_locked(store)?;
         stats.history_entries_indexed = history.indexed;
@@ -1916,11 +1907,9 @@ pub(crate) fn tracked_relative_paths(
     Ok(paths)
 }
 
-// Outside Git the walk is the inventory, so it must not read `.ignore`, which
-// Git never reads. The watcher filters events with these rules in every root.
-// ponytail: inside a work tree they can drop events for files that only a
-// `.gitignore` above the work tree excludes. MCP admission still refreshes on
-// the next query; ask Git per event if watch mode must catch them.
+// Ignore .ignore files to match Git. The watcher also applies parent .gitignore
+// rules, so it can miss a tracked file excluded above the worktree. The next
+// managed MCP refresh reconciles these paths against Git.
 pub(crate) fn source_walk_builder(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
@@ -4203,10 +4192,7 @@ def placeholder():
 
     #[test]
     fn jsx_files_indexed_as_javascript() {
-        // Regression: `.jsx` stored under language "jsx" — not in the MCP
-        // `language` enum, never matches a `language: "javascript"` filter — so
-        // `.jsx` defs silently vanished from language-scoped queries (the exact
-        // case the filter exists for: monorepo collisions).
+        // MCP uses the javascript language filter for both .js and .jsx.
         let (dir, db) = setup("jsx_as_js");
         fs::write(
             dir.join("App.jsx"),

@@ -1,35 +1,5 @@
-//! `mastermind doctor` — environment health-check for setup adoption.
-//!
-//! Runs fail-soft checks against the project at `root` (CWD by default) and
-//! prints a structured report. Checks are independent — one failure does NOT
-//! abort the rest. Exit code 0 unless any check returns `Fail`.
-//!
-//! Checks (in order):
-//!
-//! | # | Name                  | Catches                                                |
-//! |---|-----------------------|--------------------------------------------------------|
-//! | 1 | `mmcg binary`          | sanity — we're running, report our version             |
-//! | 2 | `PATH entries`         | names relative entries, which executable lookup skips   |
-//! | 3 | `index database`       | selected index is a valid current-schema database       |
-//! | 4 | `index repository`     | selected index belongs to the requested repository     |
-//! | 5 | `symbols indexed`      | non-empty index (catches "I ran init but not index")   |
-//! | 6 | `index freshness`      | structural, concept, and durable-history data is current |
-//! | 7 | `gitignore`            | `.mastermind/` is excluded from VCS                    |
-//! | 8 | `CLAUDE.md`, `AGENTS.md` | managed workflow block matches the template in each saved client's file |
-//! | 9 | `MCP config`           | mmcg registered in `~/.claude.json` (user) or `./.mcp.json` (project) |
-//! | 10 | `permission rules`    | client settings, repository skills, subagents and MCP servers that let code run or secrets leave without asking |
-//! | 11 | `client hooks`        | hooks Mastermind did not install, and hooks that download and run code |
-//! | 12 | `MCP serve handshake` | spawning `mastermind serve` responds to `initialize` + `tools/list` |
-//! | 13 | `subagent MCP scoping` | every subagent `mcpServers:` entry names a registered server |
-//! | 14 | `subagent runtime contract` | Mastermind agents pin model, tools, turns, effort, and exact mmcg access |
-//! | 15 | `style profile`       | author's `~/.mastermind/style.md` has fallen behind their commits |
-//! | 16 | `profile budget`      | the configured `mmcg_profile` budget cannot deliver every eligible rule |
-//! | 17 | `Claude hook readiness` | optional native registration, capture, session, refiner and miner state |
-//! | 18 | `Codex hook readiness` | the same independent boundaries for Codex |
-//! | 19 | `capture fence markers` | capture markers in every project, and prefixes with no known grant |
-//! | 20 | `project lessons`      | malformed, secret-like, truncated or unreadable project lessons |
-//!
-//! Human-readable by default; `--json` switches to a machine-parseable format.
+//! Run every setup check even if one fails, so a single report lists all repairs.
+//! Warnings alone do not change the exit status.
 
 use serde::Serialize;
 use std::path::Path;
@@ -557,8 +527,6 @@ fn profile_budget_check(summary: &crate::miner::profile::DeliverySummary, budget
         hint,
     }
 }
-
-// ----- individual checks ---------------------------------------------------
 
 fn check_binary() -> Check {
     Check {
@@ -1576,8 +1544,6 @@ fn perform_handshake(child: &mut std::process::Child) -> Result<usize, String> {
     }
 }
 
-// ----- helpers -------------------------------------------------------------
-
 fn format_bytes(n: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = KB * 1024;
@@ -1725,12 +1691,7 @@ mod tests {
 
     fn tmp() -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
-        // Process-global monotonic counter. `process::id()` is identical across
-        // cargo's parallel test threads, and the nanosecond clock can collide
-        // when two threads land in the same bucket — the root cause of the old
-        // `check_gitignore` flake, where one test's `remove_dir_all` wiped
-        // another's working dir mid-run. `fetch_add` hands every call a distinct
-        // value, so no two `tmp()` invocations resolve to the same directory.
+        // Parallel tests share a PID and can read the same clock tick.
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
             "mmcg-doctor-{}-{}-{}",

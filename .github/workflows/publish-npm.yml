@@ -1,21 +1,5 @@
-# Build prebuilt mmcg binaries for every supported target, assemble npm
-# platform packages from them, smoke the wrapper end-to-end, then publish
-# the root and platform packages with the same version.
-#
-# Tag-driven: pushing `npm-v<semver>` (e.g. `npm-v0.22.0`) triggers verify
-# + publish. `workflow_dispatch` always runs verify-only so
-# the assembly + smoke path can be tested before tagging.
-#
-# Setup (one-time before first publish):
-#   Settings → Environments → `npm-prod` → Secrets → NPM_TOKEN
-#     Generate at https://www.npmjs.com/settings/<your-user>/tokens
-#     Token type: Automation (bypasses 2FA on publish — required for CI)
-#   Settings → Environments → `npm-prod` → Required reviewers (recommended)
-#     Adds a human approval gate between matrix-build and publish.
-#
-# Release procedure: scripts/README.md, "Cutting a release".
-#
-# Tag-version-match guard prevents shipping a mismatched release.
+# A manual run builds and tests the packages. Only an npm-v* tag can publish them.
+# See scripts/README.md for the npm-prod environment and release steps.
 
 name: Publish @xcraftmind/mastermind to npm
 
@@ -55,11 +39,7 @@ jobs:
             runner: macos-latest
             artifact: mmcg
             install_musl: false
-          # Intel macOS — cross-compiled from the arm64 runner (`rustup target
-          # add x86_64-apple-darwin`). No scarce/slow Intel runner needed; the
-          # macOS SDK ships both arch slices so the bundled SQLite + tree-sitter
-          # C sources compile fine. Build-only (the arm64 host can't run x64
-          # tests without Rosetta, and we don't need to for a release build).
+          # The Apple Silicon runner can cross-compile for Intel but needs Rosetta to run those tests.
           - target: x86_64-apple-darwin
             runner: macos-latest
             artifact: mmcg

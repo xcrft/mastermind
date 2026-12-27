@@ -5482,8 +5482,8 @@ impl Store {
                     Some("another process is writing the index".into()),
                 ));
             }
-            // ponytail: polling, std has no timed file lock. 25 ms bounds the
-            // extra wait after the other writer finishes.
+            // The standard library has no timed file lock. The poll interval limits the
+            // extra wait after another writer releases the lock.
             std::thread::sleep(WRITER_LOCK_POLL);
         }
     }
@@ -15440,12 +15440,8 @@ mod tests {
 
     #[test]
     fn normalized_documentation_from_case_folding_marks_passes_commit_validation() {
-        // Regression: a docstring containing Turkish `İ` (U+0130) used to fold to a
-        // term with a trailing U+0307 combining mark, which `valid_documentation_search`
-        // rejected at commit time. The reject failed the whole file, so the index
-        // stayed stale and every pre-flight was blocked. The producer and the
-        // validator share one character contract, so any normalized value is
-        // committable by construction.
+        // Lowercasing İ produces two code points. Commit validation must accept
+        // terms produced by the same normalizer that feeds search.
         for source in [
             "İstanbul words list",
             "GÜI İÇİN başlık",

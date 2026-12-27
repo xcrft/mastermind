@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
-# Install the just-published root package from the public npm registry and run
-# real revision-bound adapter/signature/import flow plus a two-repository team
-# graph. This never consumes local tarballs, so a green result proves registry
-# visibility, optional-platform resolution, the native binary, and the shipped
-# CLI surface together.
+# Use the public registry so this also tests platform package resolution after release.
 
 set -euo pipefail
 

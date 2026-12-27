@@ -3843,13 +3843,9 @@ def write_report(path: Path, report: dict) -> None:
         os.close(parent_descriptor)
 
 
-# ----- fixture lifecycle ----------------------------------------------------
-
-
 def _run_git(
     args: list[str], cwd: Path, *, git_binary: str | Path = "git"
 ) -> None:
-    """Run git with our scrubbed environment. Raises on non-zero exit."""
     process = run_bounded(
         [str(git_binary), *args],
         cwd=cwd,
@@ -3912,7 +3908,6 @@ def setup_fixture(
     tmp = Path(tempfile.mkdtemp(prefix=f"mmcg-eval-{fixture_name}-"))
     complete = False
     try:
-        # Phase 1: baseline tree.
         _copy_tree_into(baseline_src, tmp)
         _run_git(
             ["init", "-q", "--initial-branch=main"],
@@ -3923,9 +3918,7 @@ def setup_fixture(
         _run_git(["commit", "-q", "-m", "baseline"], tmp, git_binary=git_binary)
         _run_git(["tag", baseline_ref], tmp, git_binary=git_binary)
 
-        # Phase 2: replace working tree with `after` variant content.
-        # We wipe everything except `.git/` then re-overlay so deletions are
-        # reflected too (e.g. a variant that removes a file present in baseline).
+        # Copying over the baseline would hide files deleted by the variant.
         for entry in tmp.iterdir():
             if entry.name == ".git":
                 continue
@@ -3951,10 +3944,7 @@ def setup_fixture(
         elif staged_paths:
             _run_git(["add", "--", *staged_paths], tmp, git_binary=git_binary)
 
-        # Phase 3: build an mmcg index of the after-tree so the auditor can run
-        # real `mmcg_callers` / `mmcg_search` against the working state and
-        # compare against the spec's pre-edit snapshot. Failure here is non-fatal
-        # — the auditor can still operate on `git diff` alone.
+        # The auditor can fall back to git diff if the updated tree cannot be indexed.
         if mmcg_binary is not None:
             try:
                 _build_mmcg_index(tmp, mmcg_binary=mmcg_binary)
@@ -4140,9 +4130,6 @@ def _copy_tree_into(src: Path, dst: Path) -> None:
 
 def teardown_fixture(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
-
-
-# ----- renderers ------------------------------------------------------------
 
 
 def render_intake_input(inp: dict) -> str:
@@ -4553,8 +4540,6 @@ def render_auditor_input(
     )
 
 
-# ----- verdict extraction ---------------------------------------------------
-
 _AUDIT_BLOCK_RE = re.compile(
     r"<!--\s*mastermind:audit-begin\s*-->.*?```ya?ml(.*?)```.*?<!--\s*mastermind:audit-end\s*-->",
     re.S,
@@ -4802,9 +4787,6 @@ def code_comment_policy_reasons(output: str, policy: dict) -> list[str]:
         if phrase.lower() in comment_text.lower():
             reasons.append(f"forbidden comment phrase present: {phrase!r}")
     return reasons
-
-
-# ----- per-case evaluator ---------------------------------------------------
 
 
 def failed_evaluation_result(

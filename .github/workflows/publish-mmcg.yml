@@ -1,28 +1,5 @@
-# Publish the `mmcg` crate to crates.io.
-#
-# Trigger: pushing a tag of the form `mmcg-v<semver>`, e.g. `mmcg-v0.6.0`.
-# The tag MUST match the `version` field in `mcp/servers/mmcg/Cargo.toml`; the
-# verify job hard-fails otherwise to prevent shipping a mismatched release.
-#
-# Setup (one-time):
-#   Settings → Environments → `prod` → Secrets → CARGO_REGISTRY_TOKEN
-#     Get the token from https://crates.io/me (API tokens).
-#   Optional but recommended: add a "Required reviewers" rule on the `prod`
-#   environment so a human approves before the exact artifact upload runs.
-#
-# Layout: three jobs.
-#   `verify` runs always (tag check, validator, package). It prepares
-#     Cargo registry metadata beside the verified `.crate` and seals both with
-#     SHA-256. No secrets, no environment. Tests are not repeated here: they
-#     ran in push CI on the same commit, and `publish` requires that CI green.
-#   `publish` only runs if verify passes, downloads those exact bytes, checks
-#     their hashes, and uploads the verified `.crate` through Cargo's documented
-#     registry Web API. It never asks `cargo publish` to package the source again.
-#   `registry-smoke` has no release environment, token, or OIDC permission. It
-#     installs the public crates.io version into an isolated Cargo home and runs
-#     the shipped binary after publication.
-#
-# Release procedure: scripts/README.md, "Cutting a release".
+# Publish the exact archive from the verify job. Repackaging would change the bytes.
+# See scripts/README.md for release tags and the prod environment.
 
 name: Publish mmcg to crates.io
 

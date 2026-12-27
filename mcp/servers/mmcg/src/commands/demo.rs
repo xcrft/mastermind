@@ -2,8 +2,6 @@ use mmcg::{indexer::Indexer, queries, store::Store};
 use std::fs;
 use std::path::PathBuf;
 
-// ---- fixture: hallucinated-symbol ------------------------------------------
-
 const CHECKOUT_GO: &str = "\
 // Package checkout handles order placement and validation.\n\
 package checkout\n\
@@ -36,8 +34,6 @@ func CancelOrder(id string) error {\n\
 \t}\n\
 \treturn nil\n\
 }\n";
-
-// ---- fixture: scope-creep --------------------------------------------------
 
 const ROUTER_TS: &str = "\
 import { Router, Request, Response } from 'express';\n\
@@ -75,8 +71,6 @@ export function disconnect(): void {\n\
     connected = false;\n\
 }\n";
 
-// ---- fixture: stale-find-block ---------------------------------------------
-
 const AUTH_PY: &str = "\
 class UserService:\n\
     \"\"\"User authentication service.\"\"\"\n\
@@ -88,8 +82,6 @@ class UserService:\n\
     def logout(self, user_id: str) -> None:\n\
         \"\"\"Log out a user.\"\"\"\n\
         pass\n";
-
-// ---- fixture: vacuous-test -------------------------------------------------
 
 const SESSION_RS: &str = "\
 use std::collections::HashMap;\n\
@@ -117,8 +109,6 @@ impl SessionStore {\n\
         self.sessions.len()\n\
     }\n\
 }\n";
-
-// ---- fixture: signature-drift ----------------------------------------------
 
 const API_TS: &str = "\
 export interface FetchOptions {\n\
@@ -152,8 +142,6 @@ export async function authCheck(id: string): Promise<string> {\n\
     return fetchUser(id);\n\
 }\n";
 
-// ---- helpers ---------------------------------------------------------------
-
 fn make_tmp(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!("mastermind-demo-{}-{}", tag, std::process::id()));
     let _ = fs::remove_dir_all(&p);
@@ -166,8 +154,6 @@ fn open_indexed(tmp: &PathBuf) -> Result<Store, Box<dyn std::error::Error>> {
     Indexer::new(tmp).index_all(&mut store, false)?;
     Ok(store)
 }
-
-// ---- public entry point ----------------------------------------------------
 
 pub fn run(scenario: &str) -> Result<(), Box<dyn std::error::Error>> {
     match scenario {
@@ -182,8 +168,6 @@ pub fn run(scenario: &str) -> Result<(), Box<dyn std::error::Error>> {
         .into()),
     }
 }
-
-// ---- scenario: hallucinated-symbol -----------------------------------------
 
 fn hallucinated_symbol() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = make_tmp("hallucinated-symbol");
@@ -224,8 +208,6 @@ fn hallucinated_symbol() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
-
-// ---- scenario: scope-creep -------------------------------------------------
 
 fn git_cmd(dir: &std::path::Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let out = std::process::Command::new("git")
@@ -317,8 +299,6 @@ fn scope_creep() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-// ---- scenario: stale-find-block --------------------------------------------
-
 fn stale_find_block() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = make_tmp("stale-find-block");
     let src_dir = tmp.join("src");
@@ -359,8 +339,6 @@ fn stale_find_block() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
-
-// ---- scenario: vacuous-test ------------------------------------------------
 
 fn vacuous_test() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = make_tmp("vacuous-test");
@@ -411,8 +389,6 @@ fn vacuous_test() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
-
-// ---- scenario: signature-drift ---------------------------------------------
 
 fn signature_drift() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = make_tmp("signature-drift");

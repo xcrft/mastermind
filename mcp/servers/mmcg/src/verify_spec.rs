@@ -1,17 +1,6 @@
-//! `mastermind verify-spec` — pre-execution gate.
-//!
-//! **Deterministic, mechanical** version of the planner's pre-handoff
-//! prompt-discipline checks. The planner still does semantic judgment; this
-//! catches the symbol-missing / file-missing / section-empty / oversized-blast-
-//! radius class of bugs at the contract level.
-//!
-//! Verdict semantics:
-//! - `pass`  — no errors, no warnings
-//! - `warn`  — warnings only (e.g. large blast radius)
-//! - `fail`  — ≥1 error (missing symbol, missing file, empty mandatory section)
-//!
-//! Exit codes: 0 / 0 / 1. Warnings don't fail the gate by design — a 38-caller
-//! blast radius is a flag for the planner to read, not a block.
+//! Check a spec against the working tree and index before implementation.
+//! Missing required sections, files or symbols fail the check. A high caller
+//! count prompts a closer look but permits the task to proceed.
 
 use crate::spec::{self, ParsedSpec, SymbolClaim, TouchEntry};
 use crate::spec_removals;
@@ -22,13 +11,10 @@ use serde::Serialize;
 use std::path::Path;
 use std::time::Instant;
 
-/// `blast_radius` warning threshold. 30 is empirical — touching a function with
-/// >30 callers is rarely "small"; the planner should acknowledge it in Notes.
+/// A widely used symbol warrants a review of its callers before editing.
 pub const BLAST_RADIUS_WARN: u32 = 30;
 
-/// Sections the spec template marks `*(MANDATORY ...)*` (minus "for non-trivial
-/// work" / "for production" qualifiers we can't evaluate). All must be present
-/// AND non-empty for verdict `pass`.
+/// Only unconditional requirements can be checked without knowing the task.
 pub const MANDATORY_SECTIONS: &[&str] = &[
     "Goals",
     "Alternatives Considered",
@@ -367,9 +353,8 @@ pub fn strict_check(spec: &ParsedSpec) -> Vec<Finding> {
     out
 }
 
-/// Run all Phase A checks against a parsed spec, using `store` as live truth and
-/// `repo_root` to resolve file existence. `store` optional — `None` skips the
-/// symbol-existence + blast-radius checks (verify-spec outside an indexed project).
+/// Without an index, preflight skips symbol and caller checks but still
+/// resolves files against `repo_root`.
 pub fn run(spec: &ParsedSpec, store: Option<&Store>, repo_root: &Path) -> Report {
     run_internal(spec, store, repo_root, Phase::Preflight, None)
 }
@@ -449,7 +434,6 @@ fn run_internal(
             }),
     );
 
-    // 1. Mandatory sections non-empty.
     let spec_mode = spec.frontmatter.as_ref().and_then(|f| f.mode.as_deref());
     for section in mandatory_sections_for_mode(spec_mode) {
         match spec::section_body(spec, section) {
@@ -466,7 +450,6 @@ fn run_internal(
         }
     }
 
-    // 3. Pre-edit snapshot symbols: existence, caller-count drift, blast radius.
     //    Two sources, both contribute findings:
     //    a) heuristic `## Pre-edit snapshot` bullets with lexical qualification
     //    b) frontmatter `touches[].symbols` with file+language scoping —
@@ -482,10 +465,7 @@ fn run_internal(
         }
     }
 
-    // 5. VERIFY commands — first token resolvable on `$PATH`. Soft warn: might be
-    //    a project-local script (`./scripts/check.sh`) that looks unresolved but
-    //    is fine. Covers heuristic phase-block `**VERIFY**: ...` lines AND
-    //    frontmatter `verify[]` `cmd:` entries (label-only entries skipped).
+    // A project-local check may be runnable even if its command is absent from PATH.
     for cmd in spec.declared_verify_commands() {
         check_verify_command(cmd, &mut warnings);
     }
@@ -1237,9 +1217,6 @@ verify:
 
     #[test]
     fn frontmatter_authoritative_ignores_prose_path_mentions() {
-        // Regression: prose like ``do not touch `README.md` `` used to flag
-        // README.md as a claimed file (heuristic union path). With frontmatter
-        // file scope, heuristic mentioned_files is ignored — frontmatter wins.
         let root = tmp();
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/x.rs"), "fn x(){}").unwrap();

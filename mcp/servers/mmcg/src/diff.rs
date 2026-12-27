@@ -1,33 +1,9 @@
-//! Symbol-level diff between a git ref and the current index.
+//! Match declarations by file, lexical parent, name and kind. Parse the Git
+//! blob with the same extractor that produced the current index.
 //!
-//! Given a `<git-ref>`, computes which symbols were **added**, **removed**, or
-//! had their **signature changed** between that ref and the on-disk index. Used
-//! by `mmcg_symbols_changed_since` so PR-review agents can answer "what symbols
-//! did this branch touch?" without grep-rolling the diff.
-//!
-//! Implementation:
-//! 1. `git diff --name-only <ref>..HEAD` → files changed in the range
-//! 2. For each file, fetch its blob at `<ref>` via `git show <ref>:<path>`
-//! 3. Parse the old blob through the same extractor (see [`parse_blob`])
-//! 4. Match declarations by lexical parent, name and kind against the index
-//!
-//! [`symbols_changed_in_worktree_controlled`] runs steps 2–4 over a `<ref>` →
-//! **working tree** file scope instead (uncommitted and untracked changes
-//! included).
-//! `audit-spec` uses it: post-flight runs before the commit step, so a
-//! commit-range scope is empty by construction there.
-//!
-//! Files absent at `<ref>` produce only "added" entries. Files deleted in HEAD
-//! produce only "removed" (the index has no current symbols for them).
-//!
-//! Limitations:
-//! - Only files where git reports a change. Pure metadata edits (chmod, rename)
-//!   without content change won't surface symbols.
-//! - Uses `git` via `subprocess` — fails fast if git isn't on PATH.
-//! - Signature comparison is exact-string; trivial reformatting (e.g. param
-//!   line wrapping) appears as a change.
-//! - Per-file resolution: a symbol moved `a.py`→`b.py` shows as removed-from-a
-//!   + added-to-b, not "moved".
+//! The working-tree variant includes uncommitted and untracked files for
+//! postflight. Moving a declaration across files counts as removal and addition.
+//! Signature comparisons are exact, so formatting alone can change a signature.
 
 use crate::bounded_fs::{read_repository_file, ReadControl, RootCapability};
 use crate::git::{

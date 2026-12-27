@@ -1,12 +1,5 @@
-//! Filesystem watcher — keeps the index fresh as files change.
-//!
-//! Architecture:
-//!   1. Subscribe to recursive filesystem events under `root`
-//!   2. Initial full index of `root`
-//!   3. Coalesce rapid-fire events per path with a 500ms debounce
-//!   4. Re-index files on Modify/Create, purge on Remove
-//!
-//! Runs in the foreground until stdin closes or Ctrl-C.
+//! Subscribe before the initial scan so edits during indexing enter the queue.
+//! Coalesce repeated events for the same path before refreshing the index.
 
 use crate::indexer::{
     extractor_for_path, store_error, IndexError, IndexStats, Indexer, SourceMatcher,
@@ -84,7 +77,7 @@ pub fn run(root: PathBuf, mut store: Store) -> Result<(), Box<dyn std::error::Er
             )
             .into());
         }
-        // Short timeout so we can also flush pending changes between events.
+        // Flush pending edits even when no further events arrive.
         match rx.recv_timeout(RX_TIMEOUT) {
             Ok(Ok(event)) => handle_event(
                 event,

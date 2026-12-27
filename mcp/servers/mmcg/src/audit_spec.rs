@@ -1,30 +1,6 @@
-//! `mastermind audit-spec` — post-execution mechanical audit.
-//!
-//! Handles the **deterministic** part of the audit contract: file-set
-//! comparison, pre-edit snapshot drift, symbol-level diff. The LLM auditor
-//! still does semantic judgment (does the test plan cover the new behavior? is
-//! the doc update sufficient?); this catches the "claimed file X but git diff
-//! doesn't show it" / "snapshot said 8 callers, now 5" bugs without needing
-//! prompt discipline.
-//!
-//! Inputs: parsed spec + git ref to compare against (typically `main` or the
-//! merge-base) + indexed `Store` for live symbol counts.
-//!
-//! The comparison runs `<ref>` → **working tree**, not `<ref>..HEAD`: the
-//! documented handoff is pre-flight → executor → post-flight, with the commit
-//! as a separate authorized step afterwards, so on the normal path HEAD is
-//! still the baseline and the executor's work is uncommitted. Staged, unstaged,
-//! and untracked changes all count as "changed" here.
-//!
-//! Outputs structured findings:
-//! - `unexpected_file` — file changed in git but not mentioned in spec
-//! - `missing_expected_file` — file mentioned in spec, not changed in git
-//! - `snapshot_caller_drift` — pre-edit snapshot count != post-edit count
-//! - `snapshot_signature_drift` — pre-edit signature != post-edit signature
-//! - `snapshot_symbol_gone` — pre-edit symbol no longer in the index
-//!
-//! Phase B (test/doc/observability plan validation, non-breaking API check) is
-//! deliberately out of scope for v1.
+//! Compare the approved spec with the working tree and the indexed symbols.
+//! Postflight can run before a commit, so staged, unstaged and untracked files
+//! all count. A reviewer still needs to judge whether the changes meet the goal.
 
 use crate::diff::{self, DiffError, SymbolDiff};
 use crate::executor_claims;
@@ -81,9 +57,7 @@ pub enum Finding {
         spec_says: u32,
         index_says: u32,
     },
-    /// Pre-edit snapshot signature != current signature of the same symbol.
-    /// May be intentional (executor changed param shape) or a side-effect — LLM
-    /// auditor decides; we flag the mechanical fact.
+    /// The reviewer decides whether the signature change was intentional.
     SnapshotSignatureDrift {
         symbol: String,
         spec_says: String,
@@ -566,17 +540,8 @@ fn run_internal(
         }
     }
 
-    // 1. File scope check — symmetric difference of declared files vs the files
-    //    that differ from the baseline on disk.
-    //
-    //    Frontmatter authoritative when present: `touches[].file` + `creates[]` +
-    //    `expected_docs[]` are the declared set. Heuristic mentioned_files
-    //    (backticked path tokens) is too noisy — picks up prose like
-    //    ``do not touch `README.md` `` and flags files the planner never claimed.
-    //
-    //    Filter `.mastermind/` from the diff side: local working state (index
-    //    DB, specs), universally gitignored in real projects; CI fixtures commit
-    //    it for test reasons.
+    // With explicit scope, a path quoted in prose may be a file to leave alone.
+    // Exclude local task records even when CI fixtures track them.
     let spec_files_owned: Vec<_> = crate::declared_files::paths(spec)
         .filter_map(|file| crate::declared_files::normalize(file).ok())
         .collect();
@@ -602,8 +567,6 @@ fn run_internal(
         }
     }
 
-    // 2. Pre-edit snapshot drift — for every claim with a count, compare
-    //    against live callers_of.
     for claim in &spec.pre_edit_snapshot {
         check_snapshot_claim(
             claim,
@@ -687,8 +650,6 @@ fn run_internal(
         }
     }
 
-    // 4. Test plan validation — extract test-function-name-shaped tokens from
-    //    Tests Plan, cross-reference against names in symbol_diff.added.
     if let Some(tests_body) = crate::spec::section_body(spec, "Tests Plan") {
         let planned = extract_planned_test_names(tests_body);
         let added_names: HashSet<&str> = symbol_diff
@@ -875,11 +836,7 @@ pub fn run_ci_with_report(
     Ok((verification.expect("CI verification requested"), report))
 }
 
-/// Run all Phase A checks against a parsed spec, plus executor-report
-/// mechanical checks when a report is given.
-///
-/// `git_ref` must resolve via `git rev-parse` in `repo_root` (baseline for
-/// symbols-changed-since). `store` is the live index at HEAD.
+/// Compare the working tree and its index against `git_ref` in `repo_root`.
 ///
 /// An executor report adds:
 ///  - Per-claim declaration-addition and compatible-call-candidate evidence
@@ -1130,8 +1087,6 @@ fn check_vacuous_tests(
         }
     }
 }
-
-// ----- evidence bundle ------------------------------------------------------
 
 /// Portable proof artifact written by `audit-spec --bundle`.
 ///
@@ -1875,7 +1830,6 @@ fn extract_planned_test_names(body: &str) -> Vec<String> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Pass 1: backticked tokens.
     let mut chars = prose.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if c != '`' {
@@ -1896,7 +1850,6 @@ fn extract_planned_test_names(body: &str) -> Vec<String> {
         }
     }
 
-    // Pass 2: bare `test_*` words (often in unbacked bullets).
     for word in prose.split(|c: char| !c.is_alphanumeric() && c != '_') {
         if is_test_name(word) && seen.insert(word.to_string()) {
             out.push(word.to_string());
@@ -2203,7 +2156,6 @@ Add caller2() in `src/lib.py`
         let s = spec::parse_str("spec.md", spec_body);
         let r = run_with_report(&s, &store, &dir, "baseline", None).unwrap();
 
-        // helper now has 2 callers — drift; scope_creep.py wasn't in spec.
         assert!(r.findings.iter().any(
             |f| matches!(f, Finding::UnexpectedFile { file } if file == "src/scope_creep.py")
         ));
@@ -2671,7 +2623,6 @@ Edit `src/lib.py`
             f,
             Finding::PlannedTestNotAdded { test } if test == "test_missing"
         )));
-        // test_foo WAS added — should not be flagged.
         assert!(!r.findings.iter().any(|f| matches!(
             f,
             Finding::PlannedTestNotAdded { test } if test == "test_foo"
@@ -2696,9 +2647,6 @@ fn test_fenced() {}
 
     #[test]
     fn frontmatter_breaking_changes_replaces_lowercase_substring_match() {
-        // Legacy heuristic was fooled by `Do not remove `old_api`` (mention !=
-        // ack). With frontmatter the audit ONLY trusts
-        // `breaking_changes.removed_symbols`; prose mention no longer suffices.
         let dir = init_repo("frontmatter_breaking_strict");
         write(
             &dir,
@@ -2981,10 +2929,6 @@ breaking_changes:
 
     #[test]
     fn audits_complete_but_uncommitted_work() {
-        // Regression: post-flight runs before the commit step, so HEAD is still
-        // the baseline. With a `<baseline>..HEAD` file scope the diff was empty
-        // by construction — finished work produced one `missing_expected_file`
-        // per scoped file, a `+0 -0 ~0` symbol diff, and a Drift verdict.
         let dir = init_repo("uncommitted_work");
         write(&dir, "src/lib.py", "def helper(): pass\n");
         git(&dir, &["add", "-A"]);

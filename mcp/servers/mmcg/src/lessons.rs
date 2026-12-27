@@ -1017,9 +1017,6 @@ mod tests {
 
         assert!(body.contains("**Occurrences:** 1"));
 
-        // Different evidence, then a different verdict entirely: the audit loop
-        // reshapes its finding set every pass, and each pass used to mint its
-        // own candidate. All of it now folds into the one entry for this task.
         let different_evidence = report(
             Verdict::Drift,
             vec![Finding::UnexpectedFile {
@@ -1046,7 +1043,6 @@ mod tests {
         assert_eq!(body2.matches("**Status:** candidate").count(), 1);
         assert_eq!(body2.matches("## lesson-").count(), 1);
         assert!(body2.contains("**Occurrences:** 3"));
-        // Refreshed to the newest observation, not frozen at the first.
         assert!(body2.contains("contract broken"));
         assert!(body2.contains("2× snapshot symbol gone"));
         assert!(!body2.contains("1× scope creep"));

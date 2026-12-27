@@ -3264,7 +3264,6 @@ mod tests {
         assert!(!crate::workflow_audit::valid_mmcg_registration_entry(
             &json!({"command": "node", "args": [launcher_text, "serve"]})
         ));
-        // Reviewer counter-examples: another interpreter, or a path with `..`.
         for (command, script) in [
             ("/bin/sh", launcher_text.to_string()),
             (

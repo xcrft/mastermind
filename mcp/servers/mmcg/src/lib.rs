@@ -1,13 +1,6 @@
-//! mmcg — Mastermind Codegraph.
-//!
-//! Multi-language code indexer and MCP server. Indexes functions, classes,
-//! methods, structs, traits, constants, calls, and import edges into a local
-//! SQLite database (`.mastermind/mmcg.db` by default). Exposes structural
-//! queries over MCP for AI agents.
-//!
-//! Supported languages: Python, TypeScript/TSX, JavaScript/JSX, Vue SFC, Rust,
-//! C#, Go, Java, PHP, C/C++. C/C++ is best-effort syntactic — see README Limitations.
-//! Repository-owned architecture policies consume the same bounded graph.
+//! Mastermind stores symbols, calls and imports in a local SQLite index.
+//! The CLI, MCP server and architecture checks share this graph. Static calls
+//! can miss dynamic dispatch or resolve to several definitions.
 
 pub mod acceptance;
 pub mod audit_bundle;

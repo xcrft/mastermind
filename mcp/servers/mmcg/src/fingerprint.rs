@@ -1,14 +1,5 @@
-//! Structural fingerprinting for files in the codegraph.
-//!
-//! Hashes ONLY a file's structural extract — language tag, sorted
-//! `(kind, name, signature)` symbol tuples, sorted
-//! `(kind, from_symbol_name, to_name, to_path, to_type, target_kind)` edge tuples. Line numbers,
-//! comments, whitespace, and raw bytes are excluded by design — the whole point
-//! of cosmetic-vs-structural classification.
-//!
-//! Uses FNV-1a 64-bit, not `std::hash::DefaultHasher` (seeded — would drift
-//! across Rust versions / processes). 16-hex output. Collision risk at our
-//! scale (<10⁴ files) is negligible.
+//! Line numbers do not affect the file fingerprint.
+//! Formatting that changes the extracted signature can change the fingerprint.
 
 use crate::store::PendingFile;
 
@@ -29,7 +20,6 @@ pub fn compute_structural_fingerprint(pending: &PendingFile) -> String {
         Vec::with_capacity(1 + pending.symbols.len() + pending.edges.len());
     parts.push(format!("L|{}", pending.language));
 
-    // Symbols — kind + name + signature. Sorted for determinism.
     let mut sym_parts: Vec<String> = pending
         .symbols
         .iter()
@@ -41,10 +31,8 @@ pub fn compute_structural_fingerprint(pending: &PendingFile) -> String {
     sym_parts.sort();
     parts.extend(sym_parts);
 
-    // Edges include target type/classification so changing how a name binds
-    // is structural even when its spelling and call-site line stay the same. Sorted for
-    // determinism. `from_index` becomes a name lookup so reordering the
-    // `symbols` vec doesn't perturb the hash.
+    // A name can bind to a different target without changing spelling.
+    // Use the source name because symbol indices depend on parse order.
     let mut edge_parts: Vec<String> = pending
         .edges
         .iter()

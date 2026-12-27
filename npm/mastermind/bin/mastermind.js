@@ -1,8 +1,5 @@
 #!/usr/bin/env node
-// `mastermind` — public command. Same native binary as `mmcg`, but injects
-// install-mode hints into the environment so `setup claude` writes the right
-// MCP `command` form for each installation method (npx vs global npm vs
-// project-local npm vs cargo).
+// Setup needs the npm install mode to register a command the MCP client can run.
 
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -15,8 +12,6 @@ if (printHelp(process.argv.slice(2))) process.exit(0);
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json");
-// Package root (…/npm/mastermind). Its bundled `share/` tree holds the workflow
-// subagents + skills that `init` installs into ~/.claude/.
 const pkgRoot = fs.realpathSync(path.dirname(require.resolve("../package.json")));
 const installMode = detectInstallMode();
 
@@ -31,9 +26,7 @@ if (process.argv[2] === "update") {
   }));
 }
 
-// Workflow bundle management is handled in JS; no native binary is needed.
-// `doctor --workflow` checks package↔installed manifest parity without touching
-// the repository-local codegraph doctor.
+// Workflow commands must work without the platform binary.
 if (
   ["install", "list"].includes(process.argv[2]) ||
   (process.argv[2] === "doctor" && process.argv.includes("--workflow"))
@@ -42,11 +35,8 @@ if (
   process.exit(await installer.main(process.argv.slice(2)));
 }
 
-/**
- * Use the resolved package layout, not the bin symlink or caller directory.
- * Update verifies the inferred npm module root again before writing.
- * Ambiguous owners remain unknown rather than becoming global installations.
- */
+// Use the resolved package location. Update rechecks ownership before writing
+// and must never treat an unknown installation as global.
 function detectInstallMode() {
   if ([pkgRoot, process.argv[1] ?? ""].some((value) => /(?:^|[\\/])_npx(?:[\\/]|$)/.test(value))) {
     return "npx";
@@ -104,9 +94,6 @@ function projectOwner(owner) {
 
 const bin = resolveBinary();
 
-// Inject hints for `setup claude` and any other subcommand that benefits from
-// knowing how it was invoked. The Rust side reads these env vars; absence is
-// treated as "cargo-style install" and the existing behavior is preserved.
 const env = {
   ...process.env,
   MASTERMIND_INSTALL_MODE: installMode,

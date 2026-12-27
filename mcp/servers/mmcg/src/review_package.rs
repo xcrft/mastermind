@@ -1882,8 +1882,7 @@ mod tests {
                 .unwrap();
         assert_eq!(package_sarif["runs"].as_array().unwrap().len(), 2);
         let workflow = std::fs::read_to_string(output.join("mastermind-review.yml")).unwrap();
-        assert!(workflow.contains("github/codeql-action/upload-sarif@faf3e3d1"));
-        assert!(workflow.contains("actions/upload-artifact@cf430e03"));
+        assert_eq!(workflow, WORKFLOW_TEMPLATE);
         assert!(matches!(
             export(&options),
             Err(ReviewPackageError::OutputExists)

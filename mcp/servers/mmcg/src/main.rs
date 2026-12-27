@@ -1916,19 +1916,18 @@ enum QueryCmd {
         #[arg(long)]
         language: Option<String>,
     },
-    /// Detect circular imports — strongly-connected components of size ≥ min_size
-    /// in the file-level import graph. C/C++ includes resolve to indexed header
-    /// paths; other languages use conservative leaf-name matching.
+    /// Find groups of files that import each other, directly or indirectly.
+    ///
+    /// C/C++ uses header paths and ignores `using` declarations. Other languages
+    /// match symbol names within a language family, so check for unrelated definitions.
     DependencyCycles {
         #[arg(long)]
         language: Option<String>,
-        /// Smallest SCC to report. Default 2 = any cycle. 3 hides trivial A↔B.
-        #[arg(long, default_value_t = 2)]
+        /// Minimum number of files per group. Use 3 to skip pairs.
+        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u32).range(2..))]
         min_size: u32,
     },
-    /// Rank symbols by in-degree (distinct callers). Pre-flight "where is the
-    /// gravity" — most-referenced functions, classes, methods in a path prefix
-    /// or the whole index.
+    /// Rank symbols by the number of distinct callers.
     Centrality {
         #[arg(long)]
         prefix: Option<String>,
@@ -1936,8 +1935,12 @@ enum QueryCmd {
         language: Option<String>,
         #[arg(long)]
         kind: Option<String>,
-        /// How many results to return.
-        #[arg(long, default_value_t = 20)]
+        /// Maximum results to return. Must be at least one.
+        #[arg(
+            long,
+            default_value_t = mmcg::queries::CENTRALITY_DEFAULT_TOP,
+            value_parser = clap::value_parser!(u32).range(1..)
+        )]
         top: u32,
     },
     /// Symbol-level diff between a git ref and the current index.
@@ -4105,6 +4108,20 @@ mod tests {
         assert!(open_enrichment_store(&index).is_err());
         assert!(!index.exists());
         assert!(!root.path().join("missing").exists());
+    }
+
+    #[test]
+    fn graph_queries_reject_limits_below_the_minimum() {
+        for (command, flag, value) in [
+            ("dependency-cycles", "--min-size", "0"),
+            ("dependency-cycles", "--min-size", "1"),
+            ("centrality", "--top", "0"),
+        ] {
+            let error = Cli::try_parse_from(["mastermind", "query", command, flag, value])
+                .err()
+                .expect("invalid query limit");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
     }
 
     #[test]

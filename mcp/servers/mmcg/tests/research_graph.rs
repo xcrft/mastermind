@@ -12,6 +12,20 @@ fn index(source: &str) -> (tempfile::TempDir, Store) {
 }
 
 #[test]
+fn graph_queries_report_the_limits_they_apply() {
+    let (_dir, store) = index("fn a() {} fn b() {} fn f() { a(); b(); } fn g() { b(); }");
+    let groups = queries::dependency_cycles(&store, None, 1).unwrap();
+    assert_eq!(groups.min_size, 2);
+
+    let result = queries::centrality(&store, None, None, None, 0).unwrap();
+    assert_eq!(result.top, 1);
+    assert_eq!(result.count, 1);
+    assert_eq!(result.total, 2);
+    assert!(result.truncated);
+    assert_eq!(result.results[0].name, "b");
+}
+
+#[test]
 fn receiver_calls_do_not_reference_a_free_function_with_the_same_name() {
     let (_dir, store) = index(
         "fn map() -> u32 { 999 }\nfn render_values() { (0..3).map(|v| v + 1).collect::<Vec<_>>(); }",

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `query dependency-cycles` rejects `--min-size` below 2. `query centrality` rejects `--top 0`.
 - PHP imports separated by commas now produce individual edges. Grouped function and constant imports retain their paths and aliases.
 - Lens preserves XML character references in JUnit failure messages and flags missing failures and errors separately, including in nested suites.
 

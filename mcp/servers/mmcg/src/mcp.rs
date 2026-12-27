@@ -1995,13 +1995,13 @@ fn schema_symbols_changed_since() -> Value {
 fn schema_dependency_cycles() -> Value {
     json!({
         "name": "mmcg_dependency_cycles",
-        "description": "Detect circular imports — strongly-connected components in the file-level import graph. Returns up to `top` complete SCCs within a 500-file membership budget; a cycle that cannot fit is omitted rather than returned partially. Edges are resolved by leaf-name match (over-approximating — two unrelated symbols sharing a name produce a cross-edge; verify before acting). Work-capped: above a large import-graph size, Tarjan is skipped, totals are null, and `graph_work_limit` marks the result incomplete; narrow with `language` and retry.",
+        "description": "Find groups of files that import each other directly or indirectly. C/C++ uses header paths and ignores `using` declarations. Other languages match names within a language family, so check for unrelated definitions. Returns up to `top` complete groups covering at most 500 files. If `truncation_reason` is `graph_work_limit`, analysis was skipped and totals are null. Retry with a `language` filter.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "language": { "type": "string", "enum": LANGUAGES, "description": "Optional language filter" },
-                "min_size": { "type": "integer", "minimum": 2, "maximum": 100, "default": 2, "description": "Smallest SCC to report. 2 = any cycle. 3 hides trivial A↔B pairs." },
-                "top": { "type": "integer", "minimum": 1, "maximum": queries::DEPENDENCY_CYCLES_MAX_TOP, "default": queries::DEPENDENCY_CYCLES_DEFAULT_TOP, "description": "Maximum complete SCCs to return" }
+                "min_size": { "type": "integer", "minimum": 2, "maximum": 100, "default": 2, "description": "Minimum files per group. Use 3 to skip pairs." },
+                "top": { "type": "integer", "minimum": 1, "maximum": queries::DEPENDENCY_CYCLES_MAX_TOP, "default": queries::DEPENDENCY_CYCLES_DEFAULT_TOP, "description": "Maximum number of complete groups to return" }
             }
         }
     })
@@ -2089,11 +2089,11 @@ fn schema_engrams() -> Value {
 fn schema_centrality() -> Value {
     json!({
         "name": "mmcg_centrality",
-        "description": "Rank symbols by in-degree (distinct callers, matched by name OR type prefix). Pre-flight 'where is the gravity' tool — top hits are the codebase's structural load-bearing points. Filter by path `prefix` (e.g. 'src/auth/') and/or `kind` (function, class, method…). Higher `top` reveals the long tail; default 20 covers most planning needs. Each hit carries `name_collision` — how many definitions share the leaf name; a high value means the in-degree is inflated by same-named call sites (edges resolve syntactically), not concentrated on this one symbol.",
+        "description": "Rank symbols by distinct callers. Repeated calls from the same symbol count once. Use `prefix`, `language` or `kind` to narrow the results. When `name_collision` exceeds one, the count can include callers of other definitions with the same name.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prefix": { "type": "string", "description": "Optional literal path prefix to limit ranking scope (e.g. 'src/auth/'); percent and underscore are ordinary path characters." },
+                "prefix": { "type": "string", "description": "Literal path prefix such as 'src/auth/'. Percent and underscore are ordinary path characters." },
                 "language": { "type": "string", "enum": LANGUAGES },
                 "kind": { "type": "string", "minLength": 1, "pattern": NON_BLANK_PATTERN, "description": "Optional kind filter (function, class, method, struct, etc.)" },
                 "top": { "type": "integer", "minimum": 1, "maximum": queries::CENTRALITY_MAX_TOP, "default": queries::CENTRALITY_DEFAULT_TOP, "description": "How many results to return" }

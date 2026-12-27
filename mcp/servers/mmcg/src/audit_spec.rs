@@ -146,6 +146,39 @@ pub enum Finding {
     ObservedZeroTests { cmd: String },
 }
 
+impl Finding {
+    fn is_error(&self) -> bool {
+        match self {
+            Finding::UnexpectedFile { .. }
+            | Finding::MissingExpectedFile { .. }
+            | Finding::SnapshotCallerDrift { .. }
+            | Finding::SnapshotSignatureDrift { .. }
+            | Finding::PlannedTestNotAdded { .. }
+            | Finding::VacuousTestClaim { .. } => false,
+            Finding::InvalidFrontmatter { .. }
+            | Finding::UnparsedLine { .. }
+            | Finding::DeclaredFileUnavailable { .. }
+            | Finding::SnapshotSymbolGone { .. }
+            | Finding::SnapshotUnresolved { .. }
+            | Finding::RemovedSymbolNotAcknowledged { .. }
+            | Finding::RemovalAcknowledgementUnresolved { .. }
+            | Finding::ClaimedSymbolMissing { .. }
+            | Finding::ClaimedSymbolNotAdded { .. }
+            | Finding::ExecutorClaimUnresolved { .. }
+            | Finding::ExecutorReportRejected { .. }
+            | Finding::ExecutorReportMissingChangedFile { .. }
+            | Finding::ExecutorReportUnexpectedFile { .. }
+            | Finding::VerificationRequirementUnmet { .. }
+            | Finding::AcceptanceCriterionUnmet { .. }
+            | Finding::HallucinatedSymbol { .. }
+            | Finding::MissingCallEdge { .. }
+            | Finding::ClaimedSignatureMismatch { .. }
+            | Finding::ObservedExitCodeNonZero { .. }
+            | Finding::ObservedZeroTests { .. } => true,
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub spec: String,
@@ -215,34 +248,7 @@ impl Report {
             );
         }
         for f in &self.findings {
-            let icon = match f {
-                Finding::UnexpectedFile { .. }
-                | Finding::MissingExpectedFile { .. }
-                | Finding::SnapshotCallerDrift { .. }
-                | Finding::SnapshotSignatureDrift { .. }
-                | Finding::PlannedTestNotAdded { .. }
-                | Finding::VacuousTestClaim { .. } => "⚠️ ",
-                Finding::InvalidFrontmatter { .. }
-                | Finding::UnparsedLine { .. }
-                | Finding::DeclaredFileUnavailable { .. }
-                | Finding::SnapshotSymbolGone { .. }
-                | Finding::SnapshotUnresolved { .. }
-                | Finding::RemovedSymbolNotAcknowledged { .. }
-                | Finding::RemovalAcknowledgementUnresolved { .. }
-                | Finding::ClaimedSymbolMissing { .. }
-                | Finding::ClaimedSymbolNotAdded { .. }
-                | Finding::ExecutorClaimUnresolved { .. }
-                | Finding::ExecutorReportRejected { .. }
-                | Finding::ExecutorReportMissingChangedFile { .. }
-                | Finding::ExecutorReportUnexpectedFile { .. }
-                | Finding::VerificationRequirementUnmet { .. }
-                | Finding::AcceptanceCriterionUnmet { .. }
-                | Finding::HallucinatedSymbol { .. }
-                | Finding::MissingCallEdge { .. }
-                | Finding::ClaimedSignatureMismatch { .. }
-                | Finding::ObservedExitCodeNonZero { .. }
-                | Finding::ObservedZeroTests { .. } => "❌",
-            };
+            let icon = if f.is_error() { "❌" } else { "⚠️ " };
             out.push_str(&format!(
                 "  {icon} {}\n",
                 escape_terminal(&render_finding(f))
@@ -1623,56 +1629,10 @@ fn build_human_summary(
     if n_findings == 0 {
         return format!("Mastermind audit: {verdict_str} — all checks passed");
     }
+    let errors = findings.iter().filter(|finding| finding.is_error()).count();
+    let warnings = n_findings - errors;
     format!(
-        "Mastermind audit: {verdict_str} — {n_findings} finding(s) ({} errors, {} warnings)",
-        findings
-            .iter()
-            .filter(|f| matches!(
-                f,
-                Finding::DeclaredFileUnavailable { .. }
-                    | Finding::SnapshotSymbolGone { .. }
-                    | Finding::SnapshotUnresolved { .. }
-                    | Finding::RemovedSymbolNotAcknowledged { .. }
-                    | Finding::RemovalAcknowledgementUnresolved { .. }
-                    | Finding::ClaimedSymbolMissing { .. }
-                    | Finding::ClaimedSymbolNotAdded { .. }
-                    | Finding::ExecutorClaimUnresolved { .. }
-                    | Finding::ExecutorReportRejected { .. }
-                    | Finding::ExecutorReportMissingChangedFile { .. }
-                    | Finding::ExecutorReportUnexpectedFile { .. }
-                    | Finding::VerificationRequirementUnmet { .. }
-                    | Finding::AcceptanceCriterionUnmet { .. }
-                    | Finding::HallucinatedSymbol { .. }
-                    | Finding::MissingCallEdge { .. }
-                    | Finding::ClaimedSignatureMismatch { .. }
-                    | Finding::ObservedExitCodeNonZero { .. }
-                    | Finding::ObservedZeroTests { .. }
-            ))
-            .count(),
-        findings
-            .iter()
-            .filter(|f| !matches!(
-                f,
-                Finding::DeclaredFileUnavailable { .. }
-                    | Finding::SnapshotSymbolGone { .. }
-                    | Finding::SnapshotUnresolved { .. }
-                    | Finding::RemovedSymbolNotAcknowledged { .. }
-                    | Finding::RemovalAcknowledgementUnresolved { .. }
-                    | Finding::ClaimedSymbolMissing { .. }
-                    | Finding::ClaimedSymbolNotAdded { .. }
-                    | Finding::ExecutorClaimUnresolved { .. }
-                    | Finding::ExecutorReportRejected { .. }
-                    | Finding::ExecutorReportMissingChangedFile { .. }
-                    | Finding::ExecutorReportUnexpectedFile { .. }
-                    | Finding::VerificationRequirementUnmet { .. }
-                    | Finding::AcceptanceCriterionUnmet { .. }
-                    | Finding::HallucinatedSymbol { .. }
-                    | Finding::MissingCallEdge { .. }
-                    | Finding::ClaimedSignatureMismatch { .. }
-                    | Finding::ObservedExitCodeNonZero { .. }
-                    | Finding::ObservedZeroTests { .. }
-            ))
-            .count(),
+        "Mastermind audit: {verdict_str} — {n_findings} finding(s) ({errors} errors, {warnings} warnings)"
     )
 }
 
@@ -1766,31 +1726,7 @@ fn check_current_snapshot(
 }
 
 fn compute_verdict(findings: &[Finding]) -> Verdict {
-    if findings.iter().any(|f| {
-        matches!(
-            f,
-            Finding::InvalidFrontmatter { .. }
-                | Finding::UnparsedLine { .. }
-                | Finding::DeclaredFileUnavailable { .. }
-                | Finding::SnapshotSymbolGone { .. }
-                | Finding::SnapshotUnresolved { .. }
-                | Finding::RemovedSymbolNotAcknowledged { .. }
-                | Finding::RemovalAcknowledgementUnresolved { .. }
-                | Finding::ClaimedSymbolMissing { .. }
-                | Finding::ClaimedSymbolNotAdded { .. }
-                | Finding::ExecutorClaimUnresolved { .. }
-                | Finding::ExecutorReportRejected { .. }
-                | Finding::ExecutorReportMissingChangedFile { .. }
-                | Finding::ExecutorReportUnexpectedFile { .. }
-                | Finding::VerificationRequirementUnmet { .. }
-                | Finding::AcceptanceCriterionUnmet { .. }
-                | Finding::HallucinatedSymbol { .. }
-                | Finding::MissingCallEdge { .. }
-                | Finding::ClaimedSignatureMismatch { .. }
-                | Finding::ObservedExitCodeNonZero { .. }
-                | Finding::ObservedZeroTests { .. }
-        )
-    }) {
+    if findings.iter().any(Finding::is_error) {
         return Verdict::Broken;
     }
     if findings.is_empty() {
@@ -1875,6 +1811,7 @@ fn is_test_name(s: &str) -> bool {
 mod tests {
     use super::*;
     use crate::executor_claims::ClaimEvidence;
+    use crate::git::tests::{run as git, write};
     use crate::indexer::Indexer;
     use crate::spec;
     use std::env;
@@ -1893,45 +1830,14 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        for args in [
-            ["init", "-q", "--initial-branch=main"].as_slice(),
-            ["config", "user.email", "t@t"].as_slice(),
-            ["config", "user.name", "t"].as_slice(),
-            ["config", "commit.gpgsign", "false"].as_slice(),
-        ] {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&dir)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "git {:?} failed", args);
-        }
+        git(&dir, &["init", "-q", "--initial-branch=main"]);
+        git(&dir, &["config", "user.email", "t@t"]);
+        git(&dir, &["config", "user.name", "t"]);
+        git(&dir, &["config", "commit.gpgsign", "false"]);
         // Tests keep the index DB inside the repo; real projects gitignore it.
         // Without this it lands in the audit's file scope as an untracked file.
         fs::write(dir.join(".gitignore"), "idx.db*\n").unwrap();
         dir
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    fn write(dir: &Path, rel: &str, body: &str) {
-        let p = dir.join(rel);
-        if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(p, body).unwrap();
     }
 
     #[cfg(unix)]
@@ -1992,6 +1898,30 @@ mod tests {
                 reason: "frontmatter_invalid".into(),
             }]),
             Verdict::Broken
+        );
+    }
+
+    #[test]
+    fn audit_summary_counts_malformed_input_as_errors() {
+        let findings = [
+            Finding::InvalidFrontmatter {
+                reason: "invalid YAML".into(),
+            },
+            Finding::UnparsedLine {
+                reason: "snapshot_line_unparsed".into(),
+                line: "bad snapshot".into(),
+            },
+            Finding::UnexpectedFile {
+                file: "extra.rs".into(),
+            },
+            Finding::MissingExpectedFile {
+                file: "missing.rs".into(),
+            },
+        ];
+        assert_eq!(compute_verdict(&findings), Verdict::Broken);
+        assert_eq!(
+            build_human_summary(Verdict::Broken, &findings, &[], &[]),
+            "Mastermind audit: BROKEN — 4 finding(s) (2 errors, 2 warnings)"
         );
     }
 

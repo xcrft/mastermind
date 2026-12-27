@@ -40,92 +40,38 @@ fn walk(
 ) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
+        let kind = match child.kind() {
+            "class_declaration" | "record_declaration" => Some("class"),
+            "interface_declaration" => Some("interface"),
+            "enum_declaration" => Some("enum"),
+            "method_declaration"
+            | "compact_constructor_declaration"
+            | "constructor_declaration" => Some("method"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            let fallback = if child.kind() == "constructor_declaration" {
+                "<ctor>"
+            } else {
+                "<anon>"
+            };
+            let name = name_field(&child, source).unwrap_or(fallback).to_string();
+            let decorators = collect_annotations(&child, source);
+            let idx = push_def_with_decorators(
+                pending,
+                name,
+                kind,
+                &child,
+                signature_until_body(&child, source),
+                parent_index,
+                decorators,
+            );
+            if let Some(body) = child.child_by_field_name("body") {
+                walk(body, source, pending, Some(idx), module_index);
+            }
+            continue;
+        }
         match child.kind() {
-            "class_declaration" | "record_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let signature = signature_until_body(&child, source);
-                let decorators = collect_annotations(&child, source);
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    "class",
-                    &child,
-                    signature,
-                    parent_index,
-                    decorators,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
-            "interface_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let signature = signature_until_body(&child, source);
-                let decorators = collect_annotations(&child, source);
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    "interface",
-                    &child,
-                    signature,
-                    parent_index,
-                    decorators,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
-            "enum_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let signature = signature_until_body(&child, source);
-                let decorators = collect_annotations(&child, source);
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    "enum",
-                    &child,
-                    signature,
-                    parent_index,
-                    decorators,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
-            "method_declaration" | "compact_constructor_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let signature = signature_until_body(&child, source);
-                let decorators = collect_annotations(&child, source);
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    "method",
-                    &child,
-                    signature,
-                    parent_index,
-                    decorators,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
-            "constructor_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<ctor>").to_string();
-                let signature = signature_until_body(&child, source);
-                let decorators = collect_annotations(&child, source);
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    "method",
-                    &child,
-                    signature,
-                    parent_index,
-                    decorators,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
             "import_declaration" => {
                 collect_import(&child, source, pending, module_index);
             }

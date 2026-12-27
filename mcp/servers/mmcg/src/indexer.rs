@@ -5079,6 +5079,21 @@ pub(crate) mod common {
         });
     }
 
+    pub(super) fn push_function_call(
+        pending: &mut PendingFile,
+        from_index: usize,
+        call: &Node,
+        source: &[u8],
+        leaf_and_path: impl FnOnce(&Node, &[u8]) -> Option<(String, Option<String>, Option<String>)>,
+    ) {
+        let target = call
+            .child_by_field_name("function")
+            .and_then(|node| leaf_and_path(&node, source));
+        if let Some((name, path, to_type)) = target {
+            push_call_with_type(pending, from_index, name, path, to_type, line_of(call));
+        }
+    }
+
     pub fn push_import(
         pending: &mut PendingFile,
         module_index: usize,
@@ -5187,27 +5202,14 @@ pub(crate) mod common {
 #[cfg(test)]
 mod stale_path_tests {
     use super::*;
+    use crate::git::tests::run as git;
     use std::fs;
-    use std::process::Command;
-
-    fn init_git_repository(root: &Path) {
-        let output = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git init failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 
     #[test]
     fn manual_index_selects_the_files_the_freshness_check_expects() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        init_git_repository(&root);
+        git(&root, &["init", "-q"]);
         fs::write(root.join("app.py"), "def app():\n    return 1\n").unwrap();
         // Git does not read `.ignore`, so the freshness inventory lists this file.
         fs::write(root.join("gen.py"), "def generated():\n    return 1\n").unwrap();
@@ -5238,7 +5240,7 @@ mod stale_path_tests {
         fs::write(outer.join(".gitignore"), "p*.py\n").unwrap();
         let root = outer.join("project");
         fs::create_dir(&root).unwrap();
-        init_git_repository(&root);
+        git(&root, &["init", "-q"]);
         fs::write(root.join("pnew.py"), "def added():\n    return 1\n").unwrap();
         let mut store = crate::store::Store::open(outer.join("mmcg.db")).unwrap();
 
@@ -5303,7 +5305,7 @@ mod stale_path_tests {
                 .as_nanos()
         ));
         fs::create_dir_all(&root).unwrap();
-        init_git_repository(&root);
+        git(&root, &["init", "-q"]);
         let db = root.join("mmcg.db");
         let source = root.join("src/lib.rs");
         fs::create_dir_all(source.parent().unwrap()).unwrap();
@@ -5339,17 +5341,12 @@ mod stale_path_tests {
     #[test]
     fn stale_paths_ignore_binary_source_with_nul_after_admission_prefix() {
         let root = tempfile::tempdir().unwrap();
-        init_git_repository(root.path());
+        git(root.path(), &["init", "-q"]);
         let source = root.path().join("late_nul.rs");
         let mut bytes = vec![b'a'; 9_000];
         bytes.push(0);
         fs::write(&source, bytes).unwrap();
-        let output = Command::new("git")
-            .args(["add", "late_nul.rs"])
-            .current_dir(root.path())
-            .output()
-            .unwrap();
-        assert!(output.status.success());
+        git(root.path(), &["add", "late_nul.rs"]);
         let db = root.path().join("mmcg.db");
         let mut store = crate::store::Store::open(&db).unwrap();
         let stats = crate::indexer::Indexer::new(root.path())
@@ -5378,16 +5375,11 @@ mod stale_path_tests {
     #[test]
     fn stale_paths_treat_a_stably_deleted_tracked_source_as_current_after_purge() {
         let root = tempfile::tempdir().unwrap();
-        init_git_repository(root.path());
+        git(root.path(), &["init", "-q"]);
         let source = root.path().join("src/lib.rs");
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, b"fn removed() {}\n").unwrap();
-        let output = Command::new("git")
-            .args(["add", "src/lib.rs"])
-            .current_dir(root.path())
-            .output()
-            .unwrap();
-        assert!(output.status.success());
+        git(root.path(), &["add", "src/lib.rs"]);
         fs::remove_file(&source).unwrap();
 
         let db = root.path().join("mmcg.db");
@@ -5420,7 +5412,7 @@ mod stale_path_tests {
                 .as_nanos()
         ));
         fs::create_dir_all(root.join("src")).unwrap();
-        init_git_repository(&root);
+        git(&root, &["init", "-q"]);
         let db = root.join("mmcg.db");
         let source = root.join("src/lib.rs");
         fs::write(&source, b"fn restored() {}\n").unwrap();
@@ -5463,7 +5455,7 @@ mod stale_path_tests {
         ));
         let source = root.join("src/lib.rs");
         fs::create_dir_all(source.parent().unwrap()).unwrap();
-        init_git_repository(&root);
+        git(&root, &["init", "-q"]);
         fs::write(&source, b"fn current() {}\n").unwrap();
         let mtime = source
             .metadata()

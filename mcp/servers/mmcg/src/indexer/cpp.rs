@@ -27,8 +27,8 @@
 //! large) or `ctags` (fast, similar precision tradeoffs to this extractor).
 
 use super::common::{
-    line_of, name_field, node_text, push_call_with_type, push_def_with_decorators, push_import,
-    signature_until_body, starts_uppercase,
+    line_of, name_field, node_text, push_call_with_type, push_def_with_decorators,
+    push_function_call, push_import, signature_until_body, starts_uppercase,
 };
 use super::LanguageExtractor;
 use crate::store::PendingFile;
@@ -294,18 +294,13 @@ fn walk(
                 emit_using(&child, source, pending, module_index);
             }
             "call_expression" => {
-                if let Some(fn_node) = child.child_by_field_name("function") {
-                    if let Some((name, path, to_type)) = leaf_and_path(&fn_node, source) {
-                        push_call_with_type(
-                            pending,
-                            parent_index.unwrap_or(module_index),
-                            name,
-                            path,
-                            to_type,
-                            line_of(&child),
-                        );
-                    }
-                }
+                push_function_call(
+                    pending,
+                    parent_index.unwrap_or(module_index),
+                    &child,
+                    source,
+                    leaf_and_path,
+                );
                 walk(child, source, pending, parent_index, module_index);
             }
             "new_expression" => {

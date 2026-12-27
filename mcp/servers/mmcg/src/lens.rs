@@ -2568,22 +2568,9 @@ fn write_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::run as git;
     use crate::indexer::Indexer;
     use std::fs;
-    use std::process::Command;
-
-    fn git(root: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 
     fn fixture() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
         let repo = tempfile::tempdir().unwrap();

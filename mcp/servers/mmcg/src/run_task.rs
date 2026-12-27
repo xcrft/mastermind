@@ -3036,6 +3036,7 @@ fn comment_audit_hint(outcome: Outcome, baseline_ref: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::run as git;
     use crate::indexer::Indexer;
     use crate::task_record::parse_run_state;
     use std::env;
@@ -3071,42 +3072,14 @@ mod tests {
     }
 
     fn init_repo(dir: &Path) {
-        for args in [
-            ["init", "-q", "--initial-branch=main"].as_slice(),
-            ["config", "user.email", "t@t"].as_slice(),
-            ["config", "user.name", "t"].as_slice(),
-            ["config", "commit.gpgsign", "false"].as_slice(),
-        ] {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(dir)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+        git(dir, &["init", "-q", "--initial-branch=main"]);
+        git(dir, &["config", "user.email", "t@t"]);
+        git(dir, &["config", "user.name", "t"]);
+        git(dir, &["config", "commit.gpgsign", "false"]);
         // Ignore SQLite index files at repo root — tests put them there for
         // convenience, but they'd flood `git diff` with scope-creep noise.
         // `.mastermind/` is already filtered by audit_spec.
         fs::write(dir.join(".gitignore"), "idx.db\nidx.db-*\n").unwrap();
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
     }
 
     #[cfg(unix)]

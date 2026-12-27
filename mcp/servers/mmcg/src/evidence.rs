@@ -3301,8 +3301,8 @@ fn sanitize_identity(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::run as git;
     use std::fs;
-    use std::process::Command;
 
     fn collector<'a>(root: &'a Path, paths: &[&str]) -> Collector<'a> {
         Collector {
@@ -3446,19 +3446,6 @@ mod tests {
             .notes
             .iter()
             .any(|note| note.code == "normalized_fact_overlay"));
-    }
-
-    fn git(root: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     #[test]

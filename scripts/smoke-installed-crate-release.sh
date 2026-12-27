@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Install the just-published crate from crates.io into an isolated prefix and
-# execute the shipped binary. This is intentionally after exact-byte publish.
+# Install from crates.io to check the published package in an isolated Cargo home.
 
 set -euo pipefail
 

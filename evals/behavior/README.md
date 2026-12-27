@@ -1,6 +1,8 @@
 # Behavioral evaluations
 
-These suites run the shipped roles and workflow skills on planted cases through the Claude CLI and grade the answers with deterministic checks, without an LLM judge. Runs spend inference usage on your Claude login, so they stay outside ordinary CI.
+Run these suites to see how Claude handles the examples for a role or skill.
+The Claude CLI uses your account. The test runner checks the answers locally
+without a second model call. Ordinary CI skips these runs.
 
 | Suite | Cases | Checks |
 |---|---|---|
@@ -25,7 +27,7 @@ python3 -m evals.behavior.runner --suite critic --model opus \
   --baseline-report /tmp/mastermind-critic.json
 ```
 
- For diagnosis, add `--case ID`, `--keep-fixtures` to keep the temporary corpus, or `--verbose-failures`. A rerun of one case doesn't replace a complete suite result. A case fails on missing evidence, permission denials, transport errors or incomplete telemetry. A claimed check counts only with its exact command and an observed successful result.
+For diagnosis, add `--case ID`, `--keep-fixtures` to keep the temporary corpus, or `--verbose-failures`. A rerun of one case doesn't replace a complete suite result. A case fails on missing evidence, permission denials, transport errors or incomplete telemetry. A claimed check counts only with its exact command and an observed successful result.
 
 ## Add or change a case
 

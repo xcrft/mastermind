@@ -1,8 +1,5 @@
-//! `mastermind context doctor` — semantic quality audit of project memory.
-//!
-//! The doctor validates the lean CONTEXT contract, explicit post-flight history
-//! review, and structured lesson lifecycle. It deliberately does not require a
-//! decision or lesson per task: durable knowledge is selective, not ceremonial.
+//! Check project decisions, history reviews and lessons. A task may finish
+//! without adding a decision or a lesson.
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use serde::Serialize;

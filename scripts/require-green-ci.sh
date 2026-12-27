@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Wait until the runs of one commit have finished, and fail unless every listed
-# workflow succeeded. By default it checks the required push CI. The publish
-# workflows and `just release-tags` use it, so a release never depends on
-# someone checking CI by hand.
+# Release jobs require successful CI on the exact commit being published.
 #
 #   GH_TOKEN=... scripts/require-green-ci.sh <repo> <commit-sha>
 #   GH_TOKEN=... scripts/require-green-ci.sh <repo> <commit-sha> <event> <workflow>...

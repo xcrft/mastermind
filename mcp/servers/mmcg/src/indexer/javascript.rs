@@ -1,6 +1,4 @@
-//! JavaScript / JSX extractor — shares the walker with TypeScript: the grammars
-//! use the same node kinds for what we care about (functions, classes, methods,
-//! calls, imports). TS-only node kinds don't appear in JS files.
+//! JavaScript and JSX share their declaration and call nodes with TypeScript.
 
 use super::typescript;
 use super::{LanguageExtractor, RawConceptDocumentation};

@@ -49,9 +49,7 @@ impl LanguageExtractor for TypescriptExtractor {
     }
 }
 
-/// Walk logic shared between TypeScript and JavaScript — both grammars use the
-/// same node kinds for the constructs we care about. TS-only nodes
-/// (`interface_declaration`, etc.) never fire in JS files.
+/// The JavaScript extractor also uses this walker. Only TypeScript emits interface declarations.
 pub(super) fn walk(
     node: Node,
     source: &[u8],

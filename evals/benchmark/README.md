@@ -1,8 +1,16 @@
 # Research benchmark
 
-Use this runbook to compare research instructions, tools or reasoning effort on the same read-only tasks. You freeze the sources, run a pinned Claude or Codex CLI for every planned attempt, keep every answer and failure, and send the answers to [offline review](REVIEW.md). Preparation, export and comparison make no model calls, but `run` spends inference usage.
+Compare instructions, tools or reasoning effort on the same read-only
+tasks. Freeze the source files, choose a Claude or Codex CLI version and
+keep the result of every attempt, including failures. Send the answers
+for [offline review](REVIEW.md).
 
-Run every command from the repository root. Results stay descriptive: comparisons keep `comparability.eligible: false`, `comparison_accepted: false` and `quality_uplift: null`, and importing reviews doesn't change that.
+Run the commands from the repository root. Only `run` calls the model.
+Preparation, export and comparison stay local.
+
+Use the report to describe what you observed. Importing reviews leaves
+`comparability.eligible` and `comparison_accepted` false and
+`quality_uplift` null.
 
 ## Prerequisites
 

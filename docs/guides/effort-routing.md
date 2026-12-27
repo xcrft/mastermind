@@ -1,13 +1,13 @@
 # Route reasoning effort for a new agent
 
-With this guide you pick the reasoning effort for an agent before it starts and
-apply it through the client's own control. The CLI and MCP share one fixed Rust
-policy, and a decision needs neither an index nor a model call.
+Choose the reasoning effort before you start an agent. The
+[handoff skill](../../skills/workflow/mastermind-agent-handoff/SKILL.md) does
+this automatically in the core workflow. For a manual launch,
+[get a decision](#get-a-decision), [apply it](#apply-it) in the client and
+[check what the agent received](#check-that-it-applied).
 
-The core workflow does this for you. The
-[`mastermind-agent-handoff`](../../skills/workflow/mastermind-agent-handoff/SKILL.md)
-skill runs before each new agent in planning, research and delegated execution.
-Use this guide to route by hand or to check what the skill did.
+The CLI and MCP use the same policy. Choosing a setting requires no index
+or model call.
 
 ## How the policy decides
 
@@ -31,10 +31,9 @@ budget makes that condition false. Execution, review, security, removal proofs
 and normalization boundaries always get high. Route again when the duty, risk
 or source scope changes, not on every lookup.
 
-The low pilot rests on development runs with GPT-6.1 Sol on 8 tasks, where low
-and high effort showed no detectable acceptance difference, see the
-[statistical reanalysis](../../evals/baselines/statistical-reanalysis-20261015.md).
-Other models and task families are not qualified.
+The [pilot](../../evals/baselines/statistical-reanalysis-20261015.md) covered
+eight tasks on Mastermind’s own source with GPT-6.1 Sol. Use automatic `low`
+only for the task families above on that model.
 
 ## Get a decision
 

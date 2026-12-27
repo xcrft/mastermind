@@ -1,14 +1,5 @@
 #!/usr/bin/env bash
-# Stage the runtime workflow artifacts (subagents + skills) into the npm root
-# package so `mastermind install` and `mastermind init` can install them into
-# the Claude and Codex workflow homes. The staged
-# `npm/mastermind/share/` tree is gitignored and (re)built from the canonical
-# `agents/subagents/` + `skills/` trees by this script. Run it:
-#   - in the publish workflow (assemble) and the ci-npm smoke, before `npm pack`
-#   - locally, before testing the packaged workflow installation
-#
-# Every skill under `skills/` is staged. The installer selects a profile;
-# `--profile full` installs the complete staged catalog.
+# Run before npm pack. Stage every skill here so installers can select a profile offline.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"

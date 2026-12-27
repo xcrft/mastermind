@@ -1,13 +1,12 @@
 # Scripts
 
-These scripts validate the repository, package Mastermind and publish releases.
-Run every command from the repository root. The [justfile](../justfile) is the
-main entry point:
+Run these commands from the repository root. Start with `just bootstrap`
+to install the pinned Python dependencies.
 
 | Purpose | Command |
 |---|---|
-| Full deterministic gate | `just check` |
-| Release gate: `check`, native npm smoke, crates.io publish dry run | `just release-check` |
+| All checks required before a push | `just check` |
+| Pre-release checks, including native npm installation and a Cargo dry run | `just release-check` |
 | Rust tests on Linux in Docker, from committed `HEAD` | `just test-linux` |
 | Repository contracts | `just validate` |
 | Python tests and the eval corpus check, see [tests](../tests/README.md) | `just eval-harness` |
@@ -16,108 +15,78 @@ main entry point:
 
 ## Repository validator
 
-```bash
-just bootstrap  # install pinned Python dependencies once
-just validate
-```
+Run `just validate` to check documentation and packaging without compiling
+Rust, installing npm packages or calling a model. Exit code 1 means at least
+one error. Warnings alone return 0.
 
-`validate.py` checks:
-
-- artifact metadata, links, template mirrors and workflow bundle staging
-- subagent model, tool and turn contracts and MCP grants
-- public tool documentation, schemas and report ownership
-- skill adapters and their evaluation cases
-- skill descriptions: each is at most 300 characters, and both `Use when`
-  (or `before`, `after`, `for`, `to`) and a `Not for` clause that names the
-  skill to use instead start within the first 200 characters
-- the untrusted-content block: each file in `UNTRUSTED_CONTENT_COVERED` carries
-  [the canonical paragraph](../agents/blocks/untrusted-content.md) exactly once
-  and unchanged, as its own paragraph outside code fences and HTML comments,
-  and no other skill or agent carries it
-- behavior fixture source trees for embedded answer clues. A missing fixture
-  inventory or one with no source files is an error. Fixture READMEs are
-  excluded
-- Action pins for each job in the review example, required-check routing and publication workflow structure
-- one Rust version: workflows install from `rust-toolchain.toml` and name no
-  toolchain, and the Docker Action builds with the same channel
-- npm versions, platform packages and README badges
-
-Exit `0` means no errors, and warnings don't fail the run. The validator
-doesn't compile Rust, run npm or call models, and it skips template
-placeholders and build or local-state paths such as `.mastermind`. A new check
-reports `Issue` values with an `error` or `warning` level and lands with the
-fixes for the violations it finds.
+| If the check fails on | Look at |
+|---|---|
+| Markdown links | Relative file paths and `[[skill-name]]` references. The validator skips fenced examples, templates and local build files. Check heading anchors separately |
+| Template copies | Edit the original under `agents/claude-md/` and run `just sync-templates` |
+| Agent definitions | Top-level tools, model, turn limits and MCP permissions |
+| Skills | Names, adapters, examples, catalogue entries and bundle contents |
+| Descriptions | At most 300 characters. Start the trigger and the `Not for` referral within the first 200 |
+| Shared instructions | Each file in `UNTRUSTED_CONTENT_COVERED` needs [the canonical paragraph](../agents/blocks/untrusted-content.md) exactly once, outside fences and comments. Keep it out of other roles |
+| Evaluation fixtures | Every case needs source files. Keep explanations in fixture READMEs so the source gives no answers away |
+| Public interfaces | Tool names and counts, schemas and who writes each report |
+| CI and packaging | Action pins, required checks, deployment jobs, the Rust channel, platform packages, versions and README badges |
 
 ## Cutting a release
 
-Use this when `[Unreleased]` in `CHANGELOG.md` is ready to ship. You need push
-access to `main`, an eligible reviewer for the `prod` and `npm-prod`
-environments, `gh` authenticated for the repository and Docker for
-`just test-linux`.
+Start with a clean `main` checkout whose CI has passed. You need Docker,
+an authenticated `gh` session, permission to push the release commit and
+tags, and eligible reviewers for `prod` and `npm-prod`.
 
-A release goes out in three pushes, each after the previous one is green. Code
-changes and the version bump stay apart, so a failure after the first push is a
-normal fix and leaves no half-made release.
-
-| Push | What | Wait for |
-|---|---|---|
-| 1 | Code changes, without a version bump | Green push CI on `main` |
-| 2 | The release commit from `just bump` | `just release-tags`, which waits for CI and the publish dry runs |
-| 3 | Both tags in one `git push` | Approvals, registry smokes and the GitHub Release |
-
-1. Start from a `main` commit whose push CI is green. Read `[Unreleased]` again,
-   mark incompatible changes under **Changed** and pick the version by SemVer.
-   An incompatible CLI, schema, file or workflow change is a major version.
-2. Set the version everywhere and move the notes:
+1. Read [Unreleased](../CHANGELOG.md#unreleased). Choose a new version.
+   An incompatible change to a command, schema, file format or workflow
+   requires a major release. Enter the version without a `v` prefix.
 
    ```bash
-   just bump 4.0.0
+   read -r -p "Release version (MAJOR.MINOR.PATCH): " VERSION
+   just bump "$VERSION"
+   git diff
    ```
 
-   This rewrites every file in `LOCATIONS` in `scripts/release_version.py` and
-   adds the `## [4.0.0] - <date>` heading and the CHANGELOG links. It refuses to
-   run if the files already disagree, and `python3 scripts/validate.py` fails a
-   pull request whose versions drift.
-3. Commit, then run both gates outside the Bash sandbox, in two terminals if you
-   like. `test-linux` tests the committed `HEAD` on a case-sensitive Linux file
-   system, which macOS doesn't have.
+   Check the release notes, dates and version changes. If the files disagree,
+   fix the entries listed in [release_version.py](release_version.py) first.
+
+2. Commit only the release changes. Check that the staged diff matches your
+   review. Docker tests the committed files on a case-sensitive filesystem.
 
    ```bash
-   git commit -am "Release 4.0.0"
+   git add -u
+   git diff --cached --stat
+   git commit -m "Release $VERSION"
    just release-check
    just test-linux
+   ```
+
+3. Once both checks pass, push the commit and prepare the tags.
+
+   ```bash
    git push origin main
+   just release-tags "$VERSION"
    ```
 
-4. Tag the pushed commit:
+   `release-tags` checks that `HEAD` matches `origin/main`. It waits for push CI
+   and a dry run of each publish workflow before creating the two local tags.
+   Running it again on the same commit reuses the same runs. Each stage has
+   a two-hour limit, adjustable with `CI_WAIT_SECONDS`.
+
+4. **Pushing the tags starts publication.** Check the commit and version
+   before pushing both tags together.
 
    ```bash
-   just release-tags 4.0.0
+   git push origin "mmcg-v$VERSION" "npm-v$VERSION"
    ```
 
-   The recipe starts one verify-only `workflow_dispatch` run of
-   `publish-mmcg.yml` and `publish-npm.yml` on that commit, waits for the push
-   CI and both dry runs, and refuses to tag if any of them is red or
-   unfinished. Running it again on the same commit waits for the same runs. It
-   waits up to two hours for each stage, and `CI_WAIT_SECONDS` changes that.
-   The macOS jobs are the slowest part.
-5. Push both tags:
-
-   ```bash
-   git push origin mmcg-v4.0.0 npm-v4.0.0
-   ```
-
-6. Approve the `prod` (crates.io) and `npm-prod` deployments. Each publish job
-   checks again that CI is green on the tagged commit, so you don't need to
-   check CI by hand. The tag run of `publish-mmcg.yml` relies on that green CI
-   and doesn't repeat the tests.
-7. Wait for both registry smokes. The npm workflow then creates the GitHub
-   Release `npm-v4.0.0` with the CHANGELOG section as its notes.
+5. Approve the `prod` and `npm-prod` deployments. Wait for the install tests
+   against crates.io and npm. The npm workflow creates the GitHub release
+   with the corresponding changelog entry.
 
 ### Where to look first
 
-Linux and Windows finish in about 17 minutes, and macOS often takes 40 minutes
-or more, so open the jobs that are already done:
+Check job status and read the first failed step on the release commit.
 
 ```bash
 run_id=$(gh run list --commit "$(git rev-parse HEAD)" --workflow ci-mmcg.yml \
@@ -126,35 +95,22 @@ gh run view "$run_id" --json jobs --jq '.jobs[] | [.name, .status, .conclusion] 
 gh run view "$run_id" --log-failed
 ```
 
-A macOS failure is a real failure, even when the job is slow. Fix the test or
-the code, and don't add retries or longer timeouts to make it pass.
-
 ### When something fails
 
-| Symptom | What to do |
+| Symptom | Next step |
 |---|---|
-| `release-tags` says HEAD is not origin/main | Push the release commit, or check out `main` |
-| `require-green-ci.sh` reports a failed push CI workflow before tagging | Fix forward: commit the fix on `main`, bump nothing, push, wait for green CI and run `just release-tags` again. It tags the new commit and starts new dry runs |
-| A publish dry run failed before tagging | Same fix forward. A workflow file fix only takes effect on a new commit |
-| A dry run failed for an infrastructure reason | `gh run rerun <id> --failed`, then `just release-tags` again. It waits for the rerun |
-| A publish job fails with HTTP 401 or 403 | The registry token expired. Rotate `CARGO_REGISTRY_TOKEN` in `prod` or `NPM_TOKEN` in `npm-prod`, then `gh run rerun <id> --failed`. The rerun reads the new secret and reuses the verified artifact, which is kept 7 days. Don't move the tags |
-| The publish workflow is broken on the tag and nothing was published | The tag run uses the workflow file of the tagged commit, so the tags must move. Fix `main`, push it, then move the tags as below |
-| npm publish failed partway | Follow [npm publication and recovery](#npm-publication-and-recovery) |
-| A tag points at the wrong commit and nothing was published | Move the tags as below |
+| `HEAD` differs from `origin/main` | Check the branch and push the verified release commit if it is still local |
+| CI or a dry run fails before tagging | Fix the problem on `main` and push the new commit. Keep the chosen version and rerun `just release-tags "$VERSION"` |
+| A runner or network outage interrupted a dry run | Use `gh run rerun "$run_id" --failed` with the failed dry run’s ID, then rerun `release-tags` |
+| The registry returns HTTP 401 or 403 | Check the registry permissions and token expiry. If needed, replace `CARGO_REGISTRY_TOKEN` in `prod` or `NPM_TOKEN` in `npm-prod`. Retry the failed job while the verified artifact is available |
+| Only some npm packages were published | Follow [npm recovery](#npm-publication-and-recovery) with the original tarballs |
 
-To move the tags, first check on crates.io and npm that no package with this
-version exists. The release tag rulesets block deletion for everyone except an
-organization admin, so an admin runs:
-
-```bash
-git push origin --delete mmcg-v4.0.0 npm-v4.0.0
-git tag -d mmcg-v4.0.0 npm-v4.0.0
-just release-tags 4.0.0
-git push origin mmcg-v4.0.0 npm-v4.0.0
-```
-
-Never move a tag after a package with that version was published. Ship a new
-patch version instead.
+If a tag points at the wrong commit, stop the release and check **both**
+registries, including every npm platform package. Never move a tag once a
+package with that version exists. Fix the problem on `main` and ship a new
+version. If nothing was published, ask the release administrator to review
+the tag rules before attempting recovery. A rerun uses the workflow from
+the tagged commit.
 
 ## GitHub release controls
 

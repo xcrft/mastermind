@@ -1,17 +1,3 @@
-//! CLI entry point for mastermind (the `mmcg` codegraph binary).
-//!
-//! Common subcommands:
-//!   mastermind init           — scaffold a project, build the index, draft CONTEXT.md
-//!   mastermind setup claude   — register the codegraph with Claude Code (MCP)
-//!   mastermind index [PATH]   — build or refresh the index
-//!   mastermind enrich         — add validated semantic or declarative evidence
-//!   mastermind temporal       — compare architecture at a Git baseline
-//!   mastermind ui --since REF — open the local diff-first Lens UI
-//!   mastermind review export  — write an autonomous PR evidence package
-//!   mastermind serve          — run as MCP stdio server
-//!   mastermind doctor         — health-check the setup
-//!   mastermind query <kind>   — one-shot query from the CLI (handy for debugging)
-
 mod commands;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -164,17 +150,17 @@ pub enum UninstallScope {
 #[command(
     name = "mastermind",
     version,
-    about = "Mastermind — codegraph-backed workflow CLI for AI coding agents (Python, TS/JS, Rust, C#, Go, Java, PHP, C/C++).",
-    long_about = "Mastermind indexes code and documentation, connects AI clients over MCP, and runs evidence-backed workflow gates.\n\n\
-Start inside your repository:\n  \
-mastermind init                     configure this project and selected clients\n  \
-mastermind status                   inspect indexes, client setup and mining\n  \
-mastermind miner status             inspect the saved project's bounded miners\n  \
-mastermind doctor                   diagnose setup and index problems\n\n\
-Install via npm for bundled workflows: npm install -g @xcraftmind/mastermind\n\
-The npm wrapper also provides update, install, list and short help.\n\n\
-Use --help on any command for its options. Local indexing does not call a model.\n\
-Task mining uses the current agent. Separate mining, refinement and scaffold drafting use a selected provider."
+    about = "Index a repository, trace callers and review changes.",
+    long_about = "Mastermind indexes code and documentation locally. You can query the index here or connect a coding agent over MCP.\n\n\
+    Start in your repository:\n  \
+    mastermind init            set up the index and your clients\n  \
+    mastermind status          check the index, clients and active tasks\n  \
+    mastermind miner status    check background miners\n  \
+    mastermind doctor          diagnose setup problems\n\n\
+    For the workflow skills and the update command, install the npm package with npm install -g @xcraftmind/mastermind.\n\
+    If you installed with Cargo, run mmcg instead of mastermind.\n\n\
+    Indexing runs without a model. Task mining uses your current agent.\n\
+    Separate mining, prompt refinement and scaffold drafting call the provider you select."
 )]
 struct Cli {
     /// Path to the SQLite index file. Root-scoped commands default to
@@ -193,155 +179,132 @@ struct Cli {
 #[derive(Subcommand)]
 #[command(defer = true)]
 enum Cmd {
-    /// Build or refresh the index. Incremental by default — skips files whose
-    /// mtime matches the stored index. Use --force to re-parse everything.
+    /// Refresh the local index. Use --force to parse unchanged files too.
     Index(IndexArgs),
-    /// Add a validated evidence overlay without replacing the Tree-sitter graph.
+    /// Add compiler or tool results alongside the parsed source graph.
     Enrich(EnrichArgs),
-    /// Adapt, sign, and verify revision-bound declarative fact manifests.
+    /// Convert, sign and verify fact manifests for a Git revision.
     #[command(subcommand)]
     Facts(FactCmd),
-    /// Lock and inspect a bounded local graph across multiple repositories.
+    /// Pin and query several local repositories together.
     #[command(subcommand)]
     Team(TeamCmd),
-    /// Audit Mastermind agent, skill, model, tool, and writer wiring.
+    /// Show how agents, skills, models and tools connect.
     #[command(subcommand)]
     Workflow(WorkflowCmd),
-    /// Build a compact deterministic architecture briefing from the codegraph.
+    /// Show project structure and dependencies between components.
     Map(MapArgs),
-    /// Build a bounded question-specific navigation shortlist from indexed definitions.
+    /// Rank files and definitions for a question about the code.
     RepoMap(RepoMapArgs),
 
-    /// Select task/agent effort; optionally launch a native client with the override.
+    /// Choose a reasoning effort for a task and optionally start the client.
     EffortRoute(Box<commands::effort::Options>),
-    /// Analyze changes through calls and syntactic references, component crossings, and candidate tests.
+    /// Find callers, references and tests that a change may affect.
     Impact(ImpactArgs),
-    /// Build one bounded revision-bound context packet for an agent role.
+    /// Summarize changes and relevant files for a planner, executor or auditor.
     Brief(BriefArgs),
-    /// Retrieve bounded local symbol candidates by plain concept terms.
+    /// Find symbols using plain search terms.
     Concept(ConceptArgs),
-    /// Prepare source evidence and apply a caller's operation relevance review.
+    /// Collect source excerpts and record which matches implement an operation.
     #[command(subcommand)]
     ConceptReview(ConceptReviewCmd),
-    /// Compare bounded architecture snapshots between a Git baseline and the indexed worktree.
+    /// Compare project structure with a Git revision.
     Temporal(TemporalArgs),
-    /// Evaluate repository-owned architecture rules over bounded change evidence.
+    /// Check changes against this repository's architecture rules.
     #[command(subcommand)]
     Policy(PolicyCmd),
-    /// Build portable review evidence from the same bounded Lens snapshot.
+    /// Export a review package from a Lens snapshot.
     #[command(subcommand)]
     Review(ReviewCmd),
-    /// Serve Mastermind Lens: a local, read-only, diff-first change review UI.
+    /// Start Lens, the local read-only viewer for changes.
     Ui(UiArgs),
-    /// Run as an MCP stdio server. Reads JSON-RPC from stdin, writes to stdout.
+    /// Run the MCP server over standard input and output.
     Serve {
         /// Root for the default index and source reads from an external index.
         #[arg(long, value_parser = absolute_path)]
         root: Option<PathBuf>,
     },
-    /// Watch a directory and re-index files as they change. Long-running.
+    /// Keep the index up to date as files change.
     Watch(WatchArgs),
-    /// Show workflow status: index freshness, installed subagents/skills,
-    /// active tasks and their phase, and the recommended next step.
+    /// Show index freshness, client setup, active tasks and the next step.
     Status(StatusArgs),
-    /// Search durable project decisions/ADRs, reports, audits, lessons, and context.
-    /// Results are observed retrieval evidence; Markdown remains authoritative.
+    /// Search project decisions, reports, audits and lessons.
+    ///
+    /// Check the original Markdown before relying on an indexed result.
     History(HistoryArgs),
-    /// Build a grounded evidence packet for "why" questions without inventing
-    /// rationale that is absent from durable project history.
+    /// Find project records that explain a decision.
     Why(WhyArgs),
-    /// Print only the next recommended action and the ready-to-paste Claude
-    /// prompt for the highest-priority pending task.
+    /// Print the next action and Claude prompt for the highest-priority task.
     Next(NextArgs),
-    /// Print a full resume packet for the highest-priority pending task (or a
-    /// named task): current phase, state, goal excerpt, file list, and a
-    /// ready-to-paste Claude prompt. Use this when re-opening a session.
+    /// Show where a task stopped and how to resume it in a new session.
     Resume(ResumeArgs),
-    /// Configure a project, its client integrations, indexes and bounded mining.
+    /// Set up the index, client connections and session preferences.
     Init(commands::onboard::Options),
-    /// Remove a Mastermind setup. By default (`--scope project`) stops each
-    /// client's hooks, capture, mining and profile access, then deletes
-    /// `.mastermind/` (index, tasks, run-state) and de-registers the `mmcg`
-    /// entry from the project `.mcp.json`. `--scope global` de-registers mmcg
-    /// from Claude Code user scope via `claude mcp remove`; `--scope all` does
-    /// both. Never touches CONTEXT.md / CLAUDE.md. Safe by default: prints the
-    /// plan and exits unless `--force` is passed.
+    /// Preview removal. Pass --force to apply it.
+    ///
+    /// Project removal stops hooks and mining, revokes profile access, removes the project
+    /// MCP entry and deletes .mastermind/, including task records. Back up tasks first.
+    /// CONTEXT.md, CLAUDE.md and AGENTS.md stay in place. Use --scope global for the
+    /// Claude Code user registration alone or --scope all to remove both.
     Uninstall(UninstallArgs),
-    /// Dry-run-first MCP configuration for supported clients.
+    /// Preview or apply an MCP registration for a client.
     #[command(subcommand)]
     Setup(SetupCmd),
-    /// Run explicitly declared verification commands and record bound results.
+    /// Run the checks declared in a spec and record their inputs and results.
     #[command(subcommand)]
     Verification(VerificationCmd),
-    /// Review project engrams in `.mastermind/tasks/_lessons.md`. A person
-    /// accepts a lesson, or `accept --auto` does behind the gate. No MCP tool
-    /// can accept or confirm one.
+    /// Review project lessons in .mastermind/tasks/_lessons.md.
+    ///
+    /// Only a person or the CLI's guarded accept --auto can accept a lesson. MCP clients cannot.
     #[command(subcommand)]
     Engram(EngramCmd),
     /// Internal native invocation mediation.
     #[command(subcommand, hide = true)]
     Invocation(InvocationCmd),
-    /// Inspect current evidence for structured acceptance criteria.
+    /// Show which checks cover each acceptance criterion.
     #[command(subcommand)]
     Acceptance(AcceptanceCmd),
-    /// Prepare and record explicit semantic review of a held task revision.
+    /// Prepare or record a review of the audited task revision.
     #[command(subcommand)]
     ReviewTask(TaskReviewCmd),
-    /// Pre-execution gate: mechanical checks on a spec file before handing
-    /// off to the executor. Verifies mandatory sections non-empty, claimed
-    /// symbols exist in the index, claimed files exist on disk, pre-edit
-    /// snapshot caller counts match live index, blast radius isn't surprising.
-    /// Exit code 0 if no errors (warnings OK).
+    /// Check a spec's required sections, files, symbols and caller counts.
+    ///
+    /// Warnings alone return exit code 0.
     VerifySpec(VerifySpecArgs),
-    /// Post-execution gate: mechanical audit comparing spec contract against
-    /// the actual repo state. Diffs `<git-ref>` (typically `main` or
-    /// merge-base) against the working tree — uncommitted and untracked work
-    /// counts, since the audit runs before the commit step: claimed files vs
-    /// what actually differs, pre-edit snapshot vs live `mmcg_callers` counts,
-    /// snapshot symbols still exist. Exit code 0 unless verdict is `broken`.
+    /// Compare the spec with the working tree, including untracked files.
+    ///
+    /// The audit checks scope, symbols, callers and planned tests. Drift is reported
+    /// with exit code 0. A broken audit returns a nonzero exit code.
     AuditSpec(AuditSpecArgs),
     /// Verify or sign sealed schema-v3 audit envelopes.
     #[command(subcommand)]
     Audit(AuditCmd),
-    /// Health-check the environment for adoption — index existence,
-    /// freshness, gitignore, CLAUDE.md workflow markers, MCP config,
-    /// `mastermind serve` handshake. Exit code 0 if no checks fail.
+    /// Check the index, project configuration and MCP connection.
     Doctor(DoctorArgs),
-    /// Two-phase orchestrator that wraps the mastermind workflow in mechanical
-    /// gates. Canonical tasks resume from their task-local `state.json`.
+    /// Check a task before implementation and audit the result afterwards.
     ///
-    ///   Pre-flight  — `verify-spec` + risk report + state write + hand-off.
-    ///   Post-flight — `audit-spec` vs the recorded baseline ref; on Held,
-    ///                 emits release notes to stdout + `.mastermind/releases/`.
-    ///
-    /// Defaults to hand-off semantics — print "now invoke the executor and
-    /// re-run". Pass `--exec` for a recorded native Claude invocation between phases.
+    /// Preflight records a baseline and prints the handoff. Use --exec to run Claude
+    /// between phases. Postflight compares the working tree with the saved baseline.
+    /// Tasks resume from their own state.json.
     RunTask(RunTaskArgs),
-    /// One-shot query — handy for CLI debugging without going through MCP.
+    /// Query the index without starting an MCP server.
     Query(QueryArgs),
-    /// Self-contained demo: builds a temp repo, indexes it, runs mmcg queries,
-    /// and prints the mechanical auditor verdict. Zero setup — no Claude API key needed.
+    /// Try a review in a temporary repository without a model or API key.
     Demo(DemoArgs),
-    /// Print a guided walkthrough of the Mastermind workflow: index → demo → setup → spec → run → track.
+    /// Walk through setup, indexing and a first task.
     Tour,
-    /// Generate a PR comment in GitHub Flavored Markdown from a bundle JSON
-    /// produced by `audit-spec --bundle`. Writes to stdout — pipe or redirect
-    /// to a file and post via `gh pr comment --body-file <file>`.
+    /// Print a GitHub pull request comment from an audit bundle.
     PrComment(PrCommentArgs),
-    /// Render an integrity-valid envelope without repository or signer trust.
-    /// The output is explicitly marked untrusted and is forbidden in publication.
+    /// Preview an untrusted audit bundle. Do not publish this output.
     PrCommentUntrusted { bundle: PathBuf },
-    /// CI gate: index, verify selected specs, audit executor evidence, and
-    /// optionally write bundles. Exit 0 if all pass.
+    /// Index the project, check selected specs and audit the results in CI.
     Ci(CiArgs),
-    /// Scaffold a new task spec under `.mastermind/tasks/`. Picks the next
-    /// available NNN sequence number automatically.
+    /// Create the next numbered spec under .mastermind/tasks/.
     NewSpec(NewSpecArgs),
-    /// Subcommands for inspecting project context quality.
+    /// Check project context and lessons.
     #[command(subcommand)]
     Context(ContextCmd),
-    /// Mine user-global signal from a repository's history (e.g. an author's
-    /// code-shape style). Output lives under `~/.mastermind/`, not the project.
+    /// Manage session capture and review your preferences in ~/.mastermind/.
     #[command(subcommand)]
     Miner(MinerCmd),
 }
@@ -643,11 +606,9 @@ struct AuditSpecArgs {
     root: PathBuf,
     #[arg(long)]
     json: bool,
-    /// Path to a structured executor report (bare YAML or markdown with
-    /// `<!-- mastermind:report-begin -->` sentinel; legacy executor
-    /// sentinels remain accepted). When provided,
-    /// integration-claim verification and vacuous-test detection run on
-    /// top of the standard Phase A checks.
+    /// Also check integration claims and tests in an executor report. Supply
+    /// YAML or Markdown marked with `<!-- mastermind:report-begin -->`.
+    /// Legacy executor markers are accepted.
     #[arg(long)]
     executor_report: Option<PathBuf>,
     /// Write a portable audit bundle JSON to this path. Contains verdict,
@@ -1362,7 +1323,7 @@ enum MinerCmd {
     /// from Claude Code or supported Codex transcripts, into the same profile.
     #[command(subcommand)]
     Feedback(FeedbackCmd),
-    /// Build and review evidence-backed descriptions of working habits.
+    /// Review working habits and the examples behind them.
     #[command(subcommand)]
     Habit(HabitCmd),
     /// Grant or revoke a configured MCP client's access to the global profile.
@@ -2311,7 +2272,7 @@ fn run_cli_inner(
             let indexer = mmcg::indexer::Indexer::new(&root);
             let stats = indexer.index_all(&mut store, force)?;
             println!(
-                "indexed {} (unchanged {}, purged {}, skipped binary {}, skipped large {}, failed {}) / scanned {} | {} symbols | {} edges | {} concept rows (orphans purged {}, contract rebuilt {}) | {} documentation documents (languages {}, secret omitted {}, size omitted {}, unsupported files {}) | {} task specs | {} history entries (skipped {}, truncated {}) | {} ms",
+                "indexed {} (unchanged {}, purged {}, skipped binary {}, skipped large {}, failed {}) / scanned {} | {} symbols | {} edges | {} concept rows (orphans purged {}, contract rebuilt {}) | {} documentation entries (languages {}, secret omitted {}, size omitted {}, unsupported files {}) | {} task specs | {} history entries (skipped {}, truncated {}) | {} ms",
                 stats.files_indexed,
                 stats.files_unchanged,
                 stats.files_purged,

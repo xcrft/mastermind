@@ -606,9 +606,7 @@ where
             Frame::Line(line) if line.trim().is_empty() => continue,
             Frame::Line(line) => {
                 let trimmed = line.trim();
-                // SQLite's documented no-op-when-idle semantics mean a cancel
-                // that races ahead of `in_flight` being set is harmless — the
-                // reader will simply see no matching in-flight id and skip.
+                // An early cancellation has no matching request ID. SQLite ignores idle interrupts.
                 let request_id = peek_request_id(trimmed);
                 let tool_version = peek_tool_call_protocol(trimmed, state);
                 let outer_budget = tool_version.map(|_| store.default_work_budget());

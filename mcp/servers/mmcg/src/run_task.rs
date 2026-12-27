@@ -1,18 +1,6 @@
-//! `mastermind run-task` — deterministic shell around the probabilistic agents.
-//!
-//! Two-phase orchestrator wrapping the mastermind workflow in mechanical gates:
-//!
-//! 1. `verify_spec` — pre-flight: missing symbols/files, snapshot drift,
-//!    FIND-block staleness, VERIFY-command resolvability.
-//! 2. **Risk report** — blast-radius totals, dependency-cycle membership of
-//!    declared task files, top centrality of snapshot symbols.
-//! 3. Executor — hand-off by default; `--exec` records a bounded native invocation.
-//! 4. `audit_spec` — post-flight drift: scope creep, snapshot drift, silent
-//!    removals, missing planned tests.
-//! 5. **Release notes draft** — H1 + Goals + Tests Plan + `git diff --stat` of
-//!    baseline-to-worktree. To stdout AND `.mastermind/releases/<basename>.md` on Held.
-//!
-//! The records these phases read and write live in `task_record`.
+//! Run preflight before handing the task to an executor. Postflight compares
+//! the working tree with the original baseline, including changes from retries.
+//! The task records in `task_record` let each phase resume in a new process.
 
 use crate::audit_spec;
 use crate::bounded_fs::{self, BoundedReadError, ReadControl, RootCapability};
@@ -2476,8 +2464,7 @@ fn run_pre(
         return Outcome::PreFailed;
     }
 
-    // 2. risk report (needs an open store for caller counts; without one,
-    //    reporting zeros would mislead).
+    // Missing caller data must not appear as zero callers.
     if validation.carried > 0 {
         println!("Current risk report covers newly evaluated snapshot claims; retained historical conditions are not fresh caller measurements.");
     }
@@ -2505,7 +2492,7 @@ fn run_pre(
         return Outcome::PreFailed;
     }
 
-    // 3. Keep all implementation since the original pre-flight in audit scope.
+    // Keep earlier attempts in scope when a task resumes.
     if let Some(initial) = initial_worktree.as_ref() {
         let current = crate::task_worktree::compare(
             repo_root,
@@ -5496,7 +5483,6 @@ python3 -m py_compile src/lib.py
         let index_path = dir.join("idx.db");
         let _ = Store::open(&index_path).unwrap();
 
-        // First pre-flight → iteration 1
         let outcome = run(
             &spec_path,
             &dir,
@@ -5511,7 +5497,6 @@ python3 -m py_compile src/lib.py
         let state_path = state_file_path(&dir, &spec_path);
         assert_eq!(load_state(&state_path).unwrap().unwrap().iteration, 1);
 
-        // --reset → second pre-flight → iteration 2
         let outcome = run(
             &spec_path,
             &dir,
@@ -5526,7 +5511,6 @@ python3 -m py_compile src/lib.py
         assert_eq!(outcome, Outcome::PreReady);
         assert_eq!(load_state(&state_path).unwrap().unwrap().iteration, 2);
 
-        // --reset → third pre-flight → iteration 3
         let outcome = run(
             &spec_path,
             &dir,
@@ -5584,7 +5568,6 @@ python3 -m py_compile src/lib.py
         let state_path = state_file_path(&dir, &spec_path);
         assert_eq!(load_state(&state_path).unwrap().unwrap().iteration, 3);
 
-        // 4th attempt with --reset → would be iteration 4 → refused → PreFailed.
         let outcome = run(
             &spec_path,
             &dir,

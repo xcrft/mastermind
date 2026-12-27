@@ -1,8 +1,8 @@
 # Other MCP clients
 
-This guide connects Cursor, Continue or any client that can launch a stdio MCP
-server to the `mmcg` server. For Claude Code and Codex, `mastermind init` does
-it, see [getting started](../getting-started.md).
+Cursor, Continue and other MCP clients can start `mmcg serve` as a local
+process and talk to it over stdio. For Claude Code and Codex,
+[use `mastermind init`](../getting-started.md).
 
 ## Register the server
 

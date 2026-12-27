@@ -52,9 +52,6 @@ ALLOWED_DOMAINS = {
 SLUG_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$")
 WIKILINK_RE = re.compile(r"\[\[([a-z][a-z0-9-]*)\]\]")
-# Matches `[text](path)` and `![alt](path)`. Captures the path part only.
-# Will be filtered post-match: skip if inside a fenced code block, skip if path
-# is external/anchor-only.
 RELATIVE_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 FRONTMATTER_RE = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
 MMCG_REFERENCE_RE = re.compile(r"\bmmcg_[a-z_]+\b")
@@ -186,9 +183,6 @@ class Artifact:
     name: str | None  # may be None on malformed frontmatter
 
 
-# ----- discovery ---------------------------------------------------------
-
-
 def _has_template_part(p: Path) -> bool:
     return any(part == "_template" for part in p.parts)
 
@@ -255,9 +249,6 @@ def _load_artifact(path: Path, *, slug: str, domain: str | None) -> Artifact | N
 
     name = fm.get("name") if isinstance(fm.get("name"), str) else None
     return Artifact(path=path, slug=slug, domain=domain, frontmatter=fm, name=name)
-
-
-# ----- per-artifact validation ------------------------------------------
 
 
 # Hosts list every installed skill by its description. When the list outgrows
@@ -532,11 +523,7 @@ def validate_artifact(a: Artifact) -> list[Issue]:
             Issue(a.path, "error", f"unknown domain {a.domain!r}. Allowed: {sorted(ALLOWED_DOMAINS)}. Update ALLOWED_DOMAINS if adding a category.")
         )
 
-    # Subagents are loaded by the Claude Code runtime, which reads `tools`, `model`,
-    # `mcpServers`, and `disallowedTools` as TOP-LEVEL frontmatter keys. Nesting them
-    # under `metadata` makes Claude Code silently ignore them — the subagent then
-    # inherits every tool and the parent's model. Catch the
-    # regression at lint time so it can't ship again.
+    # Claude Code ignores runtime settings nested under metadata and inherits the parent defaults.
     if a.path.parent.name == "subagents" and isinstance(metadata, dict):
         for field in (
             "tools",
@@ -576,66 +563,64 @@ def validate_artifact(a: Artifact) -> list[Issue]:
     return issues
 
 
-# ----- wikilink resolution ----------------------------------------------
-
-
 # These trees show `[[slug]]` syntax as illustration, not as references to
 # artifacts. Their relative links are still checked.
 WIKILINK_ILLUSTRATION_ROOTS = {"docs", "research", "scripts", "examples", "evals"}
 
 
-def collect_wikilinks() -> dict[Path, set[str]]:
-    """Walk all .md files and collect [[slug]] references. Skips code fences and
-    inline code spans so documentation showing the syntax doesn't trigger."""
-    result: dict[Path, set[str]] = {}
-    for p in REPO_ROOT.rglob("*.md"):
-        if _is_excluded(p) or p.relative_to(REPO_ROOT).parts[0] in WIKILINK_ILLUSTRATION_ROOTS:
-            continue
-        try:
-            text = p.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        slugs = set(WIKILINK_RE.findall(_strip_code(text)))
-        if slugs:
-            result[p] = slugs
-    return result
-
-
 def _is_excluded(path: Path) -> bool:
     try:
-        rel = path.relative_to(REPO_ROOT)
+        parts = path.relative_to(REPO_ROOT).parts
     except ValueError:
         return False
-    parts = rel.parts
-    # Build artifacts, local state and version control inside this repository.
-    if any(part in {".git", ".mastermind", "target", "node_modules", "__pycache__"} for part in parts):
+    if any(part in {".git", ".mastermind", "target", "node_modules", "__pycache__", "_template"} for part in parts):
         return True
-    # Agent worktrees are other checkouts of this repository.
     if parts[:2] == (".claude", "worktrees"):
         return True
+    # Template links resolve in the project where the files are installed.
+    return parts[:2] == ("agents", "claude-md") or parts[:4] == ("mcp", "servers", "mmcg", "templates")
 
-    # Templates show example references, not real ones
-    if "_template" in parts:
-        return True
 
-    rel_parts = rel.parts
-    # CLAUDE.md templates contain intentional links that resolve when copied
-    # to a project root, not in the template's own location.
-    if len(rel_parts) >= 2 and rel_parts[0] == "agents" and rel_parts[1] == "claude-md":
-        return True
-    # mmcg's embedded template mirrors are NOT artifacts — they're build-time
-    # data for `include_str!`. Their links resolve in the canonical location;
-    # parity with canonical is enforced by validate_mmcg_template_mirrors().
-    if (
-        len(rel_parts) >= 4
-        and rel_parts[0] == "mcp"
-        and rel_parts[1] == "servers"
-        and rel_parts[2] == "mmcg"
-        and rel_parts[3] == "templates"
-    ):
-        return True
+def _strip_code(text: str) -> str:
+    prose = []
+    fence = ""
+    for line in text.splitlines():
+        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip(" \t"):
+                fence = ""
+            continue
+        if marker and (marker[1].startswith("~") or "`" not in marker[2]):
+            fence = marker[1]
+        else:
+            prose.append(re.sub(r"`[^`]+`", "", line))
+    return "\n".join(prose)
 
-    return False
+
+@dataclass
+class MarkdownLinks:
+    wiki: dict[Path, set[str]]
+    relative: dict[Path, set[str]]
+
+
+def collect_markdown_links() -> MarkdownLinks:
+    links = MarkdownLinks(wiki={}, relative={})
+    for path in REPO_ROOT.rglob("*.md"):
+        if _is_excluded(path):
+            continue
+        try:
+            prose = _strip_code(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+        if path.relative_to(REPO_ROOT).parts[0] not in WIKILINK_ILLUSTRATION_ROOTS:
+            slugs = set(WIKILINK_RE.findall(prose))
+            if slugs:
+                links.wiki[path] = slugs
+        for target in RELATIVE_LINK_RE.findall(prose):
+            local = target.partition("#")[0].strip()
+            if local and not local.startswith(("http://", "https://", "mailto:")):
+                links.relative.setdefault(path, set()).add(local)
+    return links
 
 
 def validate_wikilinks(artifacts: list[Artifact], links: dict[Path, set[str]]) -> list[Issue]:
@@ -648,55 +633,6 @@ def validate_wikilinks(artifacts: list[Artifact], links: dict[Path, set[str]]) -
                     Issue(path, "error", f"unresolved [[{slug}]] — no artifact has 'name: {slug}'")
                 )
     return issues
-
-
-# ----- relative-link resolution -----------------------------------------
-
-
-def _strip_code(text: str) -> str:
-    """Remove fenced code blocks AND inline code spans so link/wikilink regex
-    doesn't match documentation examples that happen to show the syntax."""
-    out_lines: list[str] = []
-    in_fence = False
-    for line in text.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
-            out_lines.append(line)
-    no_fences = "\n".join(out_lines)
-    # Strip inline code spans (single backticks, single line)
-    return re.sub(r"`[^`\n]+`", "", no_fences)
-
-
-def collect_relative_links() -> dict[Path, set[str]]:
-    """Walk all .md files and collect `[text](path)` links to local files.
-    Skips: code-fence content, inline code spans, external URLs, anchor-only
-    links, mailto. Strips `#anchor` suffix — only the file part is validated."""
-    result: dict[Path, set[str]] = {}
-    for p in REPO_ROOT.rglob("*.md"):
-        if _is_excluded(p):
-            continue
-        try:
-            text = p.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        text = _strip_code(text)
-        targets: set[str] = set()
-        for raw in RELATIVE_LINK_RE.findall(text):
-            link = raw.strip()
-            # Skip external, anchor-only, mailto
-            if link.startswith(("http://", "https://", "mailto:", "#")):
-                continue
-            # Strip any #anchor — we only check the path exists
-            path_only = link.split("#", 1)[0].strip()
-            if not path_only:
-                continue
-            targets.add(path_only)
-        if targets:
-            result[p] = targets
-    return result
 
 
 # Retained reports whose exact bytes are bound by SHA-256 in other records.
@@ -715,9 +651,8 @@ def validate_relative_links(links: dict[Path, set[str]]) -> list[Issue]:
         for target in targets:
             resolved = (source_dir / target).resolve()
             if not resolved.exists():
-                rel = target
                 issues.append(
-                    Issue(source, "error", f"broken markdown link → {rel!r} (resolved to {resolved})")
+                    Issue(source, "error", f"broken markdown link → {target!r} (resolved to {resolved})")
                 )
     return issues
 
@@ -731,9 +666,7 @@ def validate_release_versions() -> list[Issue]:
     return [Issue(REPO_ROOT / path, "error", message) for path, message in problems]
 
 
-# These are the metadata and README surfaces that actually ship in the npm
-# tarball or crates.io archive. Keep new language support visible in every
-# distributed landing surface instead of only the repository README.
+# Package registries display their own README and metadata.
 DISTRIBUTED_VUE_MARKERS: dict[str, str] = {
     "npm/mastermind/package.json": '"vue"',
     "npm/mastermind/README.md": "Vue SFC",
@@ -769,31 +702,12 @@ def validate_distributed_language_metadata() -> list[Issue]:
     ]
 
 
-# ----- mmcg template-mirror sync ---------------------------------------
-
-# The mmcg crate embeds two templates at build time via `include_str!` (CONTEXT.md
-# and CLAUDE.md/workflow). They live at `mcp/servers/mmcg/templates/` so
-# `cargo publish` can ship them (the canonical originals are outside the crate
-# root and would be unreachable from the published tarball). When the canonical
-# files change, the mirror must be refreshed — otherwise `mmcg init` from
-# `cargo install`ed binaries scaffolds stale templates. This check enforces parity.
-#
-# The spec template is no longer mirrored / embedded — `mmcg init` does not drop
-# it into projects anymore (the planner skill carries its own copy and uses that
-# directly, so the project-level copy was dead weight).
+# Cargo cannot package files outside the crate. Keep the embedded copies in sync with agents/.
 MMCG_TEMPLATE_MIRRORS: list[tuple[str, str]] = [
     ("agents/claude-md/mastermind-context.md", "mcp/servers/mmcg/templates/context.md"),
     ("agents/claude-md/mastermind-workflow.md", "mcp/servers/mmcg/templates/workflow.md"),
 ]
 
-
-# ----- mmcg tool-list drift check ----------------------------------------
-
-# The authoritative list of MCP tools lives in `mcp/servers/mmcg/src/mcp.rs`
-# inside the `tools_list()` JSON. The exhaustive technical reference must
-# mention every tool by name; landing-page READMEs only carry the derived count
-# and link to that canonical reference. This keeps the API contract checked
-# without forcing the same long inventory into every user-facing README.
 
 MMCG_MCP_SRC = "mcp/servers/mmcg/src/mcp.rs"
 MMCG_EXPECTED_LAST_TOOL = "mmcg_mining_submit"
@@ -803,7 +717,6 @@ MMCG_EXPECTED_BEHAVIOR_COUNTS = {
     "additive_tool": 1,
 }
 
-# The reference owns the complete catalog; integration guides link to it.
 MMCG_TOOL_LIST_DOCS: list[str] = [
     "docs/reference/mcp.md",
 ]
@@ -1582,7 +1495,6 @@ def validate_mmcg_tool_drift() -> list[Issue]:
                 )
             )
 
-    # 1. Presence check — every tool name must appear in each docfile.
     for rel in MMCG_TOOL_LIST_DOCS:
         path = REPO_ROOT / rel
         if not path.is_file():
@@ -1603,8 +1515,6 @@ def validate_mmcg_tool_drift() -> list[Issue]:
                     )
                 )
 
-    # 2. Count check — every "N structural query tools" / "N query tools" /
-    # "N tool" claim must equal canonical_count.
     count_re = re.compile(r"(\d+)\s+(?:structural\s+)?(?:query\s+)?tools?\b")
     for rel in MMCG_TOOL_COUNT_DOCS:
         path = REPO_ROOT / rel
@@ -1670,8 +1580,6 @@ def validate_mmcg_template_mirrors() -> list[Issue]:
     return issues
 
 
-# ----- installable-file link-escape check --------------------------------
-
 # Files that get *copied* into a client workflow home (or a project root) by
 # the npm installer / mastermind init must not have relative links that escape
 # their package — those links resolve fine in the repo but break after install.
@@ -1735,8 +1643,6 @@ def validate_installable_link_escape(links: dict[Path, set[str]]) -> list[Issue]
                 )
     return issues
 
-
-# ----- eval fixture clue guard ------------------------------------------
 
 BANNED_FIXTURE_CLUES: list[str] = [
     "auditor must",
@@ -1945,8 +1851,6 @@ def validate_workflow_eval_contract() -> list[Issue]:
     return issues
 
 
-# ----- executor report schema parity ------------------------------------
-
 def validate_executor_report_schema_contract() -> list[Issue]:
     """Keep the agent tail, strict Rust parser, fixture, and JSON schema aligned."""
     issues: list[Issue] = []
@@ -1989,8 +1893,6 @@ def validate_executor_report_schema_contract() -> list[Issue]:
 
     return issues
 
-
-# ----- review evidence package -----------------------------------------
 
 SHARED_ACTION_PINS = {
     "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -2135,8 +2037,6 @@ def validate_review_package_contract() -> list[Issue]:
                 issues.append(Issue(embedded_path, "error", "embedded review workflow must match the documented example byte-for-byte"))
     return issues
 
-
-# ----- declarative fact-ingestion SDK -----------------------------------
 
 def validate_fact_ingestion_sdk_contract() -> list[Issue]:
     """Keep the public fact schema and its non-executable ingestion boundary aligned."""
@@ -2297,8 +2197,6 @@ def validate_extension_lifecycle_contract() -> list[Issue]:
     return issues
 
 
-# ----- repository workflow supply-chain contract -----------------------
-
 def validate_repository_workflow_pins() -> list[Issue]:
     issues: list[Issue] = []
     workflow_dir = REPO_ROOT / ".github/workflows"
@@ -2342,8 +2240,6 @@ def validate_repository_workflow_pins() -> list[Issue]:
             issues.append(Issue(path, "error", "required workflow must not use pull_request path filters"))
     return issues
 
-
-# ----- cross-client skill adapter contract ------------------------------
 
 def validate_openai_skill_adapters(artifacts: list[Artifact]) -> list[Issue]:
     issues: list[Issue] = []
@@ -2529,8 +2425,6 @@ def validate_portable_skill_semantics() -> list[Issue]:
     return issues
 
 
-# ----- untrusted-content block ------------------------------------------
-
 # One canonical paragraph tells every role that reads repository, pull request
 # or tool content to treat it as data. Installed skills and subagents are copied
 # as single files, so each covered file carries a verbatim copy. This list is
@@ -2648,8 +2542,6 @@ def validate_untrusted_content_block() -> list[Issue]:
             )
     return issues
 
-
-# ----- verifiable audit Action security contract -----------------------
 
 AUDIT_EXAMPLES = (
     "docs/examples/mastermind-audit-pr.yml",
@@ -2803,7 +2695,6 @@ def validate_rust_toolchain_source() -> list[Issue]:
                 "install Rust with `rustup toolchain install` so rust-toolchain.toml stays the only version",
             ))
     return issues
-
 
 
 # Paths build.rs reads relative to CARGO_MANIFEST_DIR, typically via
@@ -3054,9 +2945,6 @@ def validate_audit_action_security() -> list[Issue]:
     return issues
 
 
-# ----- entry point ------------------------------------------------------
-
-
 def main(argv: list[str]) -> int:
     artifacts = list(find_artifacts())
     issues: list[Issue] = []
@@ -3070,12 +2958,10 @@ def main(argv: list[str]) -> int:
     issues.extend(validate_untrusted_content_block())
     issues.extend(validate_description_referrals(artifacts))
 
-    links = collect_wikilinks()
-    issues.extend(validate_wikilinks(artifacts, links))
-
-    rel_links = collect_relative_links()
-    issues.extend(validate_relative_links(rel_links))
-    issues.extend(validate_installable_link_escape(rel_links))
+    links = collect_markdown_links()
+    issues.extend(validate_wikilinks(artifacts, links.wiki))
+    issues.extend(validate_relative_links(links.relative))
+    issues.extend(validate_installable_link_escape(links.relative))
     issues.extend(validate_release_versions())
     issues.extend(validate_distributed_language_metadata())
 

@@ -1,22 +1,4 @@
-# Per-PR validation for the npm distribution layer.
-#
-# `ci-mmcg.yml` covers the Rust crate (build and test matrix). This
-# workflow covers the JS wrappers + the npm packaging integration — so a
-# broken wrapper or a packaging mistake surfaces at PR time, not at release.
-#
-# This job reports a required context, so it runs on every PR rather than using
-# path filters that can leave branch protection Pending. Single Linux job (the
-# cross-platform
-# binary resolution is covered by the release workflow's per-target builds):
-#   1. `node --check` both wrappers (fast syntax gate)
-#   2. build mmcg for the host (linux-x64-gnu, native)
-#   3. assemble the linux-x64-gnu platform package via the shared helper
-#   4. `npm pack` root + platform
-#   5. install both from local tarballs and run the binary through the wrapper
-#   6. assert install-mode detection writes the right MCP `command` per mode
-#
-# This is the "did the whole chain survive this change" smoke that the audit
-# (correctly) flagged as missing from PR CI.
+# Path filters would leave this required check pending on skipped pull requests.
 
 name: CI — npm
 

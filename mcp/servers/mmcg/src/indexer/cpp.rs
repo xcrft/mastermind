@@ -15,12 +15,9 @@
 //! - **Template instantiations** aren't tracked. `foo<int>(x)` records a call
 //!   to `foo`, but `vector<T>::push_back(x)` records `push_back` with whatever
 //!   the receiver looks like syntactically.
-//! - **Header / source split.** `void Foo::bar()` in `.cpp` and `void bar();`
-//!   in `.h` produce two symbol rows with the same name. No partial-class-style
-//!   collapse — they're genuinely different declarations.
-//! - **ADL / overload resolution** isn't done. `swap(a, b)` records a call to
-//!   `swap`; resolving it to `std::swap`, a member, or a namespace-qualified
-//!   version needs semantic analysis we don't do.
+//! - A header declaration and its source definition get separate rows.
+//! - Calls keep the written name. Choosing an overload or resolving `swap(a, b)`
+//!   by argument type requires a compiler.
 //! - **Namespaces** are symbols that own their members, so a qualified name
 //!   such as `billing::tax::rate` resolves. An anonymous namespace is not.
 //! - **`#include`** is captured as an `imports` edge with the header name, but

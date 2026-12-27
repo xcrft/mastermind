@@ -440,8 +440,6 @@ fn setup_reports_when_the_launcher_is_not_on_path() {
         .contains("not on this shell's PATH"));
 }
 
-/// What an earlier release wrote: absolute node and launcher paths and the
-/// first marker.
 fn legacy_command(client: &str, project: &std::path::Path) -> String {
     format!(
         "'{OLD_NODE}' '{OLD_LAUNCHER}' miner hooks receive --client '{client}' --project-root '{}' # mastermind-persona-hook-v1:{client}:{}",

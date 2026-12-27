@@ -1,11 +1,5 @@
-//! Lowercase hex encoding for digest bytes.
-//!
-//! `sha2` 0.11 returns `hybrid_array::Array` from `finalize()`/`digest()`, which
-//! does not implement `LowerHex` — the `format!("{:x}", …)` this crate used
-//! against 0.10's `GenericArray` no longer compiles. Output must stay
-//! byte-for-byte identical to that formatting: these digests are persisted in
-//! the index (`files.content_sha256`), in snapshot tokens, and in audit-bundle
-//! attestations, so a changed encoding would invalidate stored state.
+//! The index, snapshot tokens and audit attestations persist lowercase hex.
+//! Changing the encoding would invalidate those records.
 
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -34,8 +28,7 @@ pub fn is_lower(value: &str, length: usize) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Feeds every byte `inner` accepts to `hasher`. `sha2` 0.11 hashers no longer
-/// implement `io::Write`, and the bounded copy helpers write into one.
+/// Hash only bytes accepted by the inner writer, including partial writes.
 pub struct Sha256Writer<'a, W> {
     pub hasher: &'a mut Sha256,
     pub inner: W,

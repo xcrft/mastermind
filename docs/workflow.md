@@ -1,14 +1,13 @@
 # Take a task from spec to completion
 
-This guide takes one task through Mastermind: you write and approve a spec,
-implement it, record the checks, audit the diff, review the result and close
-the task. Small changes skip all of that. The exact rules behind each step are
-in [task runtime](reference/task-runtime.md) and
-[specs, reports and CI](reference/spec-and-report.md).
+A typo usually needs a quick edit and a test. For a change you plan to hand
+off, write down the scope and the checks first. The example below follows
+one account recovery task from approval through review.
 
-`mastermind run-task` is the controller. It keeps the task state in
-`<task>/state.json` and decides when each step may happen. A receipt is the JSON
-record a command writes of what ran, with which inputs and result.
+`mastermind run-task` records progress in `<task>/state.json`. A receipt is
+a JSON file that records a command, its inputs and its result. For the exact
+fields, see [specs and reports](reference/spec-and-report.md) and
+[task runtime](reference/task-runtime.md).
 
 ```mermaid
 flowchart LR
@@ -34,20 +33,20 @@ flowchart LR
 
 ## Verified task
 
-Run every command from the repository root. Keep one open task per checkout,
-because postflight audits every change made after the first approval. Another
-task's edits show up as `unexpected_file` findings and break this task.
+Run these commands from the repository root. Keep one task open per
+checkout. The audit includes every change since approval, so another task's
+edits can trigger `unexpected_file`.
 
-1. Create the spec:
+1. Create a spec. Use the path the command prints. The first task in a new
+   project gets the number `001`.
 
    ```bash
    mastermind new-spec "Add account recovery"
    TASK_SPEC=.mastermind/tasks/001-add-account-recovery/spec.md
    ```
 
-   Fill in the goal, the scope the executor may change, the acceptance
-   criteria and the checks, and map each criterion to the checks that prove it.
-   Every mapped check is required:
+   Write down what the executor may change and how you’ll check the result.
+   In this example, the `expired-token` criterion requires the `unit` check.
 
    ```yaml
    verify:

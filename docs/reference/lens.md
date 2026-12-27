@@ -1,20 +1,26 @@
 # Lens and review export
 
-Lens is a local browser view of one change, from a Git baseline to the working
-tree. `mastermind ui` serves it on loopback, and `mastermind review export`
-writes the same snapshot as a portable package for a pull request. Lens has no
-analysis engine of its own. `/api/lens` wraps the schema-v1 map and
-change-impact results with their truncation and precision notes.
+Lens shows what changed since a Git revision and which code depends on it.
+Run `mastermind index .` in your repository before opening Lens. If Lens
+reports that the index is missing or stale, rerun the same command.
+
+Start the server and open the local URL it prints. Replace `main` with
+your base branch.
 
 ```bash
 mastermind ui --since main
-mastermind ui --since main --path src --depth 2 --top 50 --production-only \
-  --sarif semgrep.sarif --coverage lcov.info --junit junit.xml --otel traces.json
-mastermind review export --since main --out mastermind-review
 ```
 
-Run `mastermind index .` first. Lens reports a missing or stale index and never
-creates or updates one.
+To narrow the review and include test results, supply the reports you have.
+
+```bash
+mastermind ui --since main --path src --depth 2 --top 50 --production-only \
+  --sarif semgrep.sarif --coverage lcov.info --junit junit.xml --otel traces.json
+```
+
+To share the review, run `mastermind review export --since main --out mastermind-review`.
+The export and `/api/lens` use the same map and impact data, including
+warnings about missing or truncated results.
 
 ## Open Lens (`mastermind ui`)
 

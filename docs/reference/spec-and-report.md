@@ -1,20 +1,34 @@
 # Specs, reports and CI
 
-A task spec says which files and symbols may change, what must be checked and
-which criteria decide completion. These are the rules the gates apply to specs,
-executor reports and CI. The [workflow guide](../workflow.md) shows the order to
-follow, and [task runtime](task-runtime.md) covers the runner and the executor.
+A spec lists the files and symbols you may change and how to verify the result.
+The [workflow guide](../workflow.md) walks through an example.
+[Task runtime](task-runtime.md) explains how the runner saves and checks results.
 
 ## Task gates
 
+Run `mastermind new-spec "Add account recovery"` to create a spec. Add
+`--mode strict` for a change that needs an independent review and a rollback
+plan. Fill in the generated file, then set `TASK_SPEC` to its path.
+
 ```bash
-mastermind new-spec "Add account recovery"
-mastermind new-spec "Rotate signing keys" --mode strict
-mastermind verify-spec .mastermind/tasks/042-feature/spec.md --require-index
-mastermind run-task .mastermind/tasks/042-feature/spec.md --pre-only
-mastermind verification run .mastermind/tasks/042-feature/spec.md --id unit --json
-mastermind acceptance status .mastermind/tasks/042-feature/spec.md --json
-mastermind run-task .mastermind/tasks/042-feature/spec.md --post-only
+TASK_SPEC=.mastermind/tasks/001-add-account-recovery/spec.md
+mastermind verify-spec "$TASK_SPEC" --require-index
+```
+
+After approval, run `mastermind run-task "$TASK_SPEC" --pre-only`. Implement
+the change before running the checks. Replace `unit` with an ID declared in
+the spec. Run each required check.
+
+```bash
+mastermind verification run "$TASK_SPEC" --id unit --json
+mastermind acceptance status "$TASK_SPEC" --json
+```
+
+Write the [executor report](#executor-report-evidence) at the path printed
+by preflight. Include the check results and any gaps. Then run the audit.
+
+```bash
+mastermind run-task "$TASK_SPEC" --post-only
 ```
 
 | Command | Contract |

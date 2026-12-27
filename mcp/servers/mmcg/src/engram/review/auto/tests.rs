@@ -105,8 +105,7 @@ impl Repo {
     fn verdict(&self, id: &str, verdict: &str) -> String {
         let mut packet = self.packet(id);
         if packet.nonce.is_none() {
-            // Exercise the gate against a local key holder too, even though
-            // the public packet no longer issues blocked lessons a token.
+            // A blocked lesson must stay blocked even if a local key holder issues a token.
             let seal = Seal::under(Some(&self.home()));
             let expires = NOW + PACKET_TTL_SECS;
             let nonce = seal.issue_nonce(NOW, expires).unwrap();

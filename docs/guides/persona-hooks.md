@@ -1,10 +1,11 @@
 # Build a personal profile
 
-At the end of this guide your agent gets your reviewed work preferences on
-every prompt, and you know how to review what it learned from you. Setup is one
-command. Reviewing the first drafts takes a few minutes once some work has been
-captured. Native hooks need macOS or Linux. Every rule mentioned here is defined
-once in the [persona reference](../reference/persona.md).
+If you keep asking your agent to run the same checks or format reviews a
+certain way, you can save that preference. Mastermind can propose rules
+from your sessions. You choose which ones your agent gets to use.
+
+Native hooks require macOS or Linux. See the [persona reference](../reference/persona.md)
+for storage locations and access rules.
 
 ## Set up capture
 
@@ -15,8 +16,8 @@ once in the [persona reference](../reference/persona.md).
    ```
 
    On first setup, `init` picks the active or installed native clients, turns
-   on profile delivery and sets `--mining task`. If an older setup runs a
-   background miner, switch with `mastermind init --mining task`.
+   on profile delivery and sets `--mining task`. To switch from a background
+   miner, run `mastermind init --mining task`.
 
 2. Restart the client so it loads the MCP tools, trust the project and review
    the generated hooks in `/hooks`. `init` writes the hooks but can't trust them

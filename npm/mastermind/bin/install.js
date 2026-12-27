@@ -527,10 +527,8 @@ function installedState(installed, digest) {
   }
 }
 
-// A local edit, a link and an artifact Mastermind does not own are never
-// replaced. Content identical to the bundle is safe to take over: an
-// interrupted install and a copy made before manifests existed both look like
-// that. `root` is the client directory, `desired` holds the agent and skill names.
+// An interrupted install can leave an identical copy without a manifest.
+// Preserve links, local edits and any unowned files that differ from the bundle.
 export function workflowConflicts(root, previous, desired, share, digest = artifactDigest) {
   const conflicts = [];
   for (const kind of ["agents", "skills"]) {

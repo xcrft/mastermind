@@ -1,6 +1,12 @@
 # Completion control checks
 
-Use this check before you change how the controller decides that a task iteration is complete. The controller may publish a completed iteration only when all six obligations below hold. The check proves that rule on a finite model, removes each guard to show the proof catches it, and runs exact named regressions through the production CLI, the library and the Lens UI. It makes no model calls. Retained results are in the [scorecard](../scorecard.md).
+Before changing when a task can finish, check that each of the
+[six required conditions](#the-six-obligations) still matters. The runner
+checks every reachable state in a finite model, then removes each guard
+in turn to see whether it detects an invalid completion.
+
+It also runs selected tests against the CLI, library and Lens. These checks
+make no model calls. See the [scorecard](../scorecard.md) for saved results.
 
 ## Prerequisites
 

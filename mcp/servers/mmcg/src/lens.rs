@@ -1,9 +1,5 @@
-//! Local, read-only change-review UI backed by the shared map and impact engines.
-//!
-//! Lens deliberately has no HTTP framework or frontend build step. It serves a
-//! small, embedded application on an ephemeral loopback port, accepts only
-//! same-origin `GET`/`HEAD` requests, and opens the existing SQLite index in
-//! query-only mode for every refresh.
+//! Serve the embedded review UI over loopback. Each refresh opens the index
+//! in query-only mode. Only same-origin GET and HEAD requests are accepted.
 
 use crate::queries::{self, ChangeImpactError, ChangeImpactResponse, ProjectMapResponse};
 use crate::store::{query_budget_ms_from_env, Store, WorkBudget, DEFAULT_CLI_BUDGET_MS};

@@ -37,7 +37,6 @@ const MAX_STATEMENT_CHARS: usize = 200;
 pub(super) const CATEGORIES: [&str; 5] = ["code", "process", "communication", "tooling", "review"];
 const SCOPE_KINDS: [&str; 6] = ["language", "repo", "path", "project", "role", "workflow"];
 /// Prefixes of credentials that must never be copied into a profile.
-/// ponytail: a prefix list; add an entropy check if a missed format turns up.
 const SECRET_MARKERS: [&str; 20] = [
     "sk-",
     "sk_live_",

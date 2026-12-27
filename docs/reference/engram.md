@@ -1,14 +1,11 @@
 # Engram memory
 
-Engram memory gives agents short, reviewed project lessons that are tied to
-code. Each lesson names the symbols, line ranges and checks it is about. When
-an agent reads it, mmcg hashes those places again, so a lesson about code that
-has changed since is flagged before anyone follows it.
+An engram is a project lesson tied to code. It can name symbols, line ranges
+and checks. When you retrieve it, Mastermind checks those references again
+and flags changes that could make the lesson stale.
 
-The Markdown files are the only copy. Both files are read again on every
-request, so a lesson deleted or edited since the last `mastermind index` is
-never served from an old copy. `mmcg.db` only says which repository root to
-read and holds the symbols that symbol anchors are checked against.
+Edit the Markdown file to update or remove a lesson. Mastermind reads it on
+each request. It uses `mmcg.db` to find the project root and look up symbols.
 
 | Scope | File | Anchors | Served by default |
 |---|---|---|---|

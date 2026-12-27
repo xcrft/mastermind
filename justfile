@@ -1,26 +1,10 @@
-# Mastermind dev commands. Run `just` to see the list.
-#
-# Install just: `cargo install just` or `brew install just`.
-#
-# Recipes are grouped:
-#   - mmcg/Rust (build, test, test-linux, lint, package, publish-dry)
-#   - repo-wide checks (validate, npm-test, eval-harness, security, check, release-check)
-#   - release (bump, release-tags)
-#   - dev convenience (install)
-
-# Path to the mmcg crate — referenced via `--manifest-path` so recipes can run from anywhere.
 MMCG := "mcp/servers/mmcg"
 
-# Python venv that hosts the validator deps. Created on first `just bootstrap`.
 PY := ".venv/bin/python"
-
-# ---- default ----
 
 # Show all recipes.
 default:
     @just --list
-
-# ---- one-time setup ----
 
 # Create the Python venv used by the validator and deterministic Python tests.
 bootstrap:
@@ -28,8 +12,6 @@ bootstrap:
     {{PY}} -m pip install -q --upgrade pip
     {{PY}} -m pip install -q --require-hashes -r scripts/requirements.txt
     @echo "Python venv ready at .venv/. Run 'just check' to verify everything."
-
-# ---- mmcg (Rust) ----
 
 # Build mmcg debug binary.
 build:
@@ -53,7 +35,6 @@ test-linux:
     # A non-root user, like the CI runners, so permission tests behave the same.
     # Launcher fixtures must live outside /tmp, which the trust checks refuse.
     # Reap orphaned fixture children before checking that their process group is gone.
-    # ponytail: every run downloads crates and compiles from scratch (~10-15 min); add cache volumes if that wait matters.
     git archive --format=tar HEAD | docker run --rm --init -i --user "$(id -u):$(id -g)" -e HOME=/tmp/home "$image" \
       bash -euo pipefail -c 'mkdir -p "$HOME" "$CARGO_HOME/mastermind-src" && cd "$CARGO_HOME/mastermind-src" && tar -xf - \
         && rustup toolchain install --no-self-update \
@@ -90,8 +71,6 @@ benchmark-index:
 # Clean Rust build artifacts.
 clean:
     cargo clean --manifest-path {{MMCG}}/Cargo.toml
-
-# ---- repo-wide ----
 
 # Run the artifact validator (frontmatter, slugs, wikilinks, relative links, mmcg template-mirror parity).
 validate:

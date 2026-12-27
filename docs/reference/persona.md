@@ -1,10 +1,8 @@
 # Persona storage, mining and review
 
-Mastermind keeps a private profile of how you work: reviewed preferences and
-habits, plus observations from your Git history. This page lists the
-`mastermind miner` commands, how claims get reviewed and reach agents, and the
-limits. Set up capture with the [persona guide](../guides/persona-hooks.md).
-What the evidence can show is in [persona evidence](persona-evidence.md).
+Your private profile holds preferences you approve, habits and observations
+from Git. To start collecting suggestions, [set up session capture](../guides/persona-hooks.md).
+To check how a suggestion was derived, see [persona evidence](persona-evidence.md).
 
 ## Storage and terms
 

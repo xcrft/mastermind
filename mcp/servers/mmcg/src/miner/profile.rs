@@ -44,9 +44,7 @@ const RETENTION_DAYS: i64 = 365;
 const LISTED_COMMIT_CAP: usize = 2000;
 /// Commits whose diffs feed the code-shape detectors.
 const COMMIT_SAMPLE_CAP: usize = 400;
-/// Added source lines above which a commit is bulk (vendoring, generation, mass
-/// moves) rather than hand-written code, and is left out of diff sampling.
-/// ponytail: fixed threshold; calibrate on held-out history.
+/// Skip large diffs so vendored code and mass moves do not dominate style samples.
 const BULK_COMMIT_LINES: usize = 2000;
 /// Commits per `git log --stdin` diff request; an oversized batch splits.
 const DIFF_BATCH: usize = 50;
@@ -2224,9 +2222,7 @@ fn derive_commit_body(c: &Counts, commits: &[&Counts]) -> Option<StyleRule> {
     })
 }
 
-/// Stage 2: ask `claude -p` to read the measured facts + commit + code samples
-/// and write the "design patterns & tendencies" section. Returns the markdown
-/// section, or an error if the CLI is unavailable or returns nothing.
+/// Synthesis sends measured facts, commits and code samples to Claude.
 fn synthesize(
     root: &Path,
     rules: &[StyleRule],
@@ -6094,8 +6090,6 @@ diff --git a/src/a.rs b/src/a.rs
 
     #[test]
     fn feedback_delivers_a_ranked_prefix_instead_of_all_or_nothing() {
-        // Regression: today, 12 realistic accepted cards at a 1500-token
-        // budget are dropped whole, returning no feedback at all.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("style.db");

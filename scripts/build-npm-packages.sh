@@ -1,20 +1,5 @@
 #!/usr/bin/env bash
-# Populate an npm/platforms/<variant>/bin/ directory with a freshly-built mmcg
-# binary, set the executable bit, and verify its version matches the Rust crate
-# and package manifest. Used by both:
-#   - local smoke (one platform — your host's triple)
-#   - the GitHub Actions publish workflow (one job per target)
-#
-# Usage:
-#   scripts/build-npm-packages.sh <rust-target-triple> <path-to-built-binary>
-#
-# Examples:
-#   scripts/build-npm-packages.sh aarch64-apple-darwin \
-#     mcp/servers/mmcg/target/aarch64-apple-darwin/release/mmcg
-#   scripts/build-npm-packages.sh x86_64-pc-windows-msvc \
-#     mcp/servers/mmcg/target/x86_64-pc-windows-msvc/release/mmcg.exe
-#
-# After this runs, `npm/platforms/<variant>/` is ready for `npm pack` / `npm publish`.
+# Prepare npm/platforms/<variant>/ for npm pack.
 
 set -euo pipefail
 

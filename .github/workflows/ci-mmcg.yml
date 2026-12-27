@@ -1,36 +1,4 @@
-# Per-PR cross-platform Rust CI for the mmcg crate.
-#
-# Runs on every PR because its aggregate job is a required branch-protection
-# context. A required workflow must never be suppressed by path filters: GitHub
-# leaves the context Pending and blocks otherwise-valid changes.
-#
-# Pairs with:
-#   - validate.yml       (artifact-level frontmatter / link / template-mirror checks)
-#   - publish-mmcg.yml   (release pipeline on `mmcg-v*` tag)
-#
-# Matrix for every pull request:
-#
-#   | Target                          | Runner            | Test runs natively |
-#   |---------------------------------|-------------------|--------------------|
-#   | x86_64-unknown-linux-gnu        | ubuntu-latest     | yes                |
-#   | aarch64-unknown-linux-gnu       | ubuntu-24.04-arm  | yes                |
-#   | aarch64-apple-darwin            | macos-latest      | yes                |
-#   | x86_64-pc-windows-msvc          | windows-latest    | yes                |
-#   | aarch64-pc-windows-msvc         | windows-11-arm    | yes                |
-#   | x86_64-unknown-linux-musl       | ubuntu-latest     | yes (same arch)    |
-#   | aarch64-unknown-linux-musl      | ubuntu-24.04-arm  | yes (same arch)    |
-#
-# macOS Intel (x86_64-apple-darwin / macos-13) is deliberately NOT in the
-# matrix — Apple has shifted the platform to Apple Silicon, GitHub's Intel
-# macOS runners are scarce + slow-to-queue, and our users on Intel Macs are
-# legacy. If a user actually needs an Intel-darwin binary, `cargo install
-# --target=x86_64-apple-darwin` still works locally; we just don't gate
-# every PR on it.
-#
-# Per-target steps: fmt --check, clippy -D warnings, test --all, build --release,
-# then the smoke pipeline (doctor JSON shape + verify-spec + audit-spec on the
-# committed tests/ci-fixture/). The matrix is wider than `cargo check` would
-# catch: musl-static linking, Windows path handling, macOS-specific syscalls.
+# Path filters would leave this required check pending on skipped pull requests.
 
 name: CI — mmcg
 
@@ -72,6 +40,7 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             install_musl: false
+          # Intel Mac runners are scarce. The npm release cross-compiles for Intel on Apple Silicon.
           - target: aarch64-apple-darwin
             runner: macos-latest
             install_musl: false
@@ -175,10 +144,6 @@ jobs:
           MMCG_TEST_BINARY: ${{ github.workspace }}/mcp/servers/mmcg/target/${{ matrix.target }}/release/mmcg
         run: node --test ../../../npm/mastermind/test/onboarding.test.js
 
-      # Smoke pipeline — the binary actually runs through its full surface on
-      # this target: indexer, SQLite, tree-sitter, git shellouts, frontmatter
-      # parser, verify/audit gates. A pure cargo test misses platform regressions
-      # in subprocess invocation, path handling, and SQLite C bindings.
       - name: smoke — mmcg doctor produces valid JSON
         run: |
           set -e

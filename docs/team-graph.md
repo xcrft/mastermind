@@ -1,8 +1,9 @@
 # Local team graph
 
-A team graph joins the local indexes of several repositories with the
-cross-repository relationships you declare, into one read-only graph for the
-CLI or MCP.
+Use a team graph to follow dependencies across repositories on your machine.
+Index each repository and list the relationships between them in a manifest.
+The CLI and MCP can then query those repositories together without changing
+their indexes.
 
 ## Lock a manifest
 

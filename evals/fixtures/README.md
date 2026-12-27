@@ -1,6 +1,9 @@
 # Concept relevance fixtures
 
-Use these frozen query suites to compare lexical concept search between two `mmcg` builds on identical source bytes. The runner makes no model call. Every suite here has already been looked at, so each one is now regression data, and a new qualification needs freshly written queries and anchors frozen before you see any output.
+Run the same searches against two `mmcg` builds using identical source files.
+No model is involved. These queries are for regression tests. To evaluate
+a new search method on unseen examples, write new queries and freeze their
+expected matches before looking at the results.
 
 | Suite | Use |
 |---|---|

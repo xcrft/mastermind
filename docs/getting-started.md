@@ -1,34 +1,48 @@
 # Getting started
 
-At the end of this guide your repository is indexed, Claude Code or Codex is
-connected to it, and the Mastermind workflows are installed. It takes a few
-minutes, mostly for the first index.
+Install [Node.js 24 or later](https://nodejs.org/) and open a terminal in your
+repository. The npm package includes the native binary.
 
 ## Set up a repository
 
-1. Install the package with Node.js 24 or later, then set up the repository
-   from its root:
+```bash
+npm install -g @xcraftmind/mastermind
+```
 
-   ```bash
-   npm install -g @xcraftmind/mastermind
-   mastermind init
-   ```
+Choose one command below. To preview it first, add `--dry-run --json`.
+Check the selected clients, mining mode and profile access in `settings`.
+The preview writes nothing.
 
-   For each selected client, `init` writes the workflow block, registers the
-   `mmcg` MCP server, installs the bundled skills, turns on profile access and
-   task mining, and indexes the repository. It saves these choices in
-   `.mastermind/setup.json`, and a repeated `init` reuses them. If a component
-   fails, `init` names it, and you run `init` again after the fix. A failed
-   refresh of the optional Git observations for your profile only marks that
-   part `degraded`.
+For example, to connect clients without sharing a profile or recording
+sessions, preview the settings with
+`mastermind init --mining off --profile-access off --dry-run --json`.
 
-2. Restart the client, accept its trust prompt and review the hooks in
-   `/hooks`. Mastermind can't grant client trust for you.
+| What you want | Run |
+|---|---|
+| Connect your clients on macOS or Linux | `mastermind init` |
+| Connect on Windows | `mastermind init --mining off` |
+| Connect without recording sessions or sharing your profile | `mastermind init --mining off --profile-access off` |
+| Work locally without connecting a client | `mastermind init --client none` |
 
-3. Check the result with `mastermind status --json` and `mastermind doctor`.
-   `status` shows the index, the client configuration and the sessions it has
-   seen. `doctor` checks the setup and the MCP handshake, but only the client
-   itself shows a live connection.
+`init` builds an index and saves your choices in `.mastermind/setup.json`.
+For each selected client it registers the `mmcg` MCP server and, with the
+npm defaults, installs the skills and adds [project instructions](#the-workflow-block-in-claudemd-and-agentsmd).
+
+Restart the client. Review its trust prompt and, where available, the hooks
+in `/hooks`. To check the installation, run
+
+```bash
+mastermind status --json
+mastermind doctor
+```
+
+`status` shows the index, client settings and sessions seen so far.
+`doctor` tests whether the server can start and list its tools. Check the
+client’s own MCP panel to confirm that the client connected.
+
+If setup fails, fix the component named in the error and run `init` again.
+It reuses the saved choices. A `degraded` Git profile refresh affects only
+the optional observations from your commit history.
 
 ## Choose the clients
 
@@ -37,9 +51,9 @@ minutes, mostly for the first index.
 | Inside Claude Code or Codex | The active client, when its CLI is available |
 | Outside an agent | The installed native clients. A terminal asks if it finds none |
 | Unattended, with no clients installed | Local scaffold and index only |
-| `--client claude`, `codex` or `all` | Those clients, with profile access and task mining |
+| `--client claude`, `codex` or `all` | Only the clients you name |
 | `--client none` | Local setup with no client integration |
-| `--dry-run --json` | The saved choices and the planned steps, with no writes and no client calls |
+| `--dry-run --json` | Show saved choices and planned steps without writing or starting a client |
 
 Claude Code gets skills, named subagents and the workflow block in `CLAUDE.md`.
 Codex gets the same skills and the block in `AGENTS.md`, without subagent
@@ -51,10 +65,11 @@ choose `core`, `security`, `lab` or `full` as the profile. Both `lab` and
 
 ## Choose mining and profile access
 
-Mining turns your sessions into proposed working preferences, and nothing
-becomes an active habit until you review it in
-[persona hooks](guides/persona-hooks.md). To change one choice and keep the
-others, run `init` with only that option, then restart the client.
+Mining looks for working preferences in your sessions. You can
+[review each suggestion](guides/persona-hooks.md) before it affects future
+prompts. To change a setting, rerun `mastermind init` with the option you
+want and restart the client. Turning off mining also disables prompt
+refinement. Choosing `--client none` disables both and turns off profile access.
 
 | Option | Effect | Model calls |
 |---|---|---|
@@ -62,7 +77,7 @@ others, run `init` with only that option, then restart the client.
 | `--mining capture` | Records local interaction evidence for later | None, unless the refiner is on |
 | `--mining task` | The current agent proposes candidates, saved after the session ends cleanly. Default on macOS and Linux | No separate model. The extra context and tool calls count against the client's usage |
 | `--mining on --provider native` | Capture plus bounded mining in a separate process | Each captured client's CLI and model |
-| `--profile-access on` or `off` | Lets the selected clients read this project's view of your profile. On by default | None |
+| `--profile-access on` or `off` | On by default. Selected clients can read [filtered entries from your global profile](reference/persona.md#profile-access), including Git observations from other repositories | None |
 | `--refiner on --provider native` | Rewrites your prompts through the client that captured them. Needs `--mining capture`, `task` or `on` | Extra calls, outside the miner budget |
 | `--workflow on` or `off` | Whether `init` installs the bundled workflows. On through npm, off for a cargo-built `mmcg init`. `--no-global` is the same as `off` | None |
 | `--draft-with claude` | Claude drafts the new scaffold documents and may edit files | Claude |
@@ -76,18 +91,31 @@ native command set.
 
 ## The workflow block in CLAUDE.md and AGENTS.md
 
-`init` keeps its instructions between `<!-- mastermind:workflow:begin ... -->`
-and `<!-- mastermind:workflow:end -->`. `--workflow off` writes no block, and
-`mastermind doctor` warns when a saved client's block is missing or from another
-version.
+Keep your own instructions outside the lines marked
+`<!-- mastermind:workflow:begin ... -->` and `<!-- mastermind:workflow:end -->`.
+On the next `init`, Mastermind replaces the text between them.
+`--workflow off` skips this step.
 
-| File state | What `init` does |
+| File on disk | What happens when you run `init` |
 |---|---|
-| Missing | Writes a project header for you to fill in, then the block |
-| Present, no block | Appends the block. Your text stays |
-| Older block, or a block edited by hand | Replaces only the block and keeps a backup under `.mastermind/`. Run `init` after each update |
-| Unmarked `## Mastermind workflow` section from a 3.x `init` | Replaces that section, up to the next `#` or `##` heading, with the block. Keeps the old file as `.mastermind/CLAUDE.md.mastermind-backup` or `.mastermind/AGENTS.md.mastermind-backup` and warns. Copy back anything you changed in that section. A later overwrite also writes `.mastermind/<file>.mastermind-backup.latest` and leaves the oldest file as it is. Markers shown inside a CommonMark fenced or indented code block, a list item, a blockquote, a larger HTML element, inline code, a link, an autolink, or an image are not treated as the managed block. A marker is live only when it is a top-level HTML comment in its document block, and a standalone comment on its line, with nothing else on that line except whitespace. A line-start marker after an HTML element, including a void tag or a same-line open and close, stays live even without a blank line. A marker after a mismatched closer stays inside the still-open element and is not live. `init` adds those backup names to `.mastermind/.gitignore` if a team file is already there, and keeps that file's existing line endings |
-| Any state, with `--force` | Replaces the whole file and keeps an oldest and a latest backup under `.mastermind/`. The default report names those copies. A hard link already present at the oldest path is kept, and the file it points to is not rewritten. An empty `.latest` file is an error |
+| Missing | Creates a project header and the managed block |
+| Your own file without a block | Appends the block |
+| Outdated or edited block | Backs up the file and replaces only the block |
+| An unmarked `## Mastermind workflow` section | Replaces that section up to the next level 1 or 2 heading. Check the backup for edits to keep |
+
+**Before using `--force`**, save any custom instructions. This option replaces
+the entire scaffold file, including your own text. It can replace `CONTEXT.md`
+too. It does not override client customizations.
+
+Backups live under `.mastermind/`. For example, `AGENTS.md.mastermind-backup`
+keeps the first copy and `AGENTS.md.mastermind-backup.latest` holds the most
+recent subsequent copy. Compare these with the current file and move your
+edits outside the block. The setup report lists the backup paths.
+
+A marker counts only on its own line as a top-level HTML comment. Markers in
+code examples, quotes, lists and open HTML elements stay untouched. If
+`mastermind doctor` reports a missing or outdated block, check the markers
+and rerun `init`.
 
 ## Register MCP without init
 
@@ -125,13 +153,19 @@ from npm only, `mastermind install --client claude`.
 
 ## Update
 
-Run `mastermind update`, then restart the client. It updates the package in the
-npm scope it can prove, global or project, refreshes the installed workflows and
-checks the binary version and the workflow files. Project hooks run `mastermind`
-from the client's `PATH`, so repositories don't need another `init`. Hooks that
-an older release wrote name an absolute launcher path. Run
-`mastermind miner hooks setup --client claude --project-root . --write` in each
-project to replace them, and the same with `--client codex`.
+```bash
+mastermind update --dry-run --json
+mastermind update
+```
+
+The preview is local. The update uses the original global or project npm
+installation, refreshes the installed skills and checks the binary version.
+Restart the client when it finishes.
+
+If `mastermind doctor` reports an outdated block in `AGENTS.md` or `CLAUDE.md`,
+run `mastermind init` in that repository. If a hook points to an executable
+that moved, run `mastermind miner hooks setup --client claude --project-root . --write`.
+Use `--client codex` for Codex.
 
 | Option or condition | Behavior |
 |---|---|
@@ -144,54 +178,39 @@ project to replace them, and the same with `--client codex`.
 | npx, manual or unknown install | Returns `manual_required` with the steps to do by hand |
 | Failure after a step | Reports a partial result with recovery steps |
 
-The client root is `~/.claude` or `~/.codex`, and `.DS_Store`, `__pycache__` and
-`*.pyc` files don't count as edits. To keep an edited skill, compare it with the
+The client root is `~/.claude` or `~/.codex`. The updater ignores `.DS_Store`,
+`__pycache__` and `*.pyc`. To keep an edited skill, compare it with the
 bundled copy the `Next:` line points to before `--move-aside`. A copy left in
 `skills/` or `agents/` makes the client load two artifacts with one name.
 `mastermind doctor --workflow --client all --json` checks the installed
 workflows on their own.
 
-The first update from 4.0.x still runs the 4.0.x updater, which has no
-`--move-aside` and stops at the first edited, linked or unowned entry. Move that
-entry out of `~/.claude/skills`, `~/.claude/agents` or `~/.codex/skills` and run
-`mastermind update` again until it finishes:
-
-```bash
-mkdir -p ~/.claude/.mastermind-preserved
-mv ~/.claude/skills/mastermind-task-planning ~/.claude/.mastermind-preserved/
-```
+If your updater lacks `--move-aside`, move each listed entry to a backup
+directory outside `skills/` and `agents/`, then retry. Keep the originals
+until you have checked the new installation.
 
 ### Native processes during an update
 
-The npm `mastermind` and `mmcg` launchers run a short native preparation process,
-then start the command from an immutable copy under
-`~/.mastermind/runtimes/v1/`. This applies on macOS, Linux and Windows. The copy
-is bound to the installed platform package, its version and the native file's
-SHA-256 digest. Long-running MCP servers and their native background workers
-hold operating-system shared locks on their copies, so an npm update can replace
-`node_modules` while those sessions keep running. A new session uses the updated
-installation.
+Sessions started by the npm launchers keep running on their current version.
+New sessions use the update. Each launcher runs a private copy under
+`~/.mastermind/runtimes/v1/` so npm can replace files in `node_modules`.
+The copy depends on the platform, package version and binary digest.
 
-Preparation also removes inactive copies, keeping every active copy and the two
-newest inactive copies per platform. Locks are released when a process exits,
-including after a crash. Cleanup reports files it could not remove and retries
-on later launches. Do not remove runtime files by hand while sessions use them.
+Launchers keep every active copy and the two newest inactive copies for
+each platform. They retry failed cleanup on later launches. **Leave this
+directory alone while sessions are running.**
 
-A launch can still overlap npm replacing the installation during its short
-preparation step. If that launch fails, wait for the update to finish and run it
-again. Unsafe cache paths, damaged copies and permission failures stop startup
-with an error. Fix the reported path or permissions before retrying. The launcher
-does not continue by running a long-lived command from `node_modules`.
+| Symptom | What to do |
+|---|---|
+| A command fails to start during an update | Wait for npm to finish and retry |
+| A cache path, permission or integrity check fails | Fix the reported problem before retrying. The launcher stops instead of running an unchecked copy |
+| Windows says the binary in `node_modules` is in use | Stop sessions using that binary, retry the update and check the registration below |
 
 ### Move existing direct-native registrations to the launcher
 
-On the first Windows upgrade, stop MCP sessions started by an older release if
-npm reports that the old executable is in use, then retry the update. Those
-processes still use the executable inside `node_modules`.
-
-Existing MCP registrations that point straight to a native executable also need
-the package launcher. From your repository root, preview the entry for each
-client and scope you use, then apply it. For example:
+If an MCP registration points directly at a binary inside `node_modules`,
+switch it to the package launcher. From your project, preview the entry
+for your client and scope. Check it before running the line with `--write`.
 
 ```bash
 mastermind setup claude --scope user
@@ -238,10 +257,15 @@ managed miner.
 or the [GitHub audit Action](github-action.md#commit-task-evidence), uncomment
 its `!tasks` lines.
 
-Indexing, queries, Lens and export make no model calls. Separate model requests
-come only from `--mining on` and the refiner, which send captured episodes or
-prompts to the selected provider, from `--draft-with claude`, and from native
-task execution and review, which run Claude Code when you start them.
+Indexing, queries, Lens and export run locally without a model. These options
+make separate model calls.
+
+| Option | What the model receives |
+|---|---|
+| `--mining on` or `--refiner on` | The selected provider receives captured episodes or prompts |
+| `mastermind miner profile . --deep` | Claude receives sampled lines of code and commit messages |
+| `--draft-with claude` | Claude Code can read your project and draft setup files |
+| [Native task execution and review](reference/task-runtime.md) | Claude Code receives the task instructions or review material |
 
 ## Remove from a project
 

@@ -1,6 +1,12 @@
 # Persona evaluations
 
-These commands check persona mining and profile delivery without a model call. Mining accuracy, delivery and whether a model applies the rules are separate questions, and neither command answers the last one. The mining contract is in the [persona evidence reference](../../docs/reference/persona-evidence.md). Run the commands from the repository root and keep every output private, because it holds repository metadata or rule IDs.
+Run these checks to see which rules Mastermind extracts and which ones
+reach the client. Neither check calls a model or measures whether an agent
+follows the rules. See [persona evidence](../../docs/reference/persona-evidence.md)
+for how to interpret the results.
+
+Run from the repository root. Keep the output private because it contains
+repository metadata or rule IDs.
 
 ## Replay a Git corpus
 

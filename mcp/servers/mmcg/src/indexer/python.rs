@@ -846,17 +846,12 @@ def plain():
         assert_eq!(max_retries.signature.as_deref(), Some("MAX_RETRIES = 5"));
     }
 
-    /// Regression: UTF-8 char-boundary panic that crashed indexing of any Python
-    /// file with a long CJK / emoji / multi-byte constant. Pre-fix, `&one_line[..120]`
-    /// panicked when byte 120 landed inside a multi-byte char (e.g. Japanese 'す' = 3 bytes).
     #[test]
     fn long_multibyte_constant_does_not_panic_on_signature_truncation() {
-        // Japanese sentence ~360 bytes (120+ chars × 3 bytes each).
+        // Byte 120 falls inside a multibyte character.
         let body = "WYNTXT_JA = \"はい、ウィンダムリワードに登録して無料宿泊ポイントを獲得したいと思います。[ウィンダムホテルグループLLC](https://example.com)、[追加開示事項](https://example.com)、および[利用規約](https://example.com)を読み、同意します。\"\n";
         let path = common::write_tmp("py", "multibyte.py", body);
         let root = path.parent().unwrap();
-        // Must NOT panic. Pre-fix: panicked at python.rs:80 with
-        // "end byte index 120 is not a char boundary; it is inside 'す'".
         let pending = parse_one(&path, root, &PythonExtractor).unwrap();
         let sym = pending
             .symbols
@@ -864,8 +859,6 @@ def plain():
             .find(|s| s.name == "WYNTXT_JA")
             .expect("constant extracted");
         let sig = sym.signature.as_deref().expect("signature present");
-        // Truncated form must still be valid UTF-8 (built from a String) and end
-        // with the appended ellipsis.
         assert!(
             sig.ends_with('…'),
             "signature should be ellipsis-truncated: {sig}"

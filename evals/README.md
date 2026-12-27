@@ -1,6 +1,12 @@
 # Evaluation
 
-This folder holds the checks behind Mastermind's quality and cost claims. Deterministic tests check the harness and make no model calls. Model-backed runs measure real answers and spend inference usage. Run every command from the repository root. The [scorecard](scorecard.md) lists each retained result and what it leaves unmeasured.
+Start with `just eval-harness` to check the Python tests, corpus and skill
+catalogue without a model. Run `just bootstrap` first if you don’t have
+the project’s Python environment. Run all commands from the repository root.
+
+To measure an agent’s answers, choose a suite below. Model runs use your
+account and can incur charges. The [scorecard](scorecard.md) links to the
+results and explains what each run measured.
 
 | Package | What it checks | Runbook |
 |---|---|---|
@@ -10,6 +16,7 @@ This folder holds the checks behind Mastermind's quality and cost claims. Determ
 | `fixtures` | Frozen concept-retrieval queries and source anchors | [Concept relevance fixtures](fixtures/README.md) |
 | `intake` | The prompt-refiner protocol on 40 cases | [Refiner evaluation](intake/README.md) |
 | `persona` | Mining replay and profile delivery | [Persona evaluations](persona/README.md) |
+| `selection` | Skill descriptions, routing cases and catalogue | [Skill selection](selection/README.md) |
 | `shared` | Bounded subprocess supervision for the other packages | [Test instructions](../tests/README.md) |
 
 Tests live in `tests/evals/<package>/`, shared disposable fixtures in `tests/evals/support/`, and repository checks in `tests/validation/`.
@@ -32,6 +39,12 @@ In an agent session, run them outside the Bash sandbox, because the control and 
 
 ## Keep retained results intact
 
-`evals/baselines/` holds retained measurements with their original source bindings, so never edit a file there. To correct a result, run a new measurement and write a new file. A report with `kind: mastermind-public-report-projection` is a public copy of a private report. It keeps the original's SHA-256 and lists the fields whose local paths were redacted, and it can't be used as input for review or runtime checks.
+Leave the files in `evals/baselines/` unchanged. To correct a result,
+rerun the experiment and save a new report. A
+`mastermind-public-report-projection` records the original SHA-256 and
+the fields redacted for publication. Use the private original for review
+and runtime checks.
 
-A comparison counts only when both arms used the same cases, source digests, model, CLI and budgets, and every planned attempt stays in the totals, failures included. A saving counts only when acceptance holds. The metrics are defined in [Compare paired outcomes](benchmark/REVIEW.md#compare-paired-outcomes).
+For a comparison, keep the cases, source digests, model, CLI and budgets
+the same. Count every planned attempt, including failures. Check acceptance
+before claiming a saving. See [Compare paired outcomes](benchmark/REVIEW.md#compare-paired-outcomes).

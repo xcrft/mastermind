@@ -1,19 +1,18 @@
-// This module deliberately imports no installer, resolver or package metadata.
-// Showing wrapper help needs only the argument list and an output writer.
+// Help must work even when the platform package is missing.
 
-const TOP_LEVEL = `Mastermind — project setup and evidence-backed AI workflows
+const TOP_LEVEL = `Mastermind — index a project and review code changes
 
 Usage: mastermind <command> [options]
 
 Start here:
   init       Configure this project and its AI client
   update     Update the npm package and installed workflows
-  status     Inspect project readiness and the next step
+  status     Check the index, clients and active tasks
 
 Project tools:
   index      Build or refresh the local code and documentation index
-  miner      Collect and review profile evidence
-  ui         Open the local read-only Lens interface
+  miner      Review preferences suggested from your sessions
+  ui         Start Lens to review changes locally
   doctor     Diagnose project setup and index problems
 
 Advanced:

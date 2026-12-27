@@ -48,7 +48,7 @@ pub use vue::VueExtractor;
 /// Semantic contract for the extractor output stored in SQLite. Bump this when
 /// an extractor or grammar change can alter symbols, edges, ownership, or paths
 /// without requiring a database schema migration.
-pub const EXTRACTOR_CONTRACT_VERSION: &str = "mmcg-extractors-v13";
+pub const EXTRACTOR_CONTRACT_VERSION: &str = "mmcg-extractors-v14";
 pub const EXTRACTOR_CONTRACT_META_KEY: &str = "extractor_contract_version";
 
 /// Bind a persisted codegraph to the repository it was built from.
@@ -2895,6 +2895,21 @@ impl std::fmt::Display for IndexError {
 impl std::error::Error for IndexError {}
 
 #[cfg(test)]
+fn git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(test)]
 mod incremental_tests {
     use super::*;
     use crate::store::Store;
@@ -2911,20 +2926,6 @@ mod incremental_tests {
         fs::create_dir_all(&dir).unwrap();
         let db = dir.join("idx.db");
         (dir, db)
-    }
-
-    fn git(dir: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     fn commit_all(dir: &Path) {
@@ -3338,9 +3339,9 @@ mod incremental_tests {
             dir.join("owned.rs"),
             "//! crate atlasquartz routing\n\
              // license ordinaryquartz\n\
-             /// retryquartz handler\n\
-             #[inline]\n\
-             fn accepted() {}\n\
+             /// retryquartz handler\r\n\
+             #[inline]\r\n\
+             fn accepted() {}\r\n\
              /** ledgerquartz model */\n\
              struct Ledger;\n\
              /// outermodulequartz docs\n\
@@ -3518,7 +3519,8 @@ def concatenated(value):
         .unwrap();
         fs::write(
             dir.join("owned.js"),
-            "/** javascriptquartz export */\nexport function jsAccepted() {}\n",
+            "/** javascriptquartz export */\r\nexport function jsAccepted() {}\r\n\
+             /** blankgapquartz ignored */\r\n  \r\nexport function detached() {}\r\n",
         )
         .unwrap();
         let mut store = Store::open(&db).unwrap();
@@ -5104,6 +5106,43 @@ pub(crate) mod common {
             .and_then(|name| node_text(&name, source))
     }
 
+    pub(super) fn documentation_comment_starts_line(source: &[u8], node: &Node) -> bool {
+        source[..node.start_byte()]
+            .iter()
+            .rev()
+            .take_while(|&&byte| byte != b'\n')
+            .all(u8::is_ascii_whitespace)
+    }
+
+    pub(super) fn documentation_nodes_adjacent(source: &[u8], left: &Node, right: &Node) -> bool {
+        if right.start_position().row > left.end_position().row.saturating_add(1) {
+            return false;
+        }
+        let Some(gap) = source.get(left.end_byte()..right.start_byte()) else {
+            return false;
+        };
+        // Rust line comments can include the newline. A second one separates
+        // the documentation from the declaration, even with CRLF line endings.
+        let mut saw_newline = left.kind() == "line_comment"
+            && left.end_position().column == 0
+            && left.end_position().row > left.start_position().row;
+        let mut bytes = gap.iter().copied().peekable();
+        while let Some(byte) = bytes.next() {
+            if byte == b'\r' || byte == b'\n' {
+                if saw_newline {
+                    return false;
+                }
+                saw_newline = true;
+                if byte == b'\r' {
+                    bytes.next_if_eq(&b'\n');
+                }
+            } else if !byte.is_ascii_whitespace() {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn starts_uppercase(text: &str) -> bool {
         text.chars().next().is_some_and(char::is_uppercase)
     }
@@ -5463,22 +5502,7 @@ mod index_outcome_tests {
     use super::*;
     use crate::store::Store;
     use std::fs;
-    use std::process::Command;
     use std::time::{Duration, SystemTime};
-
-    fn git(dir: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(dir)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 
     fn write_at(path: &Path, content: impl AsRef<[u8]>, second: u64) {
         fs::write(path, content).unwrap();

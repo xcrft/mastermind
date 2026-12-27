@@ -1146,8 +1146,23 @@ pub(crate) fn remove_regular_file_expected_with_capability(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn rename_file_noclobber(
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
+use self::{
+    rename_noclobber as rename_file_noclobber, rename_noclobber as rename_directory_noclobber,
+};
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
+fn rename_noclobber(
     parent: &Dir,
     source: &std::ffi::OsStr,
     target: &std::ffi::OsStr,
@@ -1160,6 +1175,8 @@ fn rename_file_noclobber(
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in source name"))?;
     let target = CString::new(target.as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in target name"))?;
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     // SAFETY: both names are live NUL-terminated buffers relative to the same
     // retained directory descriptor. RENAME_EXCL makes publication no-clobber.
     let status = unsafe {
@@ -1171,60 +1188,8 @@ fn rename_file_noclobber(
             libc::RENAME_EXCL,
         )
     };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn rename_directory_noclobber(
-    parent: &Dir,
-    source: &std::ffi::OsStr,
-    target: &std::ffi::OsStr,
-) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let source = CString::new(source.as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in source name"))?;
-    let target = CString::new(target.as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in target name"))?;
-    // SAFETY: both names are live NUL-terminated direct children of the same
-    // retained directory descriptor. RENAME_EXCL never replaces the target.
-    let status = unsafe {
-        libc::renameatx_np(
-            parent.as_raw_fd(),
-            source.as_ptr(),
-            parent.as_raw_fd(),
-            target.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn rename_directory_noclobber(
-    parent: &Dir,
-    source: &std::ffi::OsStr,
-    target: &std::ffi::OsStr,
-) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let source = CString::new(source.as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in source name"))?;
-    let target = CString::new(target.as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in target name"))?;
-    // SAFETY: both names are live NUL-terminated direct children of the same
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: both names are live NUL-terminated buffers relative to the same
     // retained directory descriptor. RENAME_NOREPLACE is one atomic check and
     // rename, so a concurrent creator cannot be overwritten after validation.
     let status = unsafe {
@@ -1276,40 +1241,6 @@ fn rename_directory_noclobber(
         std::io::ErrorKind::Unsupported,
         "atomic no-clobber directory publication is unavailable on this platform",
     ))
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn rename_file_noclobber(
-    parent: &Dir,
-    source: &std::ffi::OsStr,
-    target: &std::ffi::OsStr,
-) -> std::io::Result<()> {
-    use std::ffi::CString;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let source = CString::new(source.as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in source name"))?;
-    let target = CString::new(target.as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in target name"))?;
-    // SAFETY: both names are live NUL-terminated buffers relative to the same
-    // retained directory descriptor. RENAME_NOREPLACE is one atomic check and
-    // rename, so a concurrent creator cannot be overwritten after validation.
-    let status = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            parent.as_raw_fd(),
-            source.as_ptr(),
-            parent.as_raw_fd(),
-            target.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
 }
 
 #[cfg(windows)]
@@ -2562,6 +2493,17 @@ mod tests {
 
         assert_eq!(std::fs::read(target).unwrap(), b"concurrent");
         assert_eq!(std::fs::read(source).unwrap(), b"generated");
+
+        std::fs::create_dir(root.path().join("staging")).unwrap();
+        std::fs::create_dir(root.path().join("active")).unwrap();
+        capability
+            .rename_child_directory_noclobber("staging".as_ref(), "active".as_ref())
+            .unwrap_err();
+        assert!(root.path().join("active").is_dir());
+        capability
+            .rename_child_directory_noclobber("staging".as_ref(), "ready".as_ref())
+            .unwrap();
+        assert!(root.path().join("ready").is_dir());
     }
 
     #[cfg(unix)]

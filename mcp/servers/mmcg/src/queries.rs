@@ -4795,6 +4795,7 @@ fn dependency_cycles_with_limits(
     row_limit: Option<u32>,
     member_limit: Option<u32>,
 ) -> rusqlite::Result<DependencyCyclesResponse> {
+    let min_size = min_size.max(2);
     let (cycles, truncated) = store.dependency_cycles(language, min_size as usize)?;
     Ok(format_dependency_cycles(
         language,
@@ -4890,6 +4891,7 @@ pub fn centrality(
     kind: Option<&str>,
     top: u32,
 ) -> rusqlite::Result<CentralityResponse> {
+    let top = top.max(1);
     let (total, raw) = store.centrality_bounded(prefix, language, kind, top)?;
     let results: Vec<CentralityHit> = raw
         .into_iter()

@@ -2,8 +2,8 @@
 //! type aliases, namespaces, calls, imports and re-exports.
 
 use super::common::{
-    line_of, name_field, node_text, push_call_with_type, push_def, push_import,
-    signature_until_body, starts_uppercase,
+    documentation_comment_starts_line, documentation_nodes_adjacent, line_of, name_field,
+    node_text, push_call_with_type, push_def, push_import, signature_until_body, starts_uppercase,
 };
 use super::{DocumentationTextBuilder, LanguageExtractor, RawConceptDocumentation};
 use crate::store::PendingFile;
@@ -22,7 +22,6 @@ impl TypescriptExtractor {
 
 impl LanguageExtractor for TypescriptExtractor {
     fn language(&self) -> tree_sitter::Language {
-        // tree-sitter 0.23+ exposes grammars as `LANGUAGE_*` (LanguageFn consts) — .into() converts.
         if self.is_tsx {
             tree_sitter_typescript::LANGUAGE_TSX.into()
         } else {
@@ -570,51 +569,10 @@ fn collect_reexport_names(
     }
 }
 
-// `for` is needed here — `.find()` hits a borrow-lifetime issue: the `cursor`
-// local would drop before the returned `Node<'tree>`.
-#[allow(clippy::manual_find)]
 fn find_child_of_kind<'tree>(node: &Node<'tree>, target_kind: &str) -> Option<Node<'tree>> {
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == target_kind {
-            return Some(child);
-        }
-    }
-    None
-}
-
-fn documentation_nodes_adjacent(source: &[u8], left: &Node, right: &Node) -> bool {
-    if left.end_byte() > right.start_byte()
-        || right.start_position().row > left.end_position().row.saturating_add(1)
-    {
-        return false;
-    }
-    let gap = &source[left.end_byte()..right.start_byte()];
-    if !gap.iter().all(u8::is_ascii_whitespace) {
-        return false;
-    }
-    let mut newlines = 0usize;
-    let mut index = 0usize;
-    while index < gap.len() {
-        if gap[index] == b'\r' {
-            newlines += 1;
-            index += usize::from(gap.get(index + 1) == Some(&b'\n'));
-        } else if gap[index] == b'\n' {
-            newlines += 1;
-        }
-        index += 1;
-    }
-    newlines <= 1
-}
-
-fn documentation_comment_starts_line(source: &[u8], node: &Node) -> bool {
-    let line_start = source[..node.start_byte()]
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
-    source[line_start..node.start_byte()]
-        .iter()
-        .all(u8::is_ascii_whitespace)
+    let mut children = node.children(&mut cursor);
+    children.find(|child| child.kind() == target_kind)
 }
 
 fn is_jsdoc(node: &Node, source: &[u8]) -> bool {

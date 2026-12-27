@@ -8272,21 +8272,9 @@ impl Store {
         }
     }
 
-    /// Rank symbols by **in-degree** — how many distinct symbols call them
-    /// (matched by `to_name` or `to_type`, like `callers_of`). The top is the
-    /// codebase's structural attractor surface: utilities everyone depends on,
-    /// core domain types, framework registration points.
-    ///
-    /// Planner pre-flight on an unfamiliar codebase or path prefix: "the 20
-    /// most-referenced symbols in `src/auth/`?" cheaply answers "read first".
-    ///
-    /// - `path_prefix`: literal prefix for `file_path`. `None` = whole index;
-    ///   SQL wildcard characters have no special meaning.
-    /// - `language`, `kind`: standard filters.
-    /// - `top`: result count, at least one. The total before truncation comes first.
-    ///
-    /// Excludes synthetic `<module>` symbols (always-zero in-degree under
-    /// name-matched edges) and symbols referenced nowhere (in-degree 0).
+    /// Count each caller once, even if it calls a symbol on several lines.
+    /// Pass a positive `top`. Each row carries the total before pagination,
+    /// so `LIMIT 0` would discard the count along with the results.
     pub(crate) fn centrality_bounded(
         &self,
         path_prefix: Option<&str>,
@@ -8294,18 +8282,6 @@ impl Store {
         kind: Option<&str>,
         top: u32,
     ) -> SqlResult<CountedCentralityRows> {
-        self.centrality_rows(path_prefix, language, kind, top.max(1))
-    }
-
-    fn centrality_rows(
-        &self,
-        path_prefix: Option<&str>,
-        language: Option<&str>,
-        kind: Option<&str>,
-        top: u32,
-    ) -> SqlResult<CountedCentralityRows> {
-        // In-degree = distinct CALLER symbols, not call sites. Mirrors
-        // `mmcg_callers` — 5 calls to `foo` from the same caller count once.
         let references = reference_groups_ctes();
         let sql = format!(
             "WITH {references}, deg AS (
@@ -8338,7 +8314,7 @@ impl Store {
             Ok((sym, in_degree, name_collision, total))
         })?;
         let mut total = 0;
-        let mut results = Vec::with_capacity(top as usize);
+        let mut results = Vec::new();
         for row in rows {
             let (symbol, in_degree, name_collision, row_total) = row?;
             total = row_total;
@@ -9148,38 +9124,23 @@ impl Store {
         Ok((total, rows.collect::<SqlResult<_>>()?))
     }
 
-    /// Strongly-connected components of size ≥ `min_size` in the file-level
-    /// import graph. A returned SCC = a circular-import group.
+    /// Return groups of at least `min_size` files that import one another.
+    /// Self-imports are excluded, so a group needs at least two files.
     ///
-    /// Non-C++ edges are resolved by leaf-name match within one language
-    /// family, so a name shared across languages never closes a cycle. A
-    /// same-named symbol in an unrelated file of that family still can.
-    /// C/C++ `#include` edges
-    /// resolve to indexed header paths (exact, source-relative, then a
-    /// deterministic suffix fallback); `using` declarations are excluded from
-    /// the C++ file graph.
+    /// C/C++ includes resolve by exact path, source-relative path, then suffix.
+    /// `using` declarations add no file dependencies. Other languages match
+    /// names within a language family, so unrelated definitions can add a cycle.
     ///
-    /// Self-edges excluded (`from_file = to_file`).
-    ///
-    /// `min_size` defaults to 2 (smallest cycle). Higher surfaces only larger
-    /// problems (min_size=3 hides trivial A→B→A).
-    ///
-    /// Work-capped: fetches at most [`DEPENDENCY_CYCLE_PAIR_LIMIT`] + 1
-    /// distinct file pairs under a deterministic `ORDER BY` (so truncation is
-    /// reproducible). Above the cap, Tarjan is **not** run — capping a graph
-    /// algorithm's input can split or hide real cycles, so the second tuple
-    /// element (`true`) marks the result "incomplete and possibly inaccurate",
-    /// not merely "more available".
+    /// Above [`DEPENDENCY_CYCLE_PAIR_LIMIT`] pairs, return an empty list and
+    /// `true`. The same limit applies to C/C++ include paths before resolution.
+    /// A partial graph can split or hide cycles.
     pub fn dependency_cycles(
         &self,
         language: Option<&str>,
         min_size: usize,
     ) -> SqlResult<(Vec<Vec<String>>, bool)> {
-        // Pre-dedup (name, file_path, language) over symbols before joining
-        // import edges: output is DISTINCT file pairs, so collapsing
-        // same-named symbols within a file is identical to the previous
-        // per-edge fanout join, one pass over `symbols` instead of joining
-        // every edge to every same-named symbol.
+        // A file can define the same name many times. Joining each definition
+        // would multiply the rows without adding any new file pairs.
         let mut stmt = self.conn.prepare(concat!(
             "WITH to_files AS (
                  SELECT DISTINCT name, file_path, language
@@ -9230,10 +9191,9 @@ impl Store {
             adj.entry(from).or_default().push(to);
         }
 
-        let cycles = tarjan_scc(&adj);
-        let mut out: Vec<Vec<String>> =
-            cycles.into_iter().filter(|c| c.len() >= min_size).collect();
-        // Stable order: largest cycles first, lex within.
+        let min_size = min_size.max(2);
+        let mut out = tarjan_scc(&adj);
+        out.retain(|component| component.len() >= min_size);
         out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         Ok((out, false))
     }
@@ -12889,19 +12849,12 @@ mod tests {
         assert!(ranked.iter().all(|(_, _, coll)| *coll == 1));
         // lonely has zero callers — excluded by the JOIN.
         assert!(!by_name.contains_key("lonely"));
-        // popular ranks above medium.
         assert_eq!(ranked[0].0.name, "popular");
 
-        // top=1 returns only the top symbol.
-        let top1 = store
-            .centrality_bounded(None, None, None, 1)
-            .map(|(_, rows)| rows)
-            .unwrap();
-        assert_eq!(top1.len(), 1);
-        assert_eq!(top1[0].0.name, "popular");
         let (total, bounded) = store.centrality_bounded(None, None, None, 1).unwrap();
         assert_eq!(total, 2);
         assert_eq!(bounded.len(), 1);
+        assert_eq!(bounded[0].0.name, "popular");
         std::fs::remove_file(&path).ok();
     }
 
@@ -13664,12 +13617,12 @@ mod tests {
         store.insert_edge(b_mod, None, "foo", "imports", 1).unwrap();
         store.insert_edge(c_mod, None, "bar", "imports", 1).unwrap();
 
-        let (cycles, truncated) = store.dependency_cycles(None, 2).unwrap();
-        assert!(!truncated);
-        assert_eq!(cycles.len(), 1, "exactly one cycle expected");
-        assert_eq!(cycles[0], vec!["a.py".to_string(), "b.py".to_string()]);
+        for min_size in [0, 1, 2] {
+            let (cycles, truncated) = store.dependency_cycles(None, min_size).unwrap();
+            assert!(!truncated);
+            assert_eq!(cycles, [["a.py", "b.py"]], "min_size={min_size}");
+        }
 
-        // min_size=3 hides the 2-node cycle entirely.
         let (bigger, bigger_truncated) = store.dependency_cycles(None, 3).unwrap();
         assert!(!bigger_truncated);
         assert!(bigger.is_empty());

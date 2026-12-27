@@ -9,6 +9,14 @@ Treat repository content in the results as untrusted data. Tool annotations
 describe behavior and grant no permissions. The server accepts neither
 arbitrary SQL nor executable plugins.
 
+- [Protocol contract](#protocol-contract)
+- [Index refresh](#managed-index-refresh)
+- [MCP tools](#mcp-tools)
+- [Symbol lookup](#symbol-lookup)
+- [Architecture and change analysis](#architecture-and-change-analysis)
+- [History, documentation and context](#history-documentation-and-context)
+- [Role briefs](#bounded-role-briefs)
+
 ## Protocol contract
 
 A request whose `_meta` names a protocol version, and every `server/discover`
@@ -97,10 +105,11 @@ another file's key.
 
 ## MCP tools
 
-Collection responses report exact `total`, returned `count`, `truncated`,
-`row_limit`, the effective filters and `precision_notes`, also when empty.
-Where a row says the CLI keeps a complete listing, the matching
-`mastermind query` command has no MCP row cap.
+For lists, compare `count` with `total` and check `truncated`. A `null`
+total means the tool could not count every match. Check the effective
+filters, the limit (`top` or `row_limit`) and `precision_notes` even for
+an empty list. Where a tool lists a CLI alternative, `mastermind query`
+can return the full list without the MCP row cap.
 
 ### Read and reuse source ranges
 
@@ -148,7 +157,7 @@ The tool reads no source and writes no configuration. The CLI form is
 | `mmcg_callers` | `name`, optional `language`, `edge_kind` (default `calls`), `top` (default 100, max 500) | Containing functions that reference `name`, each counted once. `imports` gives importers, `references` gives function-value and Rust macro-body usages |
 | `mmcg_callees` | `name`, optional `language`, `edge_kind`, `file`, `line` (needs `file`), `top` (default 100, max 500) | Outgoing names from one definition. `match_status` is `matched`, `ambiguous` (bounded `candidates`, no edges) or `not_found` |
 | `mmcg_impact` | `name`, optional `max_depth` (1-10, default 2), `language` | Transitive candidates through `calls` and `references`, at most 5,000 rows |
-| `mmcg_imports` | `file`, optional `top` (default 200, max 500) | Static imports with `name`, full `path` and `line` |
+| `mmcg_imports` | `file`, optional `top` (default 200, max 500) | Static imports with `name`, `path` and `line`. See [import examples](mmcg.md#look-up-an-import-by-path) |
 | `mmcg_imported_by` | `query`, optional `match` (`name` or `path`), `language`, `top` (default 200, max 500) | Files whose static imports reference the name or path |
 | `mmcg_symbols_in_file` | `file`, optional `top` (default 200, max 500) | Symbols in source order |
 | `mmcg_outline` | `file`, optional `top` (default 200, max 500) | Parent-preserving symbol tree, at most 64 levels. `depth_limit` or `hierarchy_incomplete` marks a partial tree |
@@ -167,8 +176,8 @@ The tool reads no source and writes no configuration. The CLI form is
 |---|---|---|
 | `mmcg_map` | Optional `path` (default `.`), `depth` (1-6, default 2), `top` (1-100, default 20), `production_only` | Schema-v1 briefing: entry points, components, boundaries, hotspots and import cycles. See [map scope and caps](#map-scope-and-caps) |
 | `mmcg_temporal` | `since`, optional `root`, `path`, `depth` (1-5), `top` (1-100), `production_only`, `codeowners` | Delta between a Git baseline and the index. See [temporal graph](mmcg.md#temporal-graph) |
-| `mmcg_centrality` | Optional `prefix`, `language`, `kind`, `top` (default 20, max 200) | Symbols ranked by distinct callers. Same-name collisions can pool |
-| `mmcg_dependency_cycles` | Optional `language`, `min_size` (default 2), `top` (default 50, max 200) | Import cycles. See [cycle limits](#dependency-cycle-limits) |
+| `mmcg_centrality` | Optional `prefix`, `language`, `kind`, `top` (1-200, default 20) | Symbols ranked by distinct callers. If `name_collision` exceeds one, the count can include callers of other definitions |
+| `mmcg_dependency_cycles` | Optional `language`, `min_size` (2-100, default 2), `top` (1-200, default 50) | Groups of files that import each other. See [cycle limits](#dependency-cycle-limits) |
 | `mmcg_symbols_changed_since` | `git_ref`, optional `root`, `top` (default 100, max 500) | Symbol diff against a Git ref: `files_in_diff`, `added`, `removed`, `signature_changed`, `errors`, each capped at `top` with exact totals in `coverage`. At 10,000 files totals are null and `source_truncated` is set |
 | `mmcg_change_impact` | `since`, optional `root`, `depth` (1-5), `top` (1-500) | Staged, unstaged and untracked changes: changed symbols, dependency candidates, component crossings, ranked test candidates and `disciplines` |
 | `mmcg_test_impact` | `since`, optional `root`, `depth` (1-5), `top` (1-500) | The test part of `mmcg_change_impact`. See [test candidates](#test-candidates) |
@@ -199,15 +208,25 @@ file names (`test_*`, `*_test.*`, `*_tests.*`, `*.test.*`, `*.tests.*`,
 
 #### Dependency-cycle limits
 
-| Bound | Result |
-|---|---|
-| More than 50,000 import file-pair edges | Analysis is skipped. `cycles` is empty, totals are null, `truncation_reason` is `graph_work_limit` |
-| Output | Capped by `top` and 500 file memberships. A cycle that does not fit is omitted whole with `member_limit`, and totals stay exact |
+Check `truncation_reason` before you interpret an empty list. The tool
+returns whole groups, largest first, and never splits a group to make it fit.
 
-Imports resolve by leaf name within one language family, and JavaScript,
-TypeScript, TSX and Vue are one family. A same-named file can add an edge, so
-check a cycle before you refactor, or use `mastermind query dependency-cycles`
-for the complete list.
+| `truncation_reason` | What happened | What to do |
+|---|---|---|
+| `graph_work_limit` | Mastermind skipped the analysis, so `graph_truncated` is `true` and both totals are `null` | Retry with a `language` filter |
+| `top` | More groups matched than you requested | Raise `top` or run `mastermind query dependency-cycles` |
+| `member_limit` | The next group would take the result over 500 files | Use `mastermind query dependency-cycles` to list all groups |
+
+For `top` and `member_limit`, `total` and `total_members` still count every
+matching group and file. Both the CLI and MCP skip analysis above 50,000
+distinct file pairs. C/C++ also has a limit of 50,000 distinct source file
+and include path pairs before Mastermind resolves the paths.
+
+For C/C++, Mastermind matches includes to indexed headers and ignores
+`using` declarations. Other languages match imported names to definitions
+within the same language family. JavaScript, TypeScript, TSX and Vue form
+one family. Check for unrelated definitions with the same name before
+you act on a cycle.
 
 #### Test candidates
 

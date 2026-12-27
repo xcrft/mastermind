@@ -257,8 +257,10 @@ managed miner.
 or the [GitHub audit Action](github-action.md#commit-task-evidence), uncomment
 its `!tasks` lines.
 
-Indexing, queries, Lens and export run locally without a model. These options
-make separate model calls.
+## Which options call a model
+
+Indexing, queries, Lens and export run locally without a model. The options
+below make separate model calls.
 
 | Option | What the model receives |
 |---|---|

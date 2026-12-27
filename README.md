@@ -18,18 +18,29 @@ look up those answers without sending the repository to a model.
 
 ## Quick start
 
-With Node.js 24 or later, install the CLI and run these commands from the
-root of a Git repository. Replace `charge` with a function in your code.
+Start in the root of a Git repository with Node.js 24 or later.
 
-```bash
-npm install -g @xcraftmind/mastermind
-mastermind index .
-mastermind query callers charge
-```
+1. Install the CLI and build the local index.
 
-Look for the calling function, file and line in the result. Run
-`mastermind index .` after edits or leave `mastermind watch` running in
-another terminal.
+   ```bash
+   npm install -g @xcraftmind/mastermind
+   mastermind index .
+   ```
+
+   Check the last line for `failed 0`. If a file failed, fix the error
+   listed beside its path and run the index command again.
+
+2. Look up a function in your project. Replace `charge` with its name.
+
+   ```bash
+   mastermind query callers charge
+   ```
+
+   Each result gives you the calling function and its location. If several
+   functions share the name `charge`, check which one each caller uses.
+
+Run `mastermind index .` after edits or leave `mastermind watch` running
+in another terminal.
 
 `mastermind init` sets up Git exclusions. If you only run `index`, add
 `/.mastermind/mmcg.db*` to `.git/info/exclude` in a standard checkout
@@ -57,34 +68,46 @@ suggest preferences from your sessions. You review suggestions before they
 take effect. To skip both, add `--mining off --profile-access off` to each
 `init` command below. On Windows, use `--mining off`.
 
-Preview the client selection, mining and profile settings. If they look
-right, run `init` without `--dry-run --json` and restart your client.
+1. Preview the changes from the repository root.
 
-```bash
-mastermind init --dry-run --json
-mastermind init
-mastermind doctor
-```
+   ```bash
+   mastermind init --dry-run --json
+   ```
+
+   Check the clients, mining mode and profile access in `settings`.
+
+2. If the settings look right, apply them and check the installation.
+
+   ```bash
+   mastermind init
+   mastermind doctor
+   ```
+
+   Restart your client and look for `mmcg` in its MCP panel.
 
 ## What you can do
 
-- [Choose clients, update or uninstall](docs/getting-started.md). For Cursor,
-  Continue and other clients, [connect over MCP](docs/integrations/generic-mcp.md).
-- [Review a diff in Lens](docs/reference/lens.md), [import reports](docs/fact-ingestion-sdk.md)
-  or [check architecture rules](docs/reference/policy.md).
-- [Write a task spec and check the result](docs/workflow.md). The
-  [GitHub Action](docs/github-action.md) can publish verified audit results.
-- [Review personal preferences](docs/guides/persona-hooks.md), [choose agent effort](docs/guides/effort-routing.md)
-  or [run an experiment](docs/guides/lab.md).
-- [Search by concept](docs/reference/concept-search.md) or
-  [query several repositories](docs/team-graph.md).
+| Task | Where to start |
+|---|---|
+| Find the ten symbols with the most callers | `mastermind query centrality --top 10` |
+| Find files that import each other | `mastermind query dependency-cycles` |
+| Look for code when you don't know the function name | [Search by concept](docs/reference/concept-search.md) |
+| Trace a change across projects | [Query several repositories](docs/team-graph.md) |
+| Inspect a diff and its callers | [Review a change in Lens](docs/reference/lens.md) |
+| Add results from other tools | [Import reports](docs/fact-ingestion-sdk.md) |
+| Catch imports that cross a project boundary | [Set architecture rules](docs/reference/policy.md) |
+| Delegate a change and check the result | [Write a task spec](docs/workflow.md) |
+| Publish verified results on a pull request | [Set up the GitHub Action](docs/github-action.md) |
+
+See [client setup](docs/getting-started.md) to switch clients, update or
+uninstall. For Cursor, Continue and other clients, [connect over MCP](docs/integrations/generic-mcp.md).
 
 ## How it works
 
 The CLI, Lens and the MCP server share one local index. Indexing and queries
 run without a model. Your client chooses the model and controls tool access.
-[These options](docs/reference/persona.md#hook-processor-contract) make
-separate model requests.
+Check [which options call a model](docs/getting-started.md#which-options-call-a-model)
+before you enable them.
 
 For delegated work, write down the files an agent may change and the checks
 it must run. Mastermind compares the result with that plan. A passing check
@@ -96,18 +119,21 @@ shows what ran against those files. You still need to review the change.
   Generated code, cross-language calls and ambiguous names can leave gaps.
 - Task records are local files you can edit. Checks cannot reproduce a
   network response or a change to an external dependency.
-- Native execution uses client permissions and runs on your machine without
-  an OS sandbox. Review [permissions](docs/reference/mmcg.md#permission-rules)
-  and [hooks](docs/reference/mmcg.md#client-hooks) before you run it.
+- Native execution uses your client's permissions and runs on your machine
+  without an OS sandbox. Review the [permissions](docs/reference/mmcg.md#permission-rules).
+  Check which [hooks](docs/reference/mmcg.md#client-hooks) can run.
   [Process supervision](docs/reference/task-runtime.md#process-supervision)
   requires macOS or Linux.
 
 ## Reference
 
-[CLI and index](docs/reference/mmcg.md) · [MCP tools](docs/reference/mcp.md) ·
-[Specs and reports](docs/reference/spec-and-report.md) · [Task runtime](docs/reference/task-runtime.md) ·
-[Profiles](docs/reference/persona.md) · [Profile evidence](docs/reference/persona-evidence.md) ·
-[Examples](docs/examples/) · [Evaluation results](evals/scorecard.md)
+| Topic | Guides |
+|---|---|
+| Code search | [CLI and index](docs/reference/mmcg.md) · [MCP tools](docs/reference/mcp.md) |
+| Tasks | [Specs and reports](docs/reference/spec-and-report.md) · [Task runtime](docs/reference/task-runtime.md) · [Examples](docs/examples/) |
+| Agents | [Personal preferences](docs/guides/persona-hooks.md) · [Agent effort](docs/guides/effort-routing.md) |
+| Profiles | [Settings](docs/reference/persona.md) · [Profile evidence](docs/reference/persona-evidence.md) |
+| Evaluation | [Run an experiment](docs/guides/lab.md) · [Results](evals/scorecard.md) |
 
 ## Build from source
 
@@ -118,8 +144,9 @@ of `mastermind`. The npm package includes the client workflows.
 cargo install --path mcp/servers/mmcg --locked
 ```
 
-See [Contributing](CONTRIBUTING.md) to set up tests. [Report a bug](https://github.com/xcrft/mastermind/issues),
-[report a security issue privately](SECURITY.md) or [read the changelog](CHANGELOG.md).
+See [Contributing](CONTRIBUTING.md) to set up tests.
+
+[Report a bug](https://github.com/xcrft/mastermind/issues) · [Report a security issue privately](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ## License
 

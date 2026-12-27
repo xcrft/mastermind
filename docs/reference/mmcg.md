@@ -15,7 +15,9 @@ Run commands from the repository you inspect.
 | Command | Use it to | Details |
 |---|---|---|
 | `init`, `setup`, `uninstall`, `status`, `doctor` | Configure, check or remove a project and its clients | [Project and client setup](#project-and-client-setup) |
-| `index`, `watch`, `query` | Build the index and query symbols | [Index a repository](#index-a-repository), [Watcher](#watcher) |
+| `index`, `watch` | Build and refresh the index | [Index a repository](#index-a-repository), [Watcher](#watcher) |
+| `query` | Find definitions, callers and imports | [Symbol queries](#explain-a-symbol-query), [Import paths](#look-up-an-import-by-path) |
+| `query dependency-cycles`, `query centrality` | Find circular imports or rank symbols by caller count | [Graph queries](#find-circular-imports-and-frequently-called-symbols) |
 | `enrich`, `facts` | Add SCIP or declarative evidence | [SCIP overlay](#optional-scip-semantic-overlay), [Fact-ingestion SDK](../fact-ingestion-sdk.md) |
 | `map`, `impact`, `temporal` | Summarize architecture, change impact and drift from a baseline | [Maps and change impact](#maps-and-change-impact) |
 | `repo-map` | Build a question-specific shortlist | [Question-specific shortlist](#question-specific-shortlist-repo-map) |
@@ -187,7 +189,7 @@ An unexpected schema object counts as data even if it has no rows.
 
 #### Versions and time limits
 
-The database records its schema, extractor version (`mmcg-extractors-v13`)
+The database records its schema, extractor version (`mmcg-extractors-v14`)
 and concept version (`mmcg-concepts-v5`). Run `mastermind index .` after an
 upgrade to refresh what changed. A binary cannot open an index that requires
 a newer version. `status` allows 30 seconds for the source and history scan.
@@ -195,34 +197,103 @@ a newer version. `status` allows 30 seconds for the source and history scan.
 
 ### Language coverage
 
-Each file also gets a synthetic `<module>` symbol that owns module-scope
-imports and statements. Call targets keep their literal spelling, so
-`obj.foo()` is stored as `obj.foo`.
+Use `query callers foo` to find calls such as `obj.foo()`. Mastermind
+keeps the spelling `obj.foo` and looks up the name `foo`. The index gives
+each file a `<module>` symbol for imports and statements at file scope.
 
-| Language | Symbols | Calls | Imports, as name / path | Known gaps |
-|---|---|---|---|---|
-| Python | function, method, class, module constant | Direct and `obj.method()` | `from collections.abc import Iterable as Iter` is `Iter` / `collections.abc.Iterable` | Star imports, `getattr` dispatch, `__all__` re-exports |
-| TypeScript | function, arrow function, method, class, interface, enum, type alias (`type`), namespace. Interface methods, abstract methods and `declare function` signatures. An overload signature is dropped when its implementation is in the same scope | Calls, `new Foo()`, `<Component />` JSX | `import { foo as bar } from './a'` is `bar` / `./a::foo`. Default `<src>::default`, namespace `<src>::*`, `import fs = require('fs')` `fs` / `fs::*`. Re-exports: `export { foo } from './a'` is `foo` / `./a::foo`, `export { foo as bar } from './a'` is `bar` / `./a::foo`, `export * from './a'` is `*` / `./a::*` | Anonymous default exports lose their name. `export * from` is one `*` edge, not expanded. `declare module 'pkg'` adds no namespace |
-| JavaScript | function, arrow function, method, class | Same walker as TS | ES imports and re-exports as in TS | No CommonJS `require()` edge |
-| Vue SFC | The file as a component, plus script symbols | `<BaseButton />` and `<base-button />` as PascalCase | The script block's ES imports | Template expressions and auto-imported components |
-| Rust | function, method, struct, enum, trait, impl block, mod, macro call | Calls, `Crate::fn()`, `macro!` | `use foo::bar::Baz as Q` is `Q` / `foo::bar::Baz`. Glob `foo::*` | Proc macros. `derive` is a decorator, not a call |
-| C# | class, struct, record, interface, enum, delegate, method, property, event, namespace. Operators (`operator +`), conversions (`operator decimal`) and finalizers (`~Money`) are methods, an indexer is the property `this` | Calls, `new Foo()` | `using System.Collections.Generic;` is `Generic` / `System.Collections.Generic::*`, also with `global` or `static` | Lambdas unnamed. `partial class` stored per file, collapsed on query |
-| Go | function, method, struct, interface, type | Calls, `Foo{}`, `pkg.Fn()` | `import f "fmt"` is `f` / `fmt::*` | Goroutine launches, closures |
-| Java | class, interface, enum, record, method, constructor | Calls, `new Foo()` | `import java.util.List` is `List` / `java.util.List`. Wildcard `java.util::*` | Anonymous inner classes, lambdas |
-| PHP | namespace, class, interface, trait, enum, method, function | Calls, `new Foo`, `Foo::bar()`, `$this->method()` | Each import in a list or group gets its own edge. In `use App\{Foo, function run as start}`, `start` points to `App\run` | Magic method targets |
-| C/C++ | Function and method definitions and declarations, class, struct, union, enum, namespace, type alias (`using X = ...` and `typedef`, kind `type`). A typedef that repeats its struct, union, enum or class tag adds no row. An opaque enum (`enum class Tone : int;`) is an enum row with the `;` in its signature, unless the same file or another indexed file defines an enum with the same qualified name. Then only the definition is a row. Across files the match uses the named namespaces and classes only, so an opaque enum in an anonymous namespace also matches a definition of the same name in another file. `.h` and `.inl` parse as C++ | Best effort, no preprocessor | `#include "sub/dir/x.h"` is `x.h` / `sub/dir/x.h::*`, resolved to indexed files. `namespace fs = std::filesystem;` is `fs` / `std::filesystem::*` | Macros (`TEST(Suite, Name)` parses as a call), templates, ADL, overloads, duplicate header rows. An anonymous namespace adds no symbol. C++20 modules |
+| Language | What the index covers | What to check by hand |
+|---|---|---|
+| Python | Functions, methods, classes, module constants and direct or member calls | Star imports, `getattr` and `__all__` re-exports |
+| TypeScript | Functions, arrows, methods, classes, interfaces, enums, type aliases and namespaces. Calls include `new Foo()` and JSX components | Anonymous default exports lose their name. `declare module 'pkg'` adds no namespace |
+| JavaScript | Functions, arrows, methods and classes. Calls and ES imports follow the TypeScript rules | CommonJS `require()` adds no import |
+| Vue SFC | The file represents a component. The index includes script symbols and treats `<BaseButton />` and `<base-button />` as calls to `BaseButton` | Template expressions and auto-imported components |
+| Rust | Functions, methods, structs, enums, traits, `impl` blocks, modules, qualified calls and `macro!` invocations | Procedural macros. Look for `derive` in decorators |
+| C# | Types, delegates, namespaces, methods, properties and events. Calls include `new Foo()` | Lambdas have no name. A partial class can have a declaration in each file |
+| Go | Functions, methods, structs, interfaces, type declarations, `Foo{}` and `pkg.Fn()` | Goroutines and closures |
+| Java | Classes, interfaces, enums, records, methods, constructors and `new Foo()` | Anonymous inner classes and lambdas |
+| PHP | Namespaces, classes, interfaces, traits, enums, methods and functions. Calls include `new Foo`, `Foo::bar()` and `$this->method()` | Magic methods |
+| C/C++ | Function and method declarations and definitions, classes, structs, unions, enums, named namespaces and type aliases. Mastermind parses `.h` and `.inl` as C++ | Macros, templates, argument-dependent lookup, overloads, duplicate header entries and C++20 modules |
+
+#### Look up an import by path
+
+If you want to find every file that imports the same item, copy the `path`
+from the first query into the second. For example, suppose `src/lib.rs`
+contains `use crate::tools::*`. From the repository root, run
+
+```bash
+mastermind query imports src/lib.rs
+mastermind query imported-by 'crate::tools::*' --match-kind path
+```
+
+The second command lists files with that exact import path. Quote the `*`
+so your shell passes it through. Without `--match-kind path`, the query
+matches the local name, which can be an alias or just `*`.
+
+| Import | `name` | `path` |
+|---|---|---|
+| `from collections.abc import Iterable as Iter` | `Iter` | `collections.abc.Iterable` |
+| `import { foo as bar } from './a'` | `bar` | `./a::foo` |
+| `import parser from './parser'` | `parser` | `./parser::default` |
+| `import * as net from './net'` | `net` | `./net::*` |
+| `import fs = require('fs')` in TypeScript | `fs` | `fs::*` |
+| `export { ping } from './other'` | `ping` | `./other::ping` |
+| `export { run as start } from './worker'` | `start` | `./worker::run` |
+| `export * from './share'` | `*` | `./share::*` |
+| `use foo::bar::Baz as Q` | `Q` | `foo::bar::Baz` |
+| `use crate::tools::*` | `*` | `crate::tools::*` |
+| `use std::io::{self, Read}` | `io` and `Read` | `std::io` and `std::io::Read` |
+| `using System.Collections.Generic` in C# | `Generic` | `System.Collections.Generic::*` |
+| `import f "fmt"` | `f` | `fmt::*` |
+| `import java.util.List` | `List` | `java.util.List` |
+| `import java.io.*` | `*` | `java.io::*` |
+| `use App\{Foo, function run as start}` in PHP | `Foo` and `start` | `App\Foo` and `App\run` |
+| `#include "sub/dir/x.h"` | `x.h` | `sub/dir/x.h::*` |
+| `namespace fs = std::filesystem` | `fs` | `std::filesystem::*` |
+
+Mastermind records one entry for a wildcard import or re-export. It records
+each item in a PHP list or group separately. C# `global using` and
+`using static` follow the same path rules as `using`.
+
+#### Find declarations with special names
+
+In TypeScript, look for type aliases under `type`. The index includes
+interface methods, abstract methods and `declare function` signatures.
+When an overload has an implementation in the same scope, look for the
+implementation.
+
+In C#, search for `operator +`, `operator decimal` and `~Money` as methods,
+and for `this` as a property to find an indexer. `query search` groups
+partial class declarations by default.
+
+In C/C++, `typedef` and `using X = ...` produce a `type` entry unless a
+typedef repeats the tag of a struct, union, enum or class. The parser sees
+`TEST(Suite, Name)` as a call because it runs without a preprocessor.
+
+An opaque declaration like `enum class Tone : int;` keeps the semicolon in
+its signature. If the index also contains the definition, you get just the
+definition. Mastermind compares named namespaces and classes across files,
+so it can pair declarations from unrelated anonymous namespaces.
 
 ### Explain a symbol query
 
-`mastermind query explain <name>` returns the raw exact-name definitions and
-`calls` counts, filtered by `--language` such as `tsx` or `typescript`.
-`match_status` is `matched` (one definition, with its `callee_count` of distinct
-target and line pairs and its `edge_precision`), `ambiguous` (every same-name
-definition, counts `null`, use `query callees --file --line`) or `not_found`.
-`caller_count` with scope `name_or_type_candidates` counts distinct source
-symbols with compatible edges to the name, so it can be positive without an
-indexed definition. A storage or query failure exits with an error, never with a
-zero count.
+Run `mastermind query explain charge --language python` to see which
+definitions and calls matched. Replace `charge` with the name you’re
+investigating and omit `--language` to search the whole index.
+
+| `match_status` | What you get |
+|---|---|
+| `matched` | One definition. `callee_count` counts distinct target name and line pairs. Check `edge_precision` for limitations |
+| `ambiguous` | All definitions with that name. To inspect one, use its file and line, for example `mastermind query callees charge --file billing.py --line 3` |
+| `not_found` | No indexed definition with that name |
+
+For an ambiguous or missing definition, `callee_count` and `edge_precision`
+are `null`. You can still see callers. For example, if `obj.foo()` calls
+a library outside the index, `query explain foo` can return `not_found`
+with a positive `caller_count`. That count includes each source symbol
+once for a matching name or type (`name_or_type_candidates`).
+
+A failed database query exits with an error. Check the exit code before
+using the counts in a script.
 
 ## Maps and change impact
 
@@ -234,10 +305,40 @@ mastermind impact --since main --format text --depth 3 --top 100
 mastermind temporal --since HEAD~5 --path services/payment --format json
 ```
 
-`impact` includes staged, unstaged and untracked changes, and keeps file-only
-changes, graph precision, returned and total counts and the reasons a result is
-partial. Map caps are in [map scope and caps](mcp.md#map-scope-and-caps), and
-SARIF rules in [SARIF export](lens.md#sarif-export).
+`impact` covers staged, unstaged and untracked changes, including files
+where no symbol changed. Check the returned and total counts to see how
+much of the result fits on the page.
+
+See [map limits](mcp.md#map-scope-and-caps) for the size of each section.
+For code scanning, check the [SARIF rules](lens.md#sarif-export).
+
+### Find circular imports and frequently called symbols
+
+Run these queries from the repository root after indexing.
+
+```bash
+mastermind query dependency-cycles
+mastermind query centrality --top 10
+```
+
+`dependency-cycles` lists groups of two or more files that import each other
+directly or through other files in the group. It shows the largest groups
+first. Use `--min-size 3` to skip pairs. Check the imports before moving
+code, since unrelated symbols can share a name.
+
+If `graph_truncated` is `true`, Mastermind skipped the analysis when it hit
+the [graph limits](mcp.md#dependency-cycle-limits). The empty list tells you
+nothing about cycles. Narrow the search to one language, for example
+`mastermind query dependency-cycles --language python`.
+
+`centrality` ranks symbols by `in_degree`. If a function calls `charge` five
+times, it counts as one caller. A `name_collision` above one means other
+definitions share the name, so verify the callers before you refactor.
+
+Use `--prefix src/` to rank only definitions under `src/`. Callers elsewhere
+still count. The default `--top` is 20 and the minimum is 1. When
+`truncated` is `true`, `total` tells you how many symbols matched before
+Mastermind applied the limit.
 
 ### Change impact freshness
 

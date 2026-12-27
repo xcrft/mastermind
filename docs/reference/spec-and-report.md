@@ -260,7 +260,7 @@ language.
 | Snapshot bullet with no matching `touches[].symbols` entry | Looked up in the touched files. A bullet missing there is not a removal and is checked against the index |
 | Limits | 10,000 source files, 4 MiB of tree metadata, 5 MiB per blob, 64 MiB of blobs, 200,000 declarations |
 | Cannot prove uniqueness | Syntax errors, unsupported path encoding, incomplete diffs, missing baseline objects |
-| Extractor | `mmcg-extractors-v13`. Output from another contract needs a reindex |
+| Extractor | `mmcg-extractors-v14`. Output from another contract needs a reindex |
 
 | Language or case | Rule |
 |---|---|

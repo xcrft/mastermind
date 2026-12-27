@@ -4420,51 +4420,39 @@
   }
 
   function clusterLayout(clusters, width) {
-    const margin = 12;
-    const gap = 12;
-    const laneWidth = (width - margin * 2 - gap * 2) / 3;
-    const clusterWidth = laneWidth - 18;
-    const headerHeight = 64;
-    const rowHeight = 78;
     const grouped = {
       changed: clusters.filter(function (cluster) { return cluster.type === "changed"; }),
       impacted: clusters.filter(function (cluster) { return cluster.type === "impacted"; }),
       test: clusters.filter(function (cluster) { return cluster.type === "test"; }),
     };
-    const maximum = Math.max(grouped.changed.length, grouped.impacted.length, grouped.test.length, 1);
-    const height = Math.max(500, headerHeight + maximum * rowHeight + 28);
-    const positions = new Map();
-    const bands = [];
-    ["changed", "impacted", "test"].forEach(function (type, laneIndex) {
-      const x = margin + laneIndex * (laneWidth + gap);
-      bands.push({
-        type: type,
-        x: x,
-        y: 12,
-        width: laneWidth,
-        height: height - 24,
-        count: grouped[type].length,
-        title: laneTitle(type),
-        index: "0" + (laneIndex + 1),
-        countLabel: grouped[type].length + " clusters",
-      });
-      grouped[type].forEach(function (cluster, index) {
-        positions.set(cluster.id, {
-          x: x + 9,
-          y: headerHeight + index * rowHeight,
-          width: clusterWidth,
-          height: 66,
-        });
-      });
+    return laneLayout(grouped, width, "clusters");
+  }
+
+  function graphButton(position, classes, label, surfaceClass) {
+    const group = createSvg("g", {
+      class: classes.join(" "),
+      transform: "translate(" + position.x + " " + position.y + ")",
+      tabindex: "0",
+      focusable: "true",
+      role: "button",
+      "aria-label": label,
     });
-    return {
-      width: width,
-      height: height,
-      positions: positions,
-      bands: bands,
-      axisLines: [],
-      textWidth: Math.max(14, Math.floor((clusterWidth - 30) / 7)),
-    };
+    group.appendChild(createSvg("title", {}, label));
+    group.appendChild(createSvg("rect", {
+      x: -4,
+      y: -4,
+      width: position.width + 8,
+      height: position.height + 8,
+      class: "graph-node__focus",
+    }));
+    group.appendChild(createSvg("rect", {
+      x: 0,
+      y: 0,
+      width: position.width,
+      height: position.height,
+      class: surfaceClass,
+    }));
+    return group;
   }
 
   function drawCluster(layer, cluster, position, textWidth) {
@@ -4480,30 +4468,8 @@
     const riskLabel = (cluster.seriousCount > 0 ? ", " + cluster.seriousCount + " serious signal" + (cluster.seriousCount === 1 ? "" : "s") : "")
       + (cluster.warningCount > 0 ? ", " + cluster.warningCount + " needing attention" : "");
     const label = cluster.count + " " + cluster.type + " claims in " + cluster.label + ", across " + cluster.fileCount + " files" + riskLabel + ", " + cluster.evidenceCount + " with visible overlays. Activate to browse individual claims.";
-    const group = createSvg("g", {
-      class: classes.join(" "),
-      transform: "translate(" + position.x + " " + position.y + ")",
-      tabindex: "0",
-      focusable: "true",
-      role: "button",
-      "aria-label": label,
-      "data-cluster-id": cluster.id,
-    });
-    group.appendChild(createSvg("title", {}, label));
-    group.appendChild(createSvg("rect", {
-      x: -4,
-      y: -4,
-      width: position.width + 8,
-      height: position.height + 8,
-      class: "graph-node__focus",
-    }));
-    group.appendChild(createSvg("rect", {
-      x: 0,
-      y: 0,
-      width: position.width,
-      height: position.height,
-      class: "graph-cluster__surface",
-    }));
+    const group = graphButton(position, classes, label, "graph-cluster__surface");
+    group.setAttribute("data-cluster-id", cluster.id);
     group.appendChild(createSvg("text", {
       x: 11,
       y: 15,
@@ -4591,13 +4557,17 @@
   }
 
   function desktopLayout(nodes, width) {
+    return laneLayout(groupNodes(nodes), width, "claims");
+  }
+
+  function laneLayout(grouped, width, view) {
+    const clusters = view === "clusters";
     const margin = 12;
     const gap = 12;
     const laneWidth = (width - margin * 2 - gap * 2) / 3;
     const nodeWidth = laneWidth - 18;
     const headerHeight = 64;
     const rowHeight = 78;
-    const grouped = groupNodes(nodes);
     const maximum = Math.max(grouped.changed.length, grouped.impacted.length, grouped.test.length, 1);
     const height = Math.max(500, headerHeight + maximum * rowHeight + 28);
     const positions = new Map();
@@ -4612,6 +4582,7 @@
         width: laneWidth,
         height: height - 24,
         count: grouped[type].length,
+        countLabel: clusters ? grouped[type].length + " clusters" : null,
         title: laneTitle(type),
         index: "0" + (laneIndex + 1),
       });
@@ -4620,13 +4591,15 @@
           x: x + 9,
           y: headerHeight + index * rowHeight,
           width: nodeWidth,
-          height: NODE_HEIGHT,
+          height: clusters ? 66 : NODE_HEIGHT,
         });
       });
     });
     const axisLines = [];
-    for (let y = headerHeight + rowHeight; y < height - 20; y += rowHeight) {
-      axisLines.push({ x1: margin, y1: y - 8, x2: width - margin, y2: y - 8 });
+    if (!clusters) {
+      for (let y = headerHeight + rowHeight; y < height - 20; y += rowHeight) {
+        axisLines.push({ x1: margin, y1: y - 8, x2: width - margin, y2: y - 8 });
+      }
     }
     return {
       width: width,
@@ -4884,31 +4857,9 @@
     if (state.selectedId === node.id) {
       classes.push("is-selected");
     }
-    const group = createSvg("g", {
-      class: classes.join(" "),
-      transform: "translate(" + position.x + " " + position.y + ")",
-      tabindex: "0",
-      focusable: "true",
-      role: "button",
-      "aria-label": nodeLabel(node),
-      "data-node-id": node.id,
-      "data-claim-id": node.id,
-    });
-    group.appendChild(createSvg("title", {}, nodeLabel(node)));
-    group.appendChild(createSvg("rect", {
-      x: -4,
-      y: -4,
-      width: position.width + 8,
-      height: position.height + 8,
-      class: "graph-node__focus",
-    }));
-    group.appendChild(createSvg("rect", {
-      x: 0,
-      y: 0,
-      width: position.width,
-      height: position.height,
-      class: "graph-node__surface",
-    }));
+    const group = graphButton(position, classes, nodeLabel(node), "graph-node__surface");
+    group.setAttribute("data-node-id", node.id);
+    group.setAttribute("data-claim-id", node.id);
     group.appendChild(createSvg("rect", {
       x: 0,
       y: 0,

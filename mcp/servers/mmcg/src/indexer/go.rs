@@ -1,7 +1,7 @@
 //! Go extractor — functions, methods, types (struct/interface), imports, calls.
 
 use super::common::{
-    line_of, name_field, node_text, push_call_with_type, push_def, push_import,
+    line_of, name_field, node_text, push_call_with_type, push_def, push_function_call, push_import,
     signature_until_body, starts_uppercase,
 };
 use super::LanguageExtractor;
@@ -40,22 +40,12 @@ fn walk(
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "function_declaration" => {
+            "function_declaration" | "method_declaration" => {
                 let name = name_field(&child, source).unwrap_or("<anon>").to_string();
                 let signature = signature_until_body(&child, source);
-                let idx = push_def(pending, name, "function", &child, signature, parent_index);
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
-            "method_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let signature = signature_until_body(&child, source);
-                // Go methods are top-level (not nested in a type body), so parent_index
-                // stays the module. Emitting `kind=method` plus the literal receiver in
-                // the signature is enough for mmcg: callers query by leaf name `Method`
-                // and match the receiver via `to_type` on the call site.
-                let idx = push_def(pending, name, "method", &child, signature, parent_index);
+                // Go methods belong to the module. Their receiver stays in the signature.
+                let kind = child.kind().trim_end_matches("_declaration");
+                let idx = push_def(pending, name, kind, &child, signature, parent_index);
                 if let Some(body) = child.child_by_field_name("body") {
                     walk(body, source, pending, Some(idx), module_index);
                 }
@@ -90,18 +80,13 @@ fn walk(
                 collect_imports(&child, source, pending, module_index);
             }
             "call_expression" => {
-                if let Some(fn_node) = child.child_by_field_name("function") {
-                    if let Some((name, path, to_type)) = leaf_and_path(&fn_node, source) {
-                        push_call_with_type(
-                            pending,
-                            parent_index.unwrap_or(module_index),
-                            name,
-                            path,
-                            to_type,
-                            line_of(&child),
-                        );
-                    }
-                }
+                push_function_call(
+                    pending,
+                    parent_index.unwrap_or(module_index),
+                    &child,
+                    source,
+                    leaf_and_path,
+                );
                 walk(child, source, pending, parent_index, module_index);
             }
             "composite_literal" => {

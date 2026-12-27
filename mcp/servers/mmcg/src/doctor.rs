@@ -79,13 +79,58 @@ impl DoctorIndex {
     }
 }
 
+pub(crate) fn count_statuses(statuses: impl Iterator<Item = Status>) -> Summary {
+    let mut totals = Summary {
+        ok: 0,
+        warn: 0,
+        fail: 0,
+    };
+    for status in statuses {
+        match status {
+            Status::Ok => totals.ok += 1,
+            Status::Warn => totals.warn += 1,
+            Status::Fail => totals.fail += 1,
+        }
+    }
+    totals
+}
+
+pub(crate) fn render_checks<'a>(
+    out: &mut String,
+    checks: impl Iterator<Item = (&'a str, Status, &'a str, Option<&'a str>)> + Clone,
+    summary: &Summary,
+    explain: bool,
+) {
+    let width = checks
+        .clone()
+        .map(|(name, ..)| name.chars().count())
+        .max()
+        .unwrap_or(20);
+    for (name, status, message, hint) in checks {
+        let marker = match status {
+            Status::Ok => "✅",
+            Status::Warn => "⚠️ ",
+            Status::Fail => "❌",
+        };
+        out.push_str(&format!(
+            "  {marker} {name:<width$}  {}\n",
+            escape_terminal(message)
+        ));
+        if let Some(hint) = hint {
+            out.push_str(&format!("       → {}\n", escape_terminal(hint)));
+        } else if explain && status == Status::Ok {
+            out.push_str("       → OK\n");
+        }
+    }
+    out.push_str(&format!(
+        "\n{} ok, {} warn, {} fail\n",
+        summary.ok, summary.warn, summary.fail
+    ));
+}
+
 impl Report {
     pub fn from_checks(root: &Path, checks: Vec<Check>) -> Self {
-        let summary = Summary {
-            ok: checks.iter().filter(|c| c.status == Status::Ok).count() as u32,
-            warn: checks.iter().filter(|c| c.status == Status::Warn).count() as u32,
-            fail: checks.iter().filter(|c| c.status == Status::Fail).count() as u32,
-        };
+        let summary = count_statuses(checks.iter().map(|check| check.status));
         Self {
             root: root.display().to_string(),
             checks,
@@ -99,34 +144,20 @@ impl Report {
             "mastermind doctor — checking environment at {}\n\n",
             escape_terminal(&self.root)
         ));
-        let name_width = self
-            .checks
-            .iter()
-            .map(|c| c.name.chars().count())
-            .max()
-            .unwrap_or(20);
-        for c in &self.checks {
-            let marker = match c.status {
-                Status::Ok => "✅",
-                Status::Warn => "⚠️ ",
-                Status::Fail => "❌",
-            };
-            out.push_str(&format!(
-                "  {marker} {name:<width$}  {msg}\n",
-                marker = marker,
-                name = c.name,
-                width = name_width,
-                msg = escape_terminal(&c.message),
-            ));
-            if let Some(hint) = &c.hint {
-                out.push_str(&format!("       → {}\n", escape_terminal(hint)));
-            }
-        }
-        out.push_str(&format!(
-            "\n{} ok, {} warn, {} fail\n",
-            self.summary.ok, self.summary.warn, self.summary.fail
-        ));
+        self.append_checks(&mut out, false);
         out
+    }
+
+    fn append_checks(&self, out: &mut String, explain: bool) {
+        let checks = self.checks.iter().map(|check| {
+            (
+                check.name,
+                check.status,
+                check.message.as_str(),
+                check.hint.as_deref(),
+            )
+        });
+        render_checks(out, checks, &self.summary, explain);
     }
 
     pub fn has_failures(&self) -> bool {
@@ -162,35 +193,7 @@ impl Report {
         ));
         out.push('\n');
 
-        let name_width = self
-            .checks
-            .iter()
-            .map(|c| c.name.chars().count())
-            .max()
-            .unwrap_or(20);
-        for c in &self.checks {
-            let marker = match c.status {
-                Status::Ok => "✅",
-                Status::Warn => "⚠️ ",
-                Status::Fail => "❌",
-            };
-            out.push_str(&format!(
-                "  {marker} {name:<width$}  {msg}\n",
-                marker = marker,
-                name = c.name,
-                width = name_width,
-                msg = escape_terminal(&c.message),
-            ));
-            if let Some(hint) = &c.hint {
-                out.push_str(&format!("       → {}\n", escape_terminal(hint)));
-            } else if c.status == Status::Ok {
-                out.push_str("       → OK\n");
-            }
-        }
-        out.push_str(&format!(
-            "\n{} ok, {} warn, {} fail\n",
-            self.summary.ok, self.summary.warn, self.summary.fail
-        ));
+        self.append_checks(&mut out, true);
 
         if self.summary.fail > 0 || self.summary.warn > 0 {
             out.push_str("\nCommon fixes:\n");

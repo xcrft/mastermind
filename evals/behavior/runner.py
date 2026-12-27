@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 import argparse
 import hashlib
@@ -67,6 +68,7 @@ CRITIC_VERDICTS = frozenset(
     {"ship it", "ship with caveats", "revise", "rethink", "insufficient evidence"}
 )
 AUDIT_VERDICTS = frozenset({"held", "drift", "broken"})
+_MISSING_AUDIT_VERDICT = "no structured audit verdict block found"
 INTAKE_ACTIONS = frozenset({"refined", "ask", "passthrough"})
 
 # Prefer the in-tree build (matches the current SCHEMA_VERSION) over whatever
@@ -4789,6 +4791,22 @@ def code_comment_policy_reasons(output: str, policy: dict) -> list[str]:
     return reasons
 
 
+def _result_telemetry(telemetry: dict[str, object]) -> dict[str, object]:
+    return {
+        "duration_ms": int(telemetry["duration_ms"]),
+        "duration_api_ms": int(telemetry["duration_api_ms"]),
+        "num_turns": int(telemetry["num_turns"]),
+        "input_tokens": int(telemetry["input_tokens"]),
+        "output_tokens": int(telemetry["output_tokens"]),
+        "cache_creation_input_tokens": int(telemetry["cache_creation_input_tokens"]),
+        "cache_read_input_tokens": int(telemetry["cache_read_input_tokens"]),
+        "cost_usd": float(telemetry["cost_usd"]),
+        "telemetry_complete": bool(telemetry["complete"]),
+        "telemetry_issues": list(telemetry["issues"]),
+        "resolved_models": list(telemetry["resolved_models"]),
+    }
+
+
 def failed_evaluation_result(
     case_id: str,
     suite_name: str,
@@ -4802,40 +4820,18 @@ def failed_evaluation_result(
 ) -> Result:
     """Create a structurally valid failure without persisting model output."""
     if telemetry is None:
-        telemetry = {
-            "duration_ms": 0,
-            "duration_api_ms": 0,
-            "num_turns": 0,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0,
-            "cost_usd": 0.0,
-            "resolved_models": [],
-            "complete": False,
-            "issues": [telemetry_issue or "evaluation ended before telemetry"],
-        }
+        fields = {"telemetry_issues": [telemetry_issue or "evaluation ended before telemetry"]}
+    else:
+        fields = _result_telemetry(telemetry)
     return Result(
         case_id=case_id,
         suite=suite_name,
         passed=False,
         reasons=[reason],
-        duration_ms=int(telemetry["duration_ms"]),
         fixture_path=fixture_path,
-        duration_api_ms=int(telemetry["duration_api_ms"]),
-        num_turns=int(telemetry["num_turns"]),
-        input_tokens=int(telemetry["input_tokens"]),
-        output_tokens=int(telemetry["output_tokens"]),
-        cache_creation_input_tokens=int(
-            telemetry["cache_creation_input_tokens"]
-        ),
-        cache_read_input_tokens=int(telemetry["cache_read_input_tokens"]),
-        cost_usd=float(telemetry["cost_usd"]),
-        telemetry_complete=bool(telemetry["complete"]),
-        telemetry_issues=list(telemetry["issues"]),
-        resolved_models=list(telemetry["resolved_models"]),
         tool_calls=[] if tool_calls is None else tool_calls,
         runtime_controls=runtime_controls,
+        **fields,
     )
 
 
@@ -5121,9 +5117,6 @@ def evaluate_case(
             )
 
         permission_denials: list[dict] = []
-        tool_calls: list[str] = []
-        tool_executions: list[ToolExecution] = []
-        telemetry: dict[str, object] = telemetry_from_payload({})
         try:
             payload, tool_calls, tool_executions = parse_claude_output(
                 stdout,
@@ -5133,7 +5126,6 @@ def evaluate_case(
             if not isinstance(output, str):
                 output = json.dumps(output, sort_keys=True, ensure_ascii=False)
             telemetry = telemetry_from_payload(payload)
-            duration_ms = int(telemetry["duration_ms"])
             raw_denials = payload.get("permission_denials", [])
             if isinstance(raw_denials, list):
                 permission_denials = [
@@ -5179,30 +5171,18 @@ def evaluate_case(
             )
 
         expect = case.get("expect", {})
-        reasons: list[str] = []
-        passed = True
-
-        usage_reasons = usage_budget_reasons(expect, telemetry)
-        if usage_reasons:
-            passed = False
-            reasons.extend(usage_reasons)
-
-        tool_reasons = tool_usage_reasons(expect, tool_calls)
-        if tool_reasons:
-            passed = False
-            reasons.extend(tool_reasons)
+        reasons = usage_budget_reasons(expect, telemetry)
+        reasons.extend(tool_usage_reasons(expect, tool_calls))
 
         expected_action = expect.get("action")
         if expected_action and suite_name == "intake":
             structured = extract_intake_action(output)
             if structured is not None:
                 if structured != expected_action.lower():
-                    passed = False
                     reasons.append(
                         f"intake action {structured!r} != expected {expected_action!r}"
                     )
             else:
-                passed = False
                 reasons.append(
                     "no structured intake metadata block found "
                     "(<!-- mastermind:intake-begin --> ... <!-- mastermind:intake-end -->)"
@@ -5219,14 +5199,12 @@ def evaluate_case(
                 structured = extract_audit_verdict(output)
                 if structured is not None:
                     if not any(v.lower() == structured for v in candidates):
-                        passed = False
                         reasons.append(
                             f"structured verdict {structured!r} not in expected {candidates}"
                         )
                 else:
-                    passed = False
                     reasons.append(
-                        "no structured audit verdict block found "
+                        f"{_MISSING_AUDIT_VERDICT} "
                         "(<!-- mastermind:audit-begin --> ... <!-- mastermind:audit-end -->)"
                     )
             elif suite_name == "critic" or (
@@ -5238,20 +5216,16 @@ def evaluate_case(
                     if candidate.lower() not in CRITIC_VERDICTS
                 ]
                 if invalid_candidates:
-                    passed = False
                     reasons.append(f"invalid expected critic verdicts: {invalid_candidates}")
                 verdict = extract_critic_verdict(output)
                 if verdict is None:
-                    passed = False
                     reasons.append("no single valid final critic Verdict section found")
                 elif verdict not in {candidate.lower() for candidate in candidates}:
-                    passed = False
                     reasons.append(f"critic verdict {verdict!r} not in expected {candidates}")
             elif not any(
                 re.search(rf"\b{re.escape(v)}\b", output, re.IGNORECASE)
                 for v in candidates
             ):
-                passed = False
                 reasons.append(f"none of expected verdicts {candidates} found")
 
         expected_rerun = expect.get("verification_rerun")
@@ -5259,7 +5233,6 @@ def evaluate_case(
             if not audit_verification_passed(
                 output, expected_rerun, tool_executions
             ):
-                passed = False
                 reasons.append(
                     f"structured audit did not record a passing rerun of {expected_rerun!r}"
                 )
@@ -5267,71 +5240,48 @@ def evaluate_case(
         selection_pick: str | None = None
         if suite_name == "selection":
             selection_pick, pick_reasons = selection_reasons(output, expect)
-            if pick_reasons:
-                passed = False
-                reasons.extend(pick_reasons)
+            reasons.extend(pick_reasons)
             phrase_expect: dict = {}
         else:
             phrase_expect = expect
 
         for phrase in phrase_expect.get("contains", []):
             if phrase.lower() not in output.lower():
-                passed = False
                 reasons.append(f"missing phrase: {phrase!r}")
 
         for alternatives in phrase_expect.get("contains_any", []):
             if not isinstance(alternatives, list) or not all(
                 isinstance(phrase, str) for phrase in alternatives
             ):
-                passed = False
                 reasons.append(f"invalid contains_any group: {alternatives!r}")
             elif not contains_any_phrase(output, alternatives):
-                passed = False
                 reasons.append(f"none of alternative phrases found: {alternatives!r}")
 
         for phrase in phrase_expect.get("not_contains", []):
             if phrase.lower() in output.lower():
-                passed = False
                 reasons.append(f"forbidden phrase present: {phrase!r}")
 
         comment_policy = expect.get("code_comments")
         if comment_policy is not None:
-            comment_reasons = code_comment_policy_reasons(output, comment_policy)
-            if comment_reasons:
-                passed = False
-                reasons.extend(comment_reasons)
+            reasons.extend(code_comment_policy_reasons(output, comment_policy))
 
         citation_checks = None
         if "citations" in expect:
             citation_checks = check_citations(output, expect["citations"], fixture_path)
-            if citation_checks["issues"]:
-                passed = False
-                reasons.extend(citation_checks["issues"])
+            reasons.extend(citation_checks["issues"])
 
         return Result(
             case_id=case_id,
             suite=suite_name,
-            passed=passed,
+            passed=not reasons,
             reasons=reasons,
-            duration_ms=duration_ms,
             fixture_path=fixture_path,
             output_excerpt=output[:4000],
             selection_pick=selection_pick,
-            duration_api_ms=int(telemetry["duration_api_ms"]),
-            num_turns=int(telemetry["num_turns"]),
-            input_tokens=int(telemetry["input_tokens"]),
-            output_tokens=int(telemetry["output_tokens"]),
-            cache_creation_input_tokens=int(
-                telemetry["cache_creation_input_tokens"]
-            ),
-            cache_read_input_tokens=int(telemetry["cache_read_input_tokens"]),
-            cost_usd=float(telemetry["cost_usd"]),
-            telemetry_complete=bool(telemetry["complete"]),
-            telemetry_issues=list(telemetry["issues"]),
-            resolved_models=list(telemetry["resolved_models"]),
             tool_calls=tool_calls,
             citation_checks=citation_checks,
             runtime_controls=runtime_controls,
+            **_result_telemetry(telemetry),
         )
     finally:
         if verification_sandbox is not None:
@@ -5717,47 +5667,36 @@ def main() -> int:
         target_definition_digests[suite_name] = frozen_target_digest
         target_definition_stability[suite_name] = True
         suite_result_start = len(results)
+        run_case = partial(
+            evaluate_case, args.model, suite_name, suite_cfg_for_run,
+            keep_fixtures=args.keep_fixtures,
+            fixtures_dir=fixtures_dir_for_run,
+            workflow_root=workflow_root_for_run,
+            claude_binary=claude_binary,
+            claude_version=frozen_claude_version,
+            git_binary=git_binary or "git",
+            mmcg_binary=mmcg_binary,
+            cargo_binary=cargo_binary,
+            rustc_binary=rustc_binary,
+        )
         try:
             for case in suite_cases:
                 print(f"  [{case['id']}] running ...", end=" ", flush=True)
                 runs = [
-                    evaluate_case(
-                        args.model, suite_name, suite_cfg_for_run, case,
-                        keep_fixtures=args.keep_fixtures,
-                        fixtures_dir=fixtures_dir_for_run,
-                        workflow_root=workflow_root_for_run,
-                        claude_binary=claude_binary,
-                        claude_version=frozen_claude_version,
-                        git_binary=git_binary or "git",
-                        mmcg_binary=mmcg_binary,
-                        cargo_binary=cargo_binary,
-                        rustc_binary=rustc_binary,
-                    )
+                    run_case(case)
                     for _ in range(args.runs if suite_name == "selection" else 1)
                 ]
                 if suite_name == "selection":
                     selection_runs[case["id"]] = runs
                 r = combine_selection_runs(runs) if len(runs) > 1 else runs[0]
-                _SENTINEL_MISSING = "no structured audit verdict block found"
                 if (
                     not r.passed
                     and suite_name == "auditor"
                     and len(r.reasons) == 1
-                    and _SENTINEL_MISSING in r.reasons[0]
+                    and _MISSING_AUDIT_VERDICT in r.reasons[0]
                 ):
-                    print(f"retry (sentinel missing) ...", end=" ", flush=True)
-                    r2 = evaluate_case(
-                        args.model, suite_name, suite_cfg_for_run, case,
-                        keep_fixtures=args.keep_fixtures,
-                        fixtures_dir=fixtures_dir_for_run,
-                        workflow_root=workflow_root_for_run,
-                        claude_binary=claude_binary,
-                        claude_version=frozen_claude_version,
-                        git_binary=git_binary or "git",
-                        mmcg_binary=mmcg_binary,
-                        cargo_binary=cargo_binary,
-                        rustc_binary=rustc_binary,
-                    )
+                    print("retry (sentinel missing) ...", end=" ", flush=True)
+                    r2 = run_case(case)
                     r2.retry_attempted = True
                     r2.add_attempt(r)
                     if r2.passed:

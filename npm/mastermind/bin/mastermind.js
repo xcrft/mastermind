@@ -5,34 +5,32 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { registrationNode, resolveBinary, runBinary } from "./resolve.js";
 import { printHelp } from "./help.js";
 
-if (printHelp(process.argv.slice(2))) process.exit(0);
+const args = process.argv.slice(2);
+const [command] = args;
+if (printHelp(args)) process.exit(0);
+
+// Workflow commands must work without the platform binary.
+if (command === "install" || command === "list" || (command === "doctor" && args.includes("--workflow"))) {
+  const installer = await import("./install.js");
+  process.exit(await installer.main(args));
+}
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json");
 const pkgRoot = fs.realpathSync(path.dirname(require.resolve("../package.json")));
 const installMode = detectInstallMode();
 
-if (process.argv[2] === "update") {
+if (command === "update") {
   const updater = await import("./update.js");
-  process.exit(await updater.main(process.argv.slice(2), {
+  process.exit(await updater.main(args, {
     packageRoot: pkgRoot,
     installMode,
     packageName: pkg.name,
     version: pkg.version,
     nodePath: process.execPath,
   }));
-}
-
-// Workflow commands must work without the platform binary.
-if (
-  ["install", "list"].includes(process.argv[2]) ||
-  (process.argv[2] === "doctor" && process.argv.includes("--workflow"))
-) {
-  const installer = await import("./install.js");
-  process.exit(await installer.main(process.argv.slice(2)));
 }
 
 // Use the resolved package location. Update rechecks ownership before writing
@@ -92,9 +90,8 @@ function projectOwner(owner) {
   return "unknown";
 }
 
-const bin = resolveBinary();
-
-const env = {
+const { registrationNode, resolveBinary, runBinary } = await import("./resolve.js");
+runBinary(resolveBinary(), args, {
   ...process.env,
   MASTERMIND_INSTALL_MODE: installMode,
   MASTERMIND_VERSION: pkg.version,
@@ -102,7 +99,5 @@ const env = {
   MASTERMIND_SHARE_DIR: path.join(pkgRoot, "share"),
   MASTERMIND_INSTALLER_JS: path.join(pkgRoot, "bin", "install.js"),
   MASTERMIND_LAUNCHER_JS: path.join(pkgRoot, "bin", "mastermind.js"),
-  MASTERMIND_NODE: registrationNode(process.execPath, process.argv0),
-};
-
-runBinary(bin, process.argv.slice(2), env);
+  MASTERMIND_NODE: registrationNode(),
+});

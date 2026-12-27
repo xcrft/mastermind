@@ -6,7 +6,7 @@ import process from "node:process";
 
 const require = createRequire(import.meta.url);
 
-export function registrationNode(execPath, argv0) {
+export function registrationNode(execPath = process.execPath, argv0 = process.argv0) {
   // mise resolves node/24 to a patch directory that can disappear on upgrade.
   const versionDir = path.dirname(path.dirname(execPath));
   if (path.basename(versionDir) !== process.versions.node) return execPath;
@@ -30,21 +30,13 @@ function detectLibc() {
 }
 
 function packageName() {
-  const platform = process.platform;
-  const arch = process.arch;
-
-  if (platform === "darwin" && arch === "arm64") return "@xcraftmind/mmcg-darwin-arm64";
-  if (platform === "darwin" && arch === "x64") return "@xcraftmind/mmcg-darwin-x64";
-  if (platform === "win32" && (arch === "x64" || arch === "arm64")) {
-    return `@xcraftmind/mmcg-win32-${arch}-msvc`;
+  const { platform, arch } = process;
+  if (arch === "x64" || arch === "arm64") {
+    const name = `@xcraftmind/mmcg-${platform}-${arch}`;
+    if (platform === "darwin") return name;
+    if (platform === "win32") return `${name}-msvc`;
+    if (platform === "linux") return `${name}-${detectLibc()}`;
   }
-
-  if (platform === "linux") {
-    const libc = detectLibc();
-    if (arch === "x64") return `@xcraftmind/mmcg-linux-x64-${libc}`;
-    if (arch === "arm64") return `@xcraftmind/mmcg-linux-arm64-${libc}`;
-  }
-
   throw new Error(`unsupported platform: ${platform}-${arch}`);
 }
 
@@ -54,8 +46,9 @@ export function resolveBinary() {
   try {
     for (const modules of require.resolve.paths(pkgName) ?? []) {
       const directory = path.join(modules, ...pkgName.split("/"));
-      if (!fs.existsSync(path.join(directory, "package.json"))) continue;
-      packageMetadata(path.join(directory, "package.json"));
+      const manifest = path.join(directory, "package.json");
+      if (!fs.existsSync(manifest)) continue;
+      packageMetadata(manifest);
       const binary = path.join(directory, "bin", exe);
       if (fs.statSync(binary).isFile()) return binary;
     }

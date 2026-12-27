@@ -3,8 +3,8 @@
 //! directives, calls, attributes.
 
 use super::common::{
-    line_of, name_field, node_text, push_call_with_type, push_def_with_decorators, push_import,
-    starts_uppercase,
+    line_of, name_field, node_text, push_call_with_type, push_def_with_decorators,
+    push_function_call, push_import, starts_uppercase,
 };
 use super::LanguageExtractor;
 use crate::store::PendingFile;
@@ -41,6 +41,49 @@ fn walk(
 ) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
+        let name = || name_field(&child, source).unwrap_or("<anon>").to_string();
+        let declaration = match child.kind() {
+            "class_declaration" | "record_declaration" => Some(("class", name())),
+            "struct_declaration" => Some(("struct", name())),
+            "interface_declaration" => Some(("interface", name())),
+            "enum_declaration" => Some(("enum", name())),
+            "constructor_declaration" => Some((
+                "method",
+                name_field(&child, source).unwrap_or("<ctor>").to_string(),
+            )),
+            "method_declaration" | "local_function_statement" => {
+                Some((method_kind_for(parent_index, pending), name()))
+            }
+            "destructor_declaration"
+            | "operator_declaration"
+            | "conversion_operator_declaration" => special_member_name(&child, source)
+                .map(|name| (method_kind_for(parent_index, pending), name)),
+            _ => None,
+        };
+        if let Some((kind, name)) = declaration {
+            let decorators = collect_attributes(&child, source);
+            let decorators = if matches!(kind, "class" | "struct") {
+                merge_decorators(decorators, collect_modifiers(&child, source))
+            } else {
+                decorators
+            };
+            let idx = push_def_with_decorators(
+                pending,
+                name,
+                kind,
+                &child,
+                signature_until_body(&child, source),
+                parent_index,
+                decorators,
+            );
+            if kind == "enum" {
+                continue;
+            }
+            if let Some(body) = child.child_by_field_name("body") {
+                walk(body, source, pending, Some(idx), module_index);
+            }
+            continue;
+        }
         match child.kind() {
             "namespace_declaration" | "file_scoped_namespace_declaration" => {
                 let name = name_field(&child, source).unwrap_or("<anon>").to_string();
@@ -57,120 +100,6 @@ fn walk(
                     walk(body, source, pending, Some(namespace_index), module_index);
                 } else {
                     walk(child, source, pending, Some(namespace_index), module_index);
-                }
-            }
-            "class_declaration" | "struct_declaration" | "record_declaration" => {
-                let kind = if child.kind() == "struct_declaration" {
-                    "struct"
-                } else {
-                    "class"
-                };
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let signature = signature_until_body(&child, source);
-                let decorators = merge_decorators(
-                    collect_attributes(&child, source),
-                    collect_modifiers(&child, source),
-                );
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    kind,
-                    &child,
-                    signature,
-                    parent_index,
-                    decorators,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
-            "interface_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let signature = signature_until_body(&child, source);
-                let decorators = collect_attributes(&child, source);
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    "interface",
-                    &child,
-                    signature,
-                    parent_index,
-                    decorators,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
-            "enum_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let signature = signature_until_body(&child, source);
-                push_def_with_decorators(
-                    pending,
-                    name,
-                    "enum",
-                    &child,
-                    signature,
-                    parent_index,
-                    collect_attributes(&child, source),
-                );
-            }
-            "method_declaration" | "local_function_statement" => {
-                let kind = method_kind_for(parent_index, pending);
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let signature = signature_until_body(&child, source);
-                let decorators = collect_attributes(&child, source);
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    kind,
-                    &child,
-                    signature,
-                    parent_index,
-                    decorators,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
-            "constructor_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<ctor>").to_string();
-                let signature = signature_until_body(&child, source);
-                let decorators = collect_attributes(&child, source);
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    "method",
-                    &child,
-                    signature,
-                    parent_index,
-                    decorators,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
-                }
-            }
-            // `~Cache()`, `operator +`, `explicit operator Money` and
-            // `this[int]` are members whose bodies hold calls of their own.
-            "destructor_declaration"
-            | "operator_declaration"
-            | "conversion_operator_declaration" => {
-                let Some(name) = special_member_name(&child, source) else {
-                    walk(child, source, pending, parent_index, module_index);
-                    continue;
-                };
-                let kind = method_kind_for(parent_index, pending);
-                let signature = signature_until_body(&child, source);
-                let idx = push_def_with_decorators(
-                    pending,
-                    name,
-                    kind,
-                    &child,
-                    signature,
-                    parent_index,
-                    collect_attributes(&child, source),
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    walk(body, source, pending, Some(idx), module_index);
                 }
             }
             "indexer_declaration" => {
@@ -252,18 +181,13 @@ fn walk(
                 collect_using(&child, source, pending, module_index);
             }
             "invocation_expression" => {
-                if let Some(fn_node) = child.child_by_field_name("function") {
-                    if let Some((name, path, to_type)) = leaf_and_path(&fn_node, source) {
-                        push_call_with_type(
-                            pending,
-                            parent_index.unwrap_or(module_index),
-                            name,
-                            path,
-                            to_type,
-                            line_of(&child),
-                        );
-                    }
-                }
+                push_function_call(
+                    pending,
+                    parent_index.unwrap_or(module_index),
+                    &child,
+                    source,
+                    leaf_and_path,
+                );
                 walk(child, source, pending, parent_index, module_index);
             }
             "object_creation_expression" => {

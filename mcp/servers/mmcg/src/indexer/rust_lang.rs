@@ -168,72 +168,32 @@ impl RustWalker<'_, '_> {
                 }
                 self.bindings = saved_bindings;
             }
-            "struct_item" | "enum_item" if !self.references_only => {
-                let name = name_field(&child, self.source)
-                    .unwrap_or("<anon>")
-                    .to_string();
-                let sig = signature_until_body_or_semi(&child, self.source);
-                let kind = if child.kind() == "struct_item" {
-                    "struct"
+            "struct_item" | "enum_item" | "trait_item" | "impl_item" | "mod_item"
+                if !self.references_only =>
+            {
+                let kind = child.kind().trim_end_matches("_item");
+                let name = if kind == "impl" {
+                    // Methods belong to the impl symbol named after its target type.
+                    impl_target_name(&child, self.source).unwrap_or_else(|| "<impl>".to_string())
                 } else {
-                    "enum"
+                    name_field(&child, self.source)
+                        .unwrap_or("<anon>")
+                        .to_string()
                 };
-                push_def_or_decorated(self.pending, name, kind, &child, sig, parent_index, attrs);
-            }
-            "trait_item" if !self.references_only => {
-                let name = name_field(&child, self.source)
-                    .unwrap_or("<anon>")
-                    .to_string();
                 let sig = signature_until_body_or_semi(&child, self.source);
                 let idx = push_def_or_decorated(
                     self.pending,
                     name,
-                    "trait",
+                    kind,
                     &child,
                     sig,
                     parent_index,
                     attrs,
                 );
-                if let Some(body) = child.child_by_field_name("body") {
-                    self.visit(body, Some(idx), None);
-                }
-            }
-            "impl_item" if !self.references_only => {
-                // The impl block becomes a symbol named after its target type;
-                // methods inside parent to this impl symbol.
-                let target_name =
-                    impl_target_name(&child, self.source).unwrap_or_else(|| "<impl>".to_string());
-                let sig = signature_until_body_or_semi(&child, self.source);
-                let idx = push_def_or_decorated(
-                    self.pending,
-                    target_name,
-                    "impl",
-                    &child,
-                    sig,
-                    parent_index,
-                    attrs,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    self.visit(body, Some(idx), None);
-                }
-            }
-            "mod_item" if !self.references_only => {
-                // `mod foo { ... }` — container symbol.
-                let name = name_field(&child, self.source)
-                    .unwrap_or("<anon>")
-                    .to_string();
-                let sig = signature_until_body_or_semi(&child, self.source);
-                let idx = push_def_or_decorated(
-                    self.pending,
-                    name,
-                    "mod",
-                    &child,
-                    sig,
-                    parent_index,
-                    attrs,
-                );
-                if let Some(body) = child.child_by_field_name("body") {
-                    self.visit(body, Some(idx), None);
+                if matches!(kind, "trait" | "impl" | "mod") {
+                    if let Some(body) = child.child_by_field_name("body") {
+                        self.visit(body, Some(idx), None);
+                    }
                 }
             }
             "const_item" | "static_item" => {

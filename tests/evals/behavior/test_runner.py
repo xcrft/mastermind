@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -132,6 +132,53 @@ def valid_critic_case_definition():
         },
         "expect": {"verdict": "ship it"},
     }
+
+
+@contextmanager
+def critic_run():
+    with tempfile.TemporaryDirectory() as target:
+        root = Path(target)
+        cases = root / "critic.jsonl"
+        cases.write_text(json.dumps(valid_critic_case_definition()) + "\n")
+        subagent = root / "agent.md"
+        subagent.write_text("---\nname: test\ndescription: test\n---\nPrompt.\n")
+        report = root / "report.json"
+        suite = {"subagent": subagent, "cases": cases, "uses_fixture": False}
+        argv = ["runner.py", "--suite", "critic", "--report", str(report)]
+        result = runner.Result(
+            "case", "critic", True, telemetry_complete=True, resolved_models=[RESOLVED_MODEL]
+        )
+        with (
+            patch.object(runner, "SUITES", {"critic": suite}),
+            patch.object(runner.sys, "argv", argv),
+            patch.object(
+                runner.shutil, "which",
+                side_effect=lambda name: runner.sys.executable if name == "claude" else None,
+            ),
+            patch.object(runner, "evaluate_case", return_value=result) as evaluate,
+            patch.object(runner, "git_revision", return_value="revision") as revision,
+            patch.object(runner, "claude_cli_version", return_value="test-cli") as version,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            yield SimpleNamespace(
+                cases=cases, subagent=subagent, report=report, output=output,
+                evaluate=evaluate, revision=revision, version=version,
+            )
+
+
+def write_session_fixture(root: Path) -> Path:
+    fixture = root / "fake-session"
+    baseline_source = fixture / "baseline" / "src" / "session.rs"
+    after_source = fixture / "changes" / "clean-add" / "src" / "session.rs"
+    baseline_source.parent.mkdir(parents=True)
+    after_source.parent.mkdir(parents=True)
+    baseline_source.write_text("fn before() {}\n")
+    after_source.write_text(
+        "pub fn session_count(&self) -> usize {\n"
+        "    self.sessions.read().unwrap().len()\n"
+        "}\n"
+    )
+    return after_source
 
 
 class StructuredOutputTests(unittest.TestCase):
@@ -2175,21 +2222,7 @@ action: passthrough
 
     def test_fixture_content_changes_case_definition_digest(self):
         with tempfile.TemporaryDirectory() as target:
-            fixture_root = Path(target) / "fake-session"
-            baseline = fixture_root / "baseline"
-            after = fixture_root / "changes" / "clean-add"
-            baseline.mkdir(parents=True)
-            after.mkdir(parents=True)
-            baseline_source = baseline / "src" / "session.rs"
-            after_source = after / "src" / "session.rs"
-            baseline_source.parent.mkdir()
-            after_source.parent.mkdir()
-            baseline_source.write_text("fn before() {}\n")
-            after_source.write_text(
-                "pub fn session_count(&self) -> usize {\n"
-                "    self.sessions.read().unwrap().len()\n"
-                "}\n"
-            )
+            after_source = write_session_fixture(Path(target))
             with patch.object(runner, "FIXTURES_DIR", Path(target)):
                 before = runner.case_definition_digest(
                     "researcher", ["r-001-structural-source-cross-check"]
@@ -2203,26 +2236,12 @@ action: passthrough
 
     def test_fixture_mode_changes_case_definition_digest(self):
         with tempfile.TemporaryDirectory() as target:
-            fixture_root = Path(target) / "fake-session"
-            baseline = fixture_root / "baseline"
-            after = fixture_root / "changes" / "clean-add"
-            baseline.mkdir(parents=True)
-            after.mkdir(parents=True)
-            baseline_source = baseline / "src" / "session.rs"
-            changed_file = after / "src" / "session.rs"
-            baseline_source.parent.mkdir()
-            changed_file.parent.mkdir()
-            baseline_source.write_text("fn before() {}\n")
-            changed_file.write_text(
-                "pub fn session_count(&self) -> usize {\n"
-                "    self.sessions.read().unwrap().len()\n"
-                "}\n"
-            )
+            after_source = write_session_fixture(Path(target))
             with patch.object(runner, "FIXTURES_DIR", Path(target)):
                 before = runner.case_definition_digest(
                     "researcher", ["r-001-structural-source-cross-check"]
                 )
-                os.chmod(changed_file, changed_file.stat().st_mode ^ 0o100)
+                os.chmod(after_source, after_source.stat().st_mode ^ 0o100)
                 changed = runner.case_definition_digest(
                     "researcher", ["r-001-structural-source-cross-check"]
                 )
@@ -2452,60 +2471,15 @@ action: passthrough
                     )
 
     def test_main_fails_report_when_case_definition_changes_during_run(self):
-        with tempfile.TemporaryDirectory() as target:
-            root = Path(target)
-            cases = root / "critic.jsonl"
-            case_definition = valid_critic_case_definition()
-            cases.write_text(json.dumps(case_definition) + "\n")
-            subagent = root / "agent.md"
-            subagent.write_text("---\nname: test\ndescription: test\n---\nPrompt.\n")
-            report_path = root / "report.json"
-            suites = {
-                "critic": {
-                    "subagent": subagent,
-                    "cases": cases,
-                    "uses_fixture": False,
-                }
-            }
-
+        with critic_run() as run:
             def evaluate(*_args, **_kwargs):
-                changed_definition = {**case_definition, "changed": True}
-                cases.write_text(
-                    json.dumps(changed_definition) + "\n"
-                )
-                return runner.Result(
-                    "case",
-                    "critic",
-                    True,
-                    telemetry_complete=True,
-                    resolved_models=[RESOLVED_MODEL],
-                )
+                changed = {**valid_critic_case_definition(), "changed": True}
+                run.cases.write_text(json.dumps(changed) + "\n")
+                return run.evaluate.return_value
 
-            argv = [
-                "runner.py",
-                "--suite",
-                "critic",
-                "--report",
-                str(report_path),
-            ]
-            output = io.StringIO()
-            with (
-                patch.object(runner, "SUITES", suites),
-                patch.object(runner.sys, "argv", argv),
-                patch.object(
-                    runner.shutil,
-                    "which",
-                    side_effect=lambda name: (
-                        runner.sys.executable if name == "claude" else None
-                    ),
-                ),
-                patch.object(runner, "evaluate_case", side_effect=evaluate),
-                patch.object(runner, "git_revision", return_value="revision"),
-                patch.object(runner, "claude_cli_version", return_value="test-cli"),
-                redirect_stdout(output),
-            ):
-                status = runner.main()
-            report = json.loads(report_path.read_text())
+            run.evaluate.side_effect = evaluate
+            status = runner.main()
+            report = json.loads(run.report.read_text())
 
         self.assertEqual(status, 1)
         self.assertFalse(report["cases"][0]["passed"])
@@ -2518,7 +2492,7 @@ action: passthrough
             "test suite 'critic' changed definition during evaluation",
             runner.report_comparison_issues(report, "test"),
         )
-        self.assertIn("definition changed", output.getvalue())
+        self.assertIn("definition changed", run.output.getvalue())
 
     def test_frozen_evaluation_target_isolated_from_later_source_changes(self):
         case = {"id": "case"}
@@ -2552,54 +2526,16 @@ action: passthrough
         self.assertEqual(frozen_digest, unchanged_frozen_digest)
 
     def test_main_fails_report_when_evaluation_target_changes_during_run(self):
-        with tempfile.TemporaryDirectory() as target:
-            root = Path(target)
-            cases = root / "critic.jsonl"
-            cases.write_text(json.dumps(valid_critic_case_definition()) + "\n")
-            subagent = root / "agent.md"
-            subagent.write_text("---\nname: test\ndescription: test\n---\nPrompt.\n")
-            report_path = root / "report.json"
-            suites = {
-                "critic": {
-                    "subagent": subagent,
-                    "cases": cases,
-                    "uses_fixture": False,
-                }
-            }
-
+        with critic_run() as run:
             def evaluate(*_args, **_kwargs):
-                subagent.write_text(
+                run.subagent.write_text(
                     "---\nname: test\ndescription: test\n---\nChanged prompt.\n"
                 )
-                return runner.Result(
-                    "case",
-                    "critic",
-                    True,
-                    telemetry_complete=True,
-                    resolved_models=[RESOLVED_MODEL],
-                )
+                return run.evaluate.return_value
 
-            argv = [
-                "runner.py",
-                "--suite",
-                "critic",
-                "--report",
-                str(report_path),
-            ]
-            output = io.StringIO()
-            with (
-                patch.object(runner, "SUITES", suites),
-                patch.object(runner.sys, "argv", argv),
-                patch.object(
-                    runner.shutil, "which", return_value=runner.sys.executable
-                ),
-                patch.object(runner, "evaluate_case", side_effect=evaluate),
-                patch.object(runner, "git_revision", return_value="revision"),
-                patch.object(runner, "claude_cli_version", return_value="test-cli"),
-                redirect_stdout(output),
-            ):
-                status = runner.main()
-            report = json.loads(report_path.read_text())
+            run.evaluate.side_effect = evaluate
+            status = runner.main()
+            report = json.loads(run.report.read_text())
 
         self.assertEqual(status, 1)
         self.assertFalse(report["cases"][0]["passed"])
@@ -2614,62 +2550,22 @@ action: passthrough
             "test suite 'critic' changed target during evaluation",
             runner.report_comparison_issues(report, "test"),
         )
-        self.assertIn("agent or skill changed", output.getvalue())
+        self.assertIn("agent or skill changed", run.output.getvalue())
 
     def test_main_fails_report_when_claude_runtime_changes_during_run(self):
-        with tempfile.TemporaryDirectory() as target:
-            root = Path(target)
-            cases = root / "critic.jsonl"
-            cases.write_text(json.dumps(valid_critic_case_definition()) + "\n")
-            subagent = root / "agent.md"
-            subagent.write_text("---\nname: test\ndescription: test\n---\nPrompt.\n")
-            report_path = root / "report.json"
-            suites = {
-                "critic": {
-                    "subagent": subagent,
-                    "cases": cases,
-                    "uses_fixture": False,
-                }
-            }
+        with critic_run() as run:
             invoked_with = []
 
             def evaluate(*_args, **kwargs):
                 invoked_with.append(
                     (kwargs["claude_binary"], kwargs["claude_version"])
                 )
-                return runner.Result(
-                    "case",
-                    "critic",
-                    True,
-                    telemetry_complete=True,
-                    resolved_models=[RESOLVED_MODEL],
-                )
+                return run.evaluate.return_value
 
-            argv = [
-                "runner.py",
-                "--suite",
-                "critic",
-                "--report",
-                str(report_path),
-            ]
-            output = io.StringIO()
-            with (
-                patch.object(runner, "SUITES", suites),
-                patch.object(runner.sys, "argv", argv),
-                patch.object(
-                    runner.shutil, "which", return_value=runner.sys.executable
-                ),
-                patch.object(runner, "evaluate_case", side_effect=evaluate),
-                patch.object(runner, "git_revision", return_value="revision"),
-                patch.object(
-                    runner,
-                    "claude_cli_version",
-                    side_effect=["test-cli-before", "test-cli-after"],
-                ),
-                redirect_stdout(output),
-            ):
-                status = runner.main()
-            report = json.loads(report_path.read_text())
+            run.evaluate.side_effect = evaluate
+            run.version.side_effect = ["test-cli-before", "test-cli-after"]
+            status = runner.main()
+            report = json.loads(run.report.read_text())
 
         self.assertEqual(status, 1)
         self.assertEqual(
@@ -2685,62 +2581,13 @@ action: passthrough
             "test report changed Claude CLI during evaluation",
             runner.report_comparison_issues(report, "test"),
         )
-        self.assertIn("Claude CLI changed", output.getvalue())
+        self.assertIn("Claude CLI changed", run.output.getvalue())
 
     def test_main_fails_report_when_repository_head_changes_during_run(self):
-        with tempfile.TemporaryDirectory() as target:
-            root = Path(target)
-            cases = root / "critic.jsonl"
-            cases.write_text(json.dumps(valid_critic_case_definition()) + "\n")
-            subagent = root / "agent.md"
-            subagent.write_text(
-                "---\nname: test\ndescription: test\n---\nPrompt.\n"
-            )
-            report_path = root / "report.json"
-            suites = {
-                "critic": {
-                    "subagent": subagent,
-                    "cases": cases,
-                    "uses_fixture": False,
-                }
-            }
-            argv = [
-                "runner.py",
-                "--suite",
-                "critic",
-                "--report",
-                str(report_path),
-            ]
-            output = io.StringIO()
-            with (
-                patch.object(runner, "SUITES", suites),
-                patch.object(runner.sys, "argv", argv),
-                patch.object(
-                    runner.shutil, "which", return_value=runner.sys.executable
-                ),
-                patch.object(
-                    runner,
-                    "evaluate_case",
-                    return_value=runner.Result(
-                        "case",
-                        "critic",
-                        True,
-                        telemetry_complete=True,
-                        resolved_models=[RESOLVED_MODEL],
-                    ),
-                ),
-                patch.object(
-                    runner,
-                    "git_revision",
-                    side_effect=["1" * 40, "2" * 40],
-                ),
-                patch.object(
-                    runner, "claude_cli_version", return_value="test-cli"
-                ),
-                redirect_stdout(output),
-            ):
-                status = runner.main()
-            report = json.loads(report_path.read_text())
+        with critic_run() as run:
+            run.revision.side_effect = ["1" * 40, "2" * 40]
+            status = runner.main()
+            report = json.loads(run.report.read_text())
 
         self.assertEqual(status, 1)
         self.assertEqual(report["git_revision"], "1" * 40)
@@ -2749,7 +2596,7 @@ action: passthrough
             "repository HEAD changed during evaluation",
             report["cases"][0]["reasons"],
         )
-        self.assertIn("repository HEAD changed", output.getvalue())
+        self.assertIn("repository HEAD changed", run.output.getvalue())
 
     def test_unknown_case_filter_is_a_nonzero_cli_error(self):
         argv = [

@@ -1548,8 +1548,8 @@ fn detect_phase(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::run as git;
     use std::fs;
-    use std::process::Command;
 
     fn controller_state(spec: &Path, status: &str) -> crate::task_record::RunState {
         let root = spec
@@ -1585,19 +1585,6 @@ mod tests {
             profile_refresh: None,
             snapshot_max_total_bytes: None,
         }
-    }
-
-    fn init_git_repository(root: &Path) {
-        let output = Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git init failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 
     #[test]
@@ -2476,7 +2463,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(root.join(".mastermind")).unwrap();
-        init_git_repository(&root);
+        git(&root, &["init", "-q"]);
         fs::write(root.join("lib.rs"), "pub fn current() {}\n").unwrap();
         let db = root.join(".mastermind/mmcg.db");
         let mut store = crate::store::Store::open(&db).unwrap();
@@ -2513,7 +2500,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(root.join(".mastermind")).unwrap();
-        init_git_repository(&root);
+        git(&root, &["init", "-q"]);
         fs::write(root.join("lib.rs"), "pub fn current() {}\n").unwrap();
         fs::write(root.join("CONTEXT.md"), "# Current decision\nInitial.\n").unwrap();
         let db = root.join(".mastermind/mmcg.db");
@@ -2568,7 +2555,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir_all(root.join("src")).unwrap();
-        init_git_repository(&root);
+        git(&root, &["init", "-q"]);
         for index in 0..=STATUS_STALE_FILE_LIMIT {
             fs::write(
                 root.join(format!("src/file{index:02}.rs")),

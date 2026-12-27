@@ -8,5 +8,5 @@ import { registrationNode, resolveBinary, runBinary } from "./resolve.js";
 runBinary(resolveBinary(), process.argv.slice(2), {
   ...process.env,
   MASTERMIND_LAUNCHER_JS: fileURLToPath(new URL("./mastermind.js", import.meta.url)),
-  MASTERMIND_NODE: registrationNode(process.execPath, process.argv0),
+  MASTERMIND_NODE: registrationNode(),
 });

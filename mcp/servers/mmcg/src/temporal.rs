@@ -1674,9 +1674,9 @@ fn diagnostic(code: impl Into<String>, message: impl Into<String>) -> TemporalDi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::tests::{run as git, write};
     use crate::indexer::Indexer;
     use std::fs;
-    use std::process::Command;
 
     fn set_delta(base: BTreeSet<String>, head: BTreeSet<String>) -> (Vec<String>, Vec<String>) {
         (
@@ -1922,27 +1922,6 @@ mod tests {
             ),
             Some(true)
         );
-    }
-
-    fn git(root: &Path, args: &[&str]) {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    fn write(root: &Path, path: &str, body: &str) {
-        let target = root.join(path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(target, body).unwrap();
     }
 
     #[test]

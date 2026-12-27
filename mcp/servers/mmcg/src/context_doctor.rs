@@ -6,6 +6,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use crate::doctor;
 use crate::document_sections::prose_lines;
 use crate::project_claims::{valid_statement_length, STATEMENT_MAX_CHARS};
 use crate::terminal::escape as escape_terminal;
@@ -66,26 +67,22 @@ pub struct Summary {
     pub fail: u32,
 }
 
+fn doctor_status(status: Status) -> doctor::Status {
+    match status {
+        Status::Ok => doctor::Status::Ok,
+        Status::Warn => doctor::Status::Warn,
+        Status::Fail => doctor::Status::Fail,
+    }
+}
+
 impl Report {
     pub fn from_checks(root: &Path, checks: Vec<Check>) -> Self {
-        let summary = Summary {
-            ok: checks
-                .iter()
-                .filter(|check| check.status == Status::Ok)
-                .count() as u32,
-            warn: checks
-                .iter()
-                .filter(|check| check.status == Status::Warn)
-                .count() as u32,
-            fail: checks
-                .iter()
-                .filter(|check| check.status == Status::Fail)
-                .count() as u32,
-        };
+        let doctor::Summary { ok, warn, fail } =
+            doctor::count_statuses(checks.iter().map(|check| doctor_status(check.status)));
         Self {
             root: root.display().to_string(),
             checks,
-            summary,
+            summary: Summary { ok, warn, fail },
         }
     }
 
@@ -95,32 +92,16 @@ impl Report {
             "mastermind context doctor — checking project memory at {}\n\n",
             escape_terminal(&self.root)
         ));
-        let name_width = self
-            .checks
-            .iter()
-            .map(|check| check.name.chars().count())
-            .max()
-            .unwrap_or(20);
-        for check in &self.checks {
-            let marker = match check.status {
-                Status::Ok => "✅",
-                Status::Warn => "⚠️ ",
-                Status::Fail => "❌",
-            };
-            out.push_str(&format!(
-                "  {marker} {name:<width$}  {message}\n",
-                name = check.name,
-                width = name_width,
-                message = escape_terminal(&check.message),
-            ));
-            if let Some(hint) = &check.hint {
-                out.push_str(&format!("       → {}\n", escape_terminal(hint)));
-            }
-        }
-        out.push_str(&format!(
-            "\n{} ok, {} warn, {} fail\n",
-            self.summary.ok, self.summary.warn, self.summary.fail
-        ));
+        let checks = self.checks.iter().map(|check| {
+            (
+                check.name,
+                doctor_status(check.status),
+                check.message.as_str(),
+                check.hint.as_deref(),
+            )
+        });
+        let Summary { ok, warn, fail } = self.summary;
+        doctor::render_checks(&mut out, checks, &doctor::Summary { ok, warn, fail }, false);
         if self.summary.fail > 0 || self.summary.warn > 0 {
             out.push_str("\nCommon fixes:\n");
             out.push_str("  Missing file       run `mastermind init` to scaffold CONTEXT.md\n");

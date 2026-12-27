@@ -974,7 +974,14 @@ fn a_new_native_request_revokes_old_approval_before_probe_and_on_protocol_failur
             probe["semantic_review_sha256"].is_null(),
             "{mode}: approval still present during native probe"
         );
-        assert_eq!(fixture.value(NATIVE_RECEIPT)["status"], "failed", "{mode}");
+        let receipt = fixture.value(NATIVE_RECEIPT);
+        assert_eq!(receipt["status"], "failed", "{mode}");
+        if mode == "missing_structured_output" {
+            assert_eq!(
+                receipt["reason"], "invocation_native_structured_output_invalid",
+                "{mode}"
+            );
+        }
         assert_eq!(
             fs::read(fixture.root.join(REVIEW)).unwrap(),
             prior_record,
@@ -1030,8 +1037,9 @@ fn native_judgments_and_history_decisions_remain_separate_without_completing_the
             fixture.state()["semantic_review_sha256"],
             assessment["review_revision"]
         );
-        assert_eq!(fixture.status().1["status"], semantic);
-        assert_eq!(fixture.status().1["history_status"], history);
+        let (_, status) = fixture.status();
+        assert_eq!(status["status"], semantic, "{mode}");
+        assert_eq!(status["history_status"], history, "{mode}");
         assert_eq!(fixture.state()["status"], "history_review_required");
         assert_eq!(fs::read(fixture.root.join(HISTORY)).unwrap(), markdown);
     }
@@ -1192,8 +1200,9 @@ fn auto_review_runs_once_after_held_and_never_turns_negative_review_into_another
     assert_eq!(fixture.calls("executor"), 1);
     assert_eq!(fixture.calls("reviewer"), 1);
     assert_eq!(fixture.state()["status"], "learned");
-    assert_eq!(fixture.status().1["status"], "accepted");
-    assert_eq!(fixture.status().1["history_status"], "resolved");
+    let (_, status) = fixture.status();
+    assert_eq!(status["status"], "accepted");
+    assert_eq!(status["history_status"], "resolved");
     assert_eq!(
         fixture.value(NATIVE_RECEIPT)["invocation"]["options"]["max_turns"],
         4
@@ -1881,18 +1890,6 @@ fn a_reviewer_older_than_the_structured_output_floor_fails_the_probe_before_any_
     assert_eq!(fixture.calls("reviewer"), 0);
 }
 
-#[test]
-fn a_result_without_structured_output_is_a_distinct_receipt_reason() {
-    let fixture = Fixture::held();
-    fixture.mode("missing_structured_output");
-    let output = fixture.native_review(&["--timeout", "20"]);
-    assert!(!output.status.success(), "{output:?}");
-    assert_eq!(
-        fixture.value(NATIVE_RECEIPT)["reason"],
-        "invocation_native_structured_output_invalid"
-    );
-}
-
 impl Fixture {
     fn reviewer_max_turns(&self, call: u32) -> String {
         let argv = fs::read_to_string(self.harness.join(format!("reviewer-argv-{call}"))).unwrap();
@@ -1925,38 +1922,56 @@ impl Fixture {
     }
 }
 
-#[test]
-fn the_reviewer_gets_thirty_turns_unless_a_flag_says_otherwise() {
-    let fixture = Fixture::held();
-    assert_success(&fixture.native_review(&["--timeout", "20"]));
-    assert_eq!(fixture.reviewer_max_turns(1), "30");
-    assert_success(&fixture.native_review(&["--timeout", "20", "--max-turns", "12"]));
-    assert_eq!(fixture.reviewer_max_turns(2), "12");
-}
-
-#[test]
-fn the_project_setting_is_the_review_task_run_default_and_a_flag_wins() {
-    let fixture = Fixture::new();
-    fixture.init_and_commit_with(&["--review-max-turns", "25"]);
-    let fixture = fixture.hold();
-    assert_success(&fixture.native_review(&["--timeout", "20"]));
-    assert_eq!(fixture.reviewer_max_turns(1), "25");
-    assert_success(&fixture.native_review(&["--timeout", "20", "--max-turns", "12"]));
-    assert_eq!(fixture.reviewer_max_turns(2), "12");
-}
-
-#[test]
-fn the_project_setting_is_the_auto_review_default_and_a_flag_wins() {
-    for (flag, expected) in [(None, "25"), (Some("12"), "12")] {
+fn check_review_limits(
+    turns_flag: &str,
+    timeout_flag: &str,
+    run: impl Fn(Fixture, &[&str]) -> (Fixture, Output),
+) {
+    for (case, project, flags, turns, timeout) in [
+        ("defaults", false, &[][..], "30", 600),
+        (
+            "flags without project settings",
+            false,
+            &[turns_flag, "12", timeout_flag, "20"],
+            "12",
+            20,
+        ),
+        ("project", true, &[], "25", 45),
+        ("turns override", true, &[turns_flag, "12"], "12", 45),
+        ("timeout override", true, &[timeout_flag, "20"], "25", 20),
+    ] {
         let fixture = Fixture::new();
-        fixture.init_and_commit_with(&["--review-max-turns", "25"]);
-        let mut args = vec!["run-task", SPEC, "--exec", "--auto-review"];
-        if let Some(turns) = flag {
-            args.extend(["--review-max-turns", turns]);
+        if project {
+            fixture.init_and_commit_with(&["--review-max-turns", "25", "--review-timeout", "45"]);
         }
-        assert_success(&fixture.run(&args));
-        assert_eq!(fixture.reviewer_max_turns(1), expected);
+        let (fixture, output) = run(fixture, flags);
+        assert!(output.status.success(), "{case}: {output:?}");
+        assert_eq!(fixture.reviewer_max_turns(1), turns, "{case}");
+        assert_eq!(fixture.review_wall_timeout(), timeout, "{case}");
     }
+}
+
+#[test]
+fn review_task_run_limit_precedence() {
+    check_review_limits("--max-turns", "--timeout", |fixture, flags| {
+        let fixture = fixture.hold();
+        let output = fixture.native_review(flags);
+        (fixture, output)
+    });
+}
+
+#[test]
+fn auto_review_limit_precedence() {
+    check_review_limits(
+        "--review-max-turns",
+        "--review-timeout",
+        |fixture, flags| {
+            let mut args = vec!["run-task", SPEC, "--exec", "--auto-review"];
+            args.extend_from_slice(flags);
+            let output = fixture.run(&args);
+            (fixture, output)
+        },
+    );
 }
 
 #[test]
@@ -2023,38 +2038,6 @@ fn init_rejects_native_limits_outside_their_ranges() {
 }
 
 #[test]
-fn the_project_setting_is_the_review_task_run_timeout_and_a_flag_wins() {
-    let fixture = Fixture::new();
-    fixture.init_and_commit_with(&["--review-timeout", "45"]);
-    let fixture = fixture.hold();
-    assert_success(&fixture.native_review(&[]));
-    assert_eq!(fixture.review_wall_timeout(), 45);
-    assert_success(&fixture.native_review(&["--timeout", "20"]));
-    assert_eq!(fixture.review_wall_timeout(), 20);
-}
-
-#[test]
-fn the_project_setting_is_the_auto_review_timeout_and_a_flag_wins() {
-    for (flag, expected) in [(None, 45), (Some("20"), 20)] {
-        let fixture = Fixture::new();
-        fixture.init_and_commit_with(&["--review-timeout", "45"]);
-        let mut args = vec!["run-task", SPEC, "--exec", "--auto-review"];
-        if let Some(seconds) = flag {
-            args.extend(["--review-timeout", seconds]);
-        }
-        assert_success(&fixture.run(&args));
-        assert_eq!(fixture.review_wall_timeout(), expected);
-    }
-}
-
-#[test]
-fn the_reviewer_timeout_is_600_seconds_without_a_flag_or_project_setting() {
-    let fixture = Fixture::held();
-    assert_success(&fixture.native_review(&[]));
-    assert_eq!(fixture.review_wall_timeout(), 600);
-}
-
-#[test]
 fn a_reviewer_that_stops_early_records_why_in_the_receipt() {
     let fixture = Fixture::held();
     for (mode, reason) in [
@@ -2071,11 +2054,4 @@ fn a_reviewer_that_stops_early_records_why_in_the_receipt() {
         assert!(!output.status.success(), "{mode}: {output:?}");
         assert_eq!(fixture.value(NATIVE_RECEIPT)["reason"], reason, "{mode}");
     }
-}
-
-#[test]
-fn auto_review_gives_the_reviewer_thirty_turns_without_a_flag_or_setting() {
-    let fixture = Fixture::new();
-    assert_success(&fixture.run(&["run-task", SPEC, "--exec", "--auto-review"]));
-    assert_eq!(fixture.reviewer_max_turns(1), "30");
 }

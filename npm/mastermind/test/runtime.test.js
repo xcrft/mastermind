@@ -9,7 +9,7 @@ import { pathToFileURL, fileURLToPath } from "node:url";
 const RUNTIME = pathToFileURL(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../bin/runtime.js")).href;
 const NONCE = "1".repeat(32);
 
-async function run(t, program, cached = false, helper = "", cancelOnReady = false) {
+async function run(t, program, cached = false, helper = "", onReady = null) {
   const directory = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "mastermind-runtime-protocol-")));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const cachedBinary = path.join(directory, ".mastermind", "runtimes", "v1", "f".repeat(64), process.platform === "win32" ? "mmcg.exe" : "mmcg");
@@ -28,18 +28,23 @@ let input=''; process.stdin.on('data', x => input+=x); process.stdin.on('end', (
     : `await runAttempt(process.execPath, [${JSON.stringify(script)}], process.env, '${NONCE}')`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", `
 import {runAttempt,runCached} from ${JSON.stringify(RUNTIME)};
-process.stdin.once('data',()=>process.emit('SIGTERM'));
+import fs from "node:fs";
+import { mock } from "node:test";
+const onReady = ${JSON.stringify(onReady)};
+if (onReady) {
+  if (onReady === "timeout") mock.timers.enable({ apis: ["setTimeout"] });
+  const watcher = fs.watch(".", () => {
+    if (!fs.existsSync("ready")) return;
+    watcher.close();
+    if (onReady === "timeout") mock.timers.tick(15_000);
+    else process.emit("SIGTERM");
+  });
+  watcher.unref();
+}
 try {const result = ${invocation}; console.log('RESULT:'+JSON.stringify(result));}
 catch (error) {console.log('FAIL:'+error.message); process.exitCode=1;}
-`], { cwd: directory, env:{...process.env,HOME:directory,USERPROFILE:directory,FIXTURE_CACHED:cachedBinary}, stdio: ["pipe", "pipe", "pipe"] });
-  if (!cancelOnReady) child.stdin.end();
+`], { cwd: directory, env:{...process.env,HOME:directory,USERPROFILE:directory,FIXTURE_CACHED:cachedBinary}, stdio: ["ignore", "pipe", "pipe"] });
   t.after(() => child.kill("SIGKILL"));
-  if (cancelOnReady) {
-    const watcher = fs.watch(directory, () => {
-      if (fs.existsSync(path.join(directory, "ready"))) { watcher.close(); child.stdin.end("cancel"); }
-    });
-    t.after(() => watcher.close());
-  }
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (value) => { stdout += value; });
@@ -135,15 +140,19 @@ const waitingHelper = `
 const fs=require('node:fs');
 process.stdin.resume();
 process.on('SIGTERM', () => process.exit(0));
-fs.writeFileSync('ready',String(process.pid));
+fs.writeFileSync('pid',String(process.pid));
+fs.renameSync('pid','ready');
 setInterval(()=>{},1000);`;
 
-for (const cancel of [true, false]) {
-  test(cancel ? "cancelling preparation stops its helper before command execution" : "preparation timeout stops its helper before command execution",
+for (const [action, label, error] of [
+  ["cancel", "cancelling preparation", /cancelled/],
+  ["timeout", "preparation timeout", /timed out/],
+]) {
+  test(`${label} stops its helper before command execution`,
     { timeout: 20_000 }, async (t) => {
-      const output = await run(t, `require('node:fs').writeFileSync('effect','wrong');`, true, waitingHelper, cancel);
-      assert.equal(output.code, 1);
-      assert.match(output.stdout, cancel ? /cancelled/ : /timed out/);
+      const output = await run(t, `require('node:fs').writeFileSync('effect','wrong');`, true, waitingHelper, action);
+      assert.equal(output.code, 1, output.stderr);
+      assert.match(output.stdout, error);
       assert.equal(fs.existsSync(path.join(output.directory, "effect")), false);
       const pid = Number(fs.readFileSync(path.join(output.directory, "ready"), "utf8"));
       assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });

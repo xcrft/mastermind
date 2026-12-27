@@ -423,120 +423,77 @@ class InlineVerifierSchemaTests(unittest.TestCase):
                 value["manifest"]["snapshot_drift"] = [finding]
                 self.assert_rejected(value)
 
-    def test_executor_unresolved_findings_validate_claim_identity_and_counts(self):
-        for claim_index, matches in ((None, None), (0, 0), (255, 2)):
-            value = self.envelope()
-            finding = {"kind": "executor_claim_unresolved", "claim_index": claim_index,
-                       "reason": "claim_checks_mismatch", "matches": matches}
-            value["manifest"]["verdict"] = "broken"
-            value["manifest"]["discrepancies"] = [finding]
-            result, _, _ = self.run_verifier(value=self.reseal(value))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            for field in ("claim_index", "matches"):
-                for invalid in (True, -1, 2.5, 2 ** 64, "2"):
+    def assert_finding_schema(self, finding, invalid_fields):
+        value = self.envelope()
+        value["manifest"]["verdict"] = "broken"
+        value["manifest"]["discrepancies"] = [finding]
+        result, _, _ = self.run_verifier(value=self.reseal(value))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        for field, invalid_values in invalid_fields.items():
+            for invalid in invalid_values:
+                with self.subTest(kind=finding["kind"], field=field, invalid=invalid):
                     broken = copy.deepcopy(value)
                     broken["manifest"]["discrepancies"][0][field] = invalid
                     self.assert_rejected(broken)
-            for field in finding:
+        for field in finding:
+            with self.subTest(kind=finding["kind"], missing=field):
                 broken = copy.deepcopy(value)
                 del broken["manifest"]["discrepancies"][0][field]
                 self.assert_rejected(broken)
+        with self.subTest(kind=finding["kind"], extra=True):
             broken = copy.deepcopy(value)
             broken["manifest"]["discrepancies"][0]["extra"] = True
             self.assert_rejected(broken)
-            value["manifest"]["snapshot_drift"] = [finding]
-            self.assert_rejected(value)
+        with self.subTest(kind=finding["kind"], scope="snapshot_drift"):
+            broken = copy.deepcopy(value)
+            broken["manifest"]["snapshot_drift"] = [finding]
+            self.assert_rejected(broken)
+        return value
+
+    def test_executor_unresolved_findings_validate_claim_identity_and_counts(self):
+        invalid_counts = (True, -1, 2.5, 2 ** 64, "2")
+        for claim_index, matches in ((None, None), (0, 0), (255, 2)):
+            with self.subTest(claim_index=claim_index, matches=matches):
+                self.assert_finding_schema(
+                    {"kind": "executor_claim_unresolved", "claim_index": claim_index,
+                     "reason": "claim_checks_mismatch", "matches": matches},
+                    {"claim_index": invalid_counts, "matches": invalid_counts},
+                )
 
     def test_executor_not_added_finding_preserves_nullable_safe_file_scope(self):
         for file in (None, "src/service.py"):
-            value = self.envelope()
-            finding = {"kind": "claimed_symbol_not_added", "symbol": "B.run", "file": file}
-            value["manifest"]["verdict"] = "broken"
-            value["manifest"]["discrepancies"] = [finding]
-            result, _, _ = self.run_verifier(value=self.reseal(value))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            for invalid in (True, "../service.py", "/service.py", r"src\service.py"):
-                broken = copy.deepcopy(value)
-                broken["manifest"]["discrepancies"][0]["file"] = invalid
-                self.assert_rejected(broken)
-            for field in finding:
-                broken = copy.deepcopy(value)
-                del broken["manifest"]["discrepancies"][0][field]
-                self.assert_rejected(broken)
-            value["manifest"]["snapshot_drift"] = [finding]
-            self.assert_rejected(value)
+            with self.subTest(file=file):
+                self.assert_finding_schema(
+                    {"kind": "claimed_symbol_not_added", "symbol": "B.run", "file": file},
+                    {"file": (True, "../service.py", "/service.py", r"src\service.py")},
+                )
 
     def test_executor_report_rejection_preserves_strict_finding_shape(self):
-        value = self.envelope()
-        finding = {"kind": "executor_report_rejected", "reason": "task_mismatch"}
-        value["manifest"]["verdict"] = "broken"
-        value["manifest"]["discrepancies"] = [finding]
-        result, _, _ = self.run_verifier(value=self.reseal(value))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for invalid in (None, True, 3, "", [], {}):
-            broken = copy.deepcopy(value)
-            broken["manifest"]["discrepancies"][0]["reason"] = invalid
-            self.assert_rejected(broken)
-        for field in finding:
-            broken = copy.deepcopy(value)
-            del broken["manifest"]["discrepancies"][0][field]
-            self.assert_rejected(broken)
-        broken = copy.deepcopy(value)
-        broken["manifest"]["discrepancies"][0]["extra"] = True
-        self.assert_rejected(broken)
-        value["manifest"]["snapshot_drift"] = [finding]
-        self.assert_rejected(value)
+        self.assert_finding_schema(
+            {"kind": "executor_report_rejected", "reason": "task_mismatch"},
+            {"reason": (None, True, 3, "", [], {})},
+        )
 
     def test_verification_requirement_finding_validates_command_and_reason(self):
-        value = self.envelope()
-        finding = {"kind": "verification_requirement_unmet", "cmd": "echo checked && echo ready",
-                   "reason": "missing_result"}
-        value["manifest"]["verdict"] = "broken"
-        value["manifest"]["discrepancies"] = [finding]
-        result, _, _ = self.run_verifier(value=self.reseal(value))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for field in ("cmd", "reason"):
-            for invalid in (None, True, 3, "", [], {}):
-                broken = copy.deepcopy(value)
-                broken["manifest"]["discrepancies"][0][field] = invalid
-                self.assert_rejected(broken)
-        for field in finding:
-            broken = copy.deepcopy(value)
-            del broken["manifest"]["discrepancies"][0][field]
-            self.assert_rejected(broken)
-        broken = copy.deepcopy(value)
-        broken["manifest"]["discrepancies"][0]["extra"] = True
-        self.assert_rejected(broken)
-        value["manifest"]["snapshot_drift"] = [finding]
-        self.assert_rejected(value)
+        invalid_text = (None, True, 3, "", [], {})
+        self.assert_finding_schema(
+            {"kind": "verification_requirement_unmet", "cmd": "echo checked && echo ready",
+             "reason": "missing_result"},
+            {"cmd": invalid_text, "reason": invalid_text},
+        )
 
     def test_declared_file_failure_preserves_raw_diagnostic_scope_and_shape(self):
+        invalid_text = (True, 3, "", [], {})
         for file in (None, "../guide.md", "/guide.md", r"docs\guide.md", "guide\n.md"):
-            value = self.envelope()
-            finding = {"kind": "declared_file_unavailable", "file": file,
-                       "reason": "target_path_invalid"}
-            value["manifest"]["verdict"] = "broken"
-            value["manifest"]["discrepancies"] = [finding]
-            result, _, _ = self.run_verifier(value=self.reseal(value))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            for field in ("file", "reason"):
-                invalid_values = (True, 3, "", [], {}) + ((None,) if field == "reason" else ())
-                for invalid in invalid_values:
-                    broken = copy.deepcopy(value)
-                    broken["manifest"]["discrepancies"][0][field] = invalid
-                    self.assert_rejected(broken)
-            for field in finding:
-                broken = copy.deepcopy(value)
-                del broken["manifest"]["discrepancies"][0][field]
-                self.assert_rejected(broken)
-            broken = copy.deepcopy(value)
-            broken["manifest"]["discrepancies"][0]["extra"] = True
-            self.assert_rejected(broken)
-            broken = copy.deepcopy(value)
-            broken["manifest"]["declared_files"] = ["../guide.md"]
-            self.assert_rejected(broken)
-            value["manifest"]["snapshot_drift"] = [finding]
-            self.assert_rejected(value)
+            with self.subTest(file=file):
+                value = self.assert_finding_schema(
+                    {"kind": "declared_file_unavailable", "file": file,
+                     "reason": "target_path_invalid"},
+                    {"file": invalid_text, "reason": (None, *invalid_text)},
+                )
+                value["manifest"]["declared_files"] = ["../guide.md"]
+                self.assert_rejected(value)
 
     def test_every_nested_family_rejects_added_deleted_and_wrong_type(self):
         family_paths = [

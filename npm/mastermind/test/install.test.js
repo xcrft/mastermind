@@ -141,22 +141,25 @@ test("document graph helper and reference ship to both clients and participate i
   }
 });
 
-test("invalid ownership manifest fails before replacing installed files", () => {
-  const f = fixture();
-  try {
-    copyAll({ home: f.home, share: f.share, client: "claude", version: "1.0.0", profile: "full" });
-    const claude = path.join(f.home, ".claude");
-    fs.writeFileSync(path.join(claude, ".mastermind-workflow.json"), "not json\n");
+for (const [label, change, error] of [
+  ["invalid ownership manifest", () => "not json\n", /invalid workflow manifest/],
+  ["newer manifest schema", (manifest) => JSON.stringify({ ...manifest, schema_version: 3 }), /unsupported workflow manifest/],
+]) {
+  test(`${label} fails before replacing installed files`, (t) => {
+    const f = fixture();
+    t.after(f.cleanup);
+    const options = { home: f.home, share: f.share, client: "claude" };
+    copyAll({ ...options, version: "1.0.0", profile: "full" });
+    const manifest = manifestPath(f, "claude");
+    const content = change(JSON.parse(fs.readFileSync(manifest, "utf8")));
+    fs.writeFileSync(manifest, content);
     fs.writeFileSync(path.join(f.share, "agents", "mastermind-one.md"), "replacement\n");
-    assert.throws(
-      () => copyAll({ home: f.home, share: f.share, client: "claude", version: "2.0.0" }),
-      /invalid workflow manifest/,
-    );
-    assert.equal(fs.readFileSync(path.join(claude, "agents", "mastermind-one.md"), "utf8"), "one\n");
-  } finally {
-    f.cleanup();
-  }
-});
+
+    assert.throws(() => copyAll({ ...options, version: "2.0.0" }), error);
+    assert.equal(fs.readFileSync(manifest, "utf8"), content);
+    assert.equal(fs.readFileSync(path.join(f.home, ".claude", "agents", "mastermind-one.md"), "utf8"), "one\n");
+  });
+}
 
 test("installer rejects a symlinked managed directory without touching its target", () => {
   const f = fixture();
@@ -221,31 +224,6 @@ test("workflow profiles reject linked skills absent from the bundle", () => {
       () => profileBundle(bundled(f.share), "full", f.share),
       /workflow bundle skill alpha references missing skill missing-skill/,
     );
-  } finally {
-    f.cleanup();
-  }
-});
-
-test("newer manifest schemas fail before replacing installed files", () => {
-  const f = fixture();
-  try {
-    copyAll({ home: f.home, share: f.share, client: "claude", version: "1.0.0", profile: "full" });
-    const claude = path.join(f.home, ".claude");
-    const manifest = JSON.parse(
-      fs.readFileSync(path.join(claude, ".mastermind-workflow.json"), "utf8"),
-    );
-    manifest.schema_version = 3;
-    fs.writeFileSync(
-      path.join(claude, ".mastermind-workflow.json"),
-      `${JSON.stringify(manifest, null, 2)}\n`,
-    );
-    fs.writeFileSync(path.join(f.share, "agents", "mastermind-one.md"), "replacement\n");
-
-    assert.throws(
-      () => copyAll({ home: f.home, share: f.share, client: "claude", version: "2.0.0" }),
-      /unsupported workflow manifest/,
-    );
-    assert.equal(fs.readFileSync(path.join(claude, "agents", "mastermind-one.md"), "utf8"), "one\n");
   } finally {
     f.cleanup();
   }

@@ -2769,29 +2769,6 @@ class CriticGraderTests(unittest.TestCase):
         self.assertEqual(result.telemetry_issues, ["Claude stream was invalid"])
         self.assertNotIn("/private/secret", " ".join(result.reasons))
 
-    def test_nonzero_cli_exit_does_not_copy_process_output_into_diagnostics(self):
-        process = ProcessResult(
-            stdout=b'{"tool_input":{"file_path":"/private/stdout-secret"}}',
-            stderr=b"failed near /private/stderr-secret",
-            returncode=1,
-        )
-        with patch.object(runner, "run_bounded", return_value=process):
-            result = runner.evaluate_case(
-                "opus",
-                "critic",
-                runner.SUITES["critic"],
-                json.loads(
-                    runner.SUITES["critic"]["cases"].read_text().splitlines()[0]
-                ),
-                keep_fixtures=False,
-            )
-        self.assertFalse(result.passed)
-        self.assertEqual(result.reasons, ["claude exit 1"])
-        self.assertEqual(result.output_excerpt, "")
-        self.assertEqual(
-            result.telemetry_issues, ["Claude exited before valid telemetry"]
-        )
-
     def test_transport_failures_do_not_copy_process_output_into_diagnostics(self):
         expected_reasons = {
             "timeout": f"timeout after {runner.CLAUDE_CASE_TIMEOUT_SECONDS}s",
@@ -2801,56 +2778,58 @@ class CriticGraderTests(unittest.TestCase):
                 "bounded Claude process transport requires POSIX"
             ),
         }
-        case = json.loads(
-            runner.SUITES["critic"]["cases"].read_text().splitlines()[0]
-        )
-        for stop_reason, expected in expected_reasons.items():
-            process = ProcessResult(
-                stdout=b"/private/stdout-secret",
-                stderr=b"/private/stderr-secret",
-                returncode=-9,
-                stop_reason=stop_reason,
+        failures = [
+            (
+                stop_reason,
+                ProcessResult(
+                    stdout=b"/private/stdout-secret",
+                    stderr=b"/private/stderr-secret",
+                    returncode=-9,
+                    stop_reason=stop_reason,
+                ),
+                expected,
+                expected,
             )
-            with self.subTest(stop_reason=stop_reason), patch.object(
+            for stop_reason, expected in expected_reasons.items()
+        ]
+        failures.extend([
+            (
+                "nonzero exit",
+                ProcessResult(
+                    stdout=b'{"tool_input":{"file_path":"/private/stdout-secret"}}',
+                    stderr=b"failed near /private/stderr-secret",
+                    returncode=1,
+                ),
+                "claude exit 1",
+                "Claude exited before valid telemetry",
+            ),
+            (
+                "invalid UTF-8",
+                ProcessResult(stdout=b"\xff/private/stream-secret", stderr=b"", returncode=0),
+                "invalid Claude stream encoding",
+                "Claude stream encoding was invalid",
+            ),
+        ])
+        case = runner.SUITES["critic"]["cases"].read_text().splitlines()[0]
+        for failure, process, reason, telemetry in failures:
+            with self.subTest(failure=failure), patch.object(
                 runner, "run_bounded", return_value=process
             ):
                 result = runner.evaluate_case(
                     "opus",
                     "critic",
                     runner.SUITES["critic"],
-                    case,
+                    json.loads(case),
                     keep_fixtures=False,
                 )
-            self.assertFalse(result.passed)
-            self.assertEqual(result.reasons, [expected])
-            self.assertEqual(result.output_excerpt, "")
-            self.assertEqual(result.telemetry_issues, [expected])
-            report = json.dumps(runner.result_report(result))
-            self.assertNotIn("stdout-secret", report)
-            self.assertNotIn("stderr-secret", report)
-
-    def test_non_utf8_process_output_fails_without_copying_bytes(self):
-        process = ProcessResult(
-            stdout=b"\xff/private/stream-secret",
-            stderr=b"",
-            returncode=0,
-        )
-        with patch.object(runner, "run_bounded", return_value=process):
-            result = runner.evaluate_case(
-                "opus",
-                "critic",
-                runner.SUITES["critic"],
-                json.loads(
-                    runner.SUITES["critic"]["cases"].read_text().splitlines()[0]
-                ),
-                keep_fixtures=False,
-            )
-        self.assertFalse(result.passed)
-        self.assertEqual(result.reasons, ["invalid Claude stream encoding"])
-        self.assertEqual(result.output_excerpt, "")
-        self.assertEqual(
-            result.telemetry_issues, ["Claude stream encoding was invalid"]
-        )
+                self.assertFalse(result.passed)
+                self.assertEqual(result.reasons, [reason])
+                self.assertEqual(result.output_excerpt, "")
+                self.assertEqual(result.telemetry_issues, [telemetry])
+                report = json.dumps(runner.result_report(result))
+                self.assertNotIn("stdout-secret", report)
+                self.assertNotIn("stderr-secret", report)
+                self.assertNotIn("stream-secret", report)
 
     def test_pre_runtime_failure_produces_a_structurally_valid_report(self):
         case = json.loads(

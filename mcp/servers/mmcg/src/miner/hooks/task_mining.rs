@@ -372,6 +372,7 @@ mod tests {
             Self(
                 Command::new(std::env::current_exe().unwrap())
                     .args([
+                        "--ignored",
                         "--exact",
                         "miner::hooks::task_mining::tests::finalizer_child_fixture",
                     ])
@@ -393,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "spawned by WaitingChild"]
     fn finalizer_child_fixture() {
         if std::env::var_os("MMCG_FINALIZER_TEST_CHILD").is_some() {
             use std::io::Read;

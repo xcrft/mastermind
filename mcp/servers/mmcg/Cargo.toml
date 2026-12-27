@@ -103,6 +103,9 @@ harness = false
 # Guard hooks pin this executable; full debug information can exceed its input cap.
 debug = 1
 
+[profile.test.package.sha2]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"

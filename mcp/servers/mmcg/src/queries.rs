@@ -8214,11 +8214,12 @@ mod tests {
     fn project_map_propagates_path_aggregation_truncation() {
         let path = tmp_db("project_map_path_limit");
         let store = Store::open(&path).unwrap();
-        for index in 0..=MAP_PATH_LIMIT {
-            store
-                .upsert_file(&format!("src/f{index:05}.rs"), 1, 1)
-                .unwrap();
-        }
+        store
+            .seed_files(
+                (0..=MAP_PATH_LIMIT).map(|index| format!("src/f{index:05}.rs")),
+                1,
+            )
+            .unwrap();
 
         let value =
             serde_json::to_value(project_map_with_options(&store, "src", 2, 20, false).unwrap())
@@ -8446,11 +8447,12 @@ mod tests {
     fn project_map_large_out_of_scope_fixture_stays_within_fetch_caps() {
         let path = tmp_db("project_map_out_of_scope");
         let store = Store::open(&path).unwrap();
-        for index in 0..100_000 {
-            store
-                .upsert_file(&format!("vendor/f{index:06}.rs"), 1, 1)
-                .unwrap();
-        }
+        store
+            .seed_files(
+                (0..100_000).map(|index| format!("vendor/f{index:06}.rs")),
+                1,
+            )
+            .unwrap();
         store.upsert_file("src/a.rs", 1, 1).unwrap();
         store.upsert_file("src/b.rs", 1, 1).unwrap();
 
@@ -9783,56 +9785,30 @@ mod tests {
         full.tests.total = Some(brief_u32(full.tests.items.len()));
         full.citations.total = Some(brief_u32(full.citations.items.len()));
         sync_brief_counts(&mut full);
-        full.budget.requested_tokens = 8_000;
-        full.budget.estimated_tokens = 0;
-        full.budget.final_envelope_bytes = 0;
-        full.budget.minimum_tokens = 0;
-        full = apply_brief_budget(full, &crate::mcp::brief_current_envelope_bytes).unwrap();
-        let mut observed_priority_difference = false;
-        for budget in full.budget.minimum_tokens..full.budget.estimated_tokens {
-            let build = |role| {
-                let mut packet = full.clone();
-                packet.role = role;
-                packet.budget.requested_tokens = budget;
-                packet.budget.estimated_tokens = 0;
-                packet.budget.final_envelope_bytes = 0;
-                packet.budget.minimum_tokens = 0;
-                packet.omitted.changed_files.budget = 0;
-                packet.omitted.changed_symbols.budget = 0;
-                packet.omitted.callers.budget = 0;
-                packet.omitted.tests.budget = 0;
-                packet.omitted.history_citations.budget = 0;
-                apply_brief_budget(packet, &crate::mcp::brief_current_envelope_bytes).ok()
-            };
-            let (Some(planner), Some(executor)) =
-                (build(BriefRole::Planner), build(BriefRole::Executor))
-            else {
-                continue;
-            };
-            if planner.tests.returned < executor.tests.returned
-                && planner.citations.returned > executor.citations.returned
-            {
-                observed_priority_difference = true;
-                assert_eq!(
-                    serde_json::to_value(&planner)
-                        .unwrap()
-                        .as_object()
-                        .unwrap()
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                    serde_json::to_value(&executor)
-                        .unwrap()
-                        .as_object()
-                        .unwrap()
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                );
-                break;
-            }
-        }
-        assert!(observed_priority_difference);
+        let size = &crate::mcp::brief_current_envelope_bytes;
+        let full_size = |role| {
+            let mut packet = full.clone();
+            packet.role = role;
+            stabilize_brief_budget(&mut packet, size).unwrap()
+        };
+        let budget = full_size(BriefRole::Planner).min(full_size(BriefRole::Executor)) - 1;
+        let build = |role| {
+            let mut packet = full.clone();
+            packet.role = role;
+            packet.budget.requested_tokens = budget;
+            apply_brief_budget(packet, size).unwrap()
+        };
+        let planner = build(BriefRole::Planner);
+        let executor = build(BriefRole::Executor);
+        assert!(planner.tests.returned < executor.tests.returned);
+        assert!(planner.citations.returned > executor.citations.returned);
+        let planner = serde_json::to_value(planner).unwrap();
+        let executor = serde_json::to_value(executor).unwrap();
+        assert!(planner
+            .as_object()
+            .unwrap()
+            .keys()
+            .eq(executor.as_object().unwrap().keys()));
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -11336,11 +11312,12 @@ fn checks_value() { assert_eq!(value(), 1); }
         // These rows have no files behind them. Restoring the recorded commit
         // keeps them out of the source check, so the test measures the caps.
         let bound = store.indexed_commit().unwrap().expect("a recorded commit");
-        for index in 0..49_999 {
-            store
-                .upsert_file(&format!("src/tests/a{index:05}.py"), 1, 0)
-                .unwrap();
-        }
+        store
+            .seed_files(
+                (0..49_999).map(|index| format!("src/tests/a{index:05}.py")),
+                0,
+            )
+            .unwrap();
         store.set_indexed_commit(&bound).unwrap();
         for index in 0..501 {
             store
@@ -11400,17 +11377,6 @@ fn checks_value() { assert_eq!(value(), 1); }
             overflow.affected_components.truncation_reason.as_deref(),
             Some("work_limit")
         );
-        std::fs::remove_dir_all(root).ok();
-    }
-
-    #[test]
-    fn ordinary_symbols_cannot_displace_heuristic_test_symbols() {
-        let (root, store) = heuristic_engine_fixture("heuristic_engine_prefilter");
-        let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
-        assert_eq!(response.tests.total, Some(1));
-        assert_eq!(response.tests.items.len(), 1);
-        assert_eq!(response.tests.items[0].symbol.name, "test_survives");
-        assert_eq!(response.tests.items[0].classification, "heuristic");
         std::fs::remove_dir_all(root).ok();
     }
 

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the C# and PHP grammars and other Rust dependencies. Run `mastermind index .` to rebuild an existing index with `mmcg-extractors-v13`.
+- Refreshed the Docker Action base images and the actions pinned in the review and audit examples.
+
+### Fixed
+
+- PHP imports separated by commas now produce individual edges. Grouped function and constant imports retain their paths and aliases.
+- Lens preserves XML character references in JUnit failure messages and flags missing failures and errors separately, including in nested suites.
+
 ## [5.3.2] - 2026-12-21
 
 ### Added

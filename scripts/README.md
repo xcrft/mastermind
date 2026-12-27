@@ -37,7 +37,7 @@ just validate
 - behavior fixture source trees for embedded answer clues. A missing fixture
   inventory or one with no source files is an error. Fixture READMEs are
   excluded
-- Action pins, required-check routing and publication workflow structure
+- Action pins for each job in the review example, required-check routing and publication workflow structure
 - one Rust version: workflows install from `rust-toolchain.toml` and name no
   toolchain, and the Docker Action builds with the same channel
 - npm versions, platform packages and README badges

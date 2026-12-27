@@ -1,7 +1,10 @@
 //! Rust extractor — functions, structs, enums, traits, impls (with methods),
 //! calls, macro invocations, and use declarations.
 
-use super::common::{name_field, node_text, push_def, push_def_with_decorators, push_import};
+use super::common::{
+    documentation_comment_starts_line, documentation_nodes_adjacent, name_field, node_text,
+    push_def, push_def_with_decorators, push_import,
+};
 use super::{DocumentationTextBuilder, LanguageExtractor, RawConceptDocumentation};
 use crate::store::{PendingEdge, PendingFile};
 use std::collections::{HashMap, HashSet};
@@ -146,7 +149,7 @@ impl RustWalker<'_, '_> {
                 let name = name_field(&child, self.source)
                     .unwrap_or("<anon>")
                     .to_string();
-                let signature = signature_for_function(&child, self.source);
+                let signature = signature_until_body_or_semi(&child, self.source);
                 let idx = push_def_or_decorated(
                     self.pending,
                     name,
@@ -809,9 +812,6 @@ fn collect_import_bindings(node: Node, source: &[u8], names: &mut HashSet<String
     }
 }
 
-/// Walk a use-tree (argument of use_declaration), emitting an import edge per
-/// imported-into-scope leaf. `prefix` is the path so far when recursing into a
-/// `scoped_use_list` (e.g. `foo::{bar, baz}` → prefix is `foo`).
 fn collect_use_names(
     node: &Node,
     source: &[u8],
@@ -820,120 +820,77 @@ fn collect_use_names(
     line: u32,
     prefix: Option<&str>,
 ) {
-    match node.kind() {
-        "identifier" | "type_identifier" => {
-            if let Some(name) = node_text(node, source) {
-                let path = compose_scoped(prefix, name);
-                push_import(pending, module_index, name.to_string(), Some(path), line);
-            }
-        }
-        "scoped_identifier" => {
-            // use foo::bar — imports "bar", path is the full scoped expression.
-            let full = node_text(node, source).map(String::from);
-            let leaf_path = full.as_deref().unwrap_or("");
-            let combined = if let Some(p) = prefix {
-                format!("{p}::{leaf_path}")
-            } else {
-                leaf_path.to_string()
-            };
-            if let Some(n) = node.child_by_field_name("name") {
-                if let Some(name) = node_text(&n, source) {
-                    push_import(
-                        pending,
-                        module_index,
-                        name.to_string(),
-                        Some(combined),
-                        line,
-                    );
-                }
-            }
-        }
-        "use_as_clause" => {
-            // use foo::bar as baz — name="baz", path="foo::bar" (prefix prepended).
-            let alias = node
-                .child_by_field_name("alias")
-                .and_then(|a| node_text(&a, source));
-            let inner_path = node
-                .child_by_field_name("path")
-                .and_then(|p| node_text(&p, source))
-                .map(String::from);
-
-            if let Some(name) = alias {
-                let path = match (prefix, inner_path) {
-                    (Some(p), Some(i)) => Some(format!("{p}::{i}")),
-                    (Some(p), None) => Some(p.to_string()),
-                    (None, Some(i)) => Some(i),
-                    (None, None) => None,
-                };
-                push_import(pending, module_index, name.to_string(), path, line);
-            }
-        }
+    let path_field = || {
+        node.child_by_field_name("path")
+            .and_then(|path| node_text(&path, source))
+    };
+    let (name, path) = match node.kind() {
         "use_list" | "scoped_use_list" => {
-            // { a, b, c::d } — recurse into each entry. For scoped_use_list the
-            // path child is the prefix, list holds entries.
-            let new_prefix = if node.kind() == "scoped_use_list" {
-                let local = node
-                    .child_by_field_name("path")
-                    .and_then(|p| node_text(&p, source));
-                match (prefix, local) {
-                    (Some(p), Some(l)) => Some(format!("{p}::{l}")),
-                    (Some(p), None) => Some(p.to_string()),
-                    (None, Some(l)) => Some(l.to_string()),
-                    (None, None) => None,
-                }
-            } else {
-                prefix.map(String::from)
-            };
-
-            let entries = if node.kind() == "scoped_use_list" {
-                node.child_by_field_name("list")
-            } else {
-                Some(*node)
-            };
-            if let Some(list) = entries {
-                let mut c = list.walk();
-                for ch in list.children(&mut c) {
-                    collect_use_names(
-                        &ch,
-                        source,
-                        pending,
-                        module_index,
-                        line,
-                        new_prefix.as_deref(),
-                    );
-                }
+            let scope = path_field().map(|local| compose_scoped(prefix, local));
+            let list = node.child_by_field_name("list").unwrap_or(*node);
+            let mut cursor = list.walk();
+            for entry in list.named_children(&mut cursor) {
+                collect_use_names(
+                    &entry,
+                    source,
+                    pending,
+                    module_index,
+                    line,
+                    scope.as_deref().or(prefix),
+                );
             }
+            return;
         }
         "use_wildcard" => {
-            let path = prefix
-                .map(|p| format!("{p}::*"))
-                .or_else(|| Some("*".to_string()));
-            push_import(pending, module_index, "*".to_string(), path, line);
+            let mut cursor = node.walk();
+            let scope = node
+                .named_children(&mut cursor)
+                .find(|child| !child.is_extra())
+                .and_then(|path| node_text(&path, source))
+                .map(|local| compose_scoped(prefix, local));
+            (
+                "*".to_owned(),
+                compose_scoped(scope.as_deref().or(prefix), "*"),
+            )
         }
-        _ => {
-            // Permissive: try the last identifier we can find.
-            if let Some(name) = rightmost_identifier(node, source) {
-                let path = compose_scoped(prefix, &name);
-                push_import(pending, module_index, name, Some(path), line);
-            }
+        "self" => {
+            let Some(scope) = prefix else { return };
+            let name = scope.rsplit("::").next().unwrap().trim();
+            (name.to_owned(), scope.to_owned())
         }
-    }
+        "use_as_clause" => {
+            let Some(alias) = node
+                .child_by_field_name("alias")
+                .and_then(|alias| node_text(&alias, source))
+            else {
+                return;
+            };
+            let Some(path) = path_field() else { return };
+            (alias.to_owned(), compose_scoped(prefix, path))
+        }
+        "identifier" | "type_identifier" | "scoped_identifier" => {
+            let Some(name) = rightmost_identifier(node, source) else {
+                return;
+            };
+            let Some(path) = node_text(node, source) else {
+                return;
+            };
+            (name, compose_scoped(prefix, path))
+        }
+        _ => return,
+    };
+    push_import(pending, module_index, name, Some(path), line);
 }
 
 fn compose_scoped(prefix: Option<&str>, leaf: &str) -> String {
-    match prefix {
-        Some(p) => format!("{p}::{leaf}"),
-        None => leaf.to_string(),
+    match (prefix, leaf) {
+        (Some(scope), "self") => scope.to_owned(),
+        (Some(scope), _) => format!("{scope}::{leaf}"),
+        (None, _) => leaf.to_owned(),
     }
 }
 
-fn signature_for_function(node: &Node, source: &[u8]) -> Option<String> {
-    // fn item: stop before the body { ... }.
-    signature_until_body_or_semi(node, source)
-}
-
 fn signature_until_body_or_semi(node: &Node, source: &[u8]) -> Option<String> {
-    // Take everything before the body or end of declaration.
     let cut = node
         .child_by_field_name("body")
         .map(|n| n.start_byte())
@@ -951,45 +908,6 @@ fn signature_until_body_or_semi(node: &Node, source: &[u8]) -> Option<String> {
     } else {
         Some(trimmed)
     }
-}
-
-fn documentation_nodes_adjacent(source: &[u8], left: &Node, right: &Node) -> bool {
-    if left.end_byte() > right.start_byte()
-        || right.start_position().row > left.end_position().row.saturating_add(1)
-    {
-        return false;
-    }
-    let gap = &source[left.end_byte()..right.start_byte()];
-    if !gap.iter().all(u8::is_ascii_whitespace) {
-        return false;
-    }
-    let mut newlines = 0usize;
-    let mut index = 0usize;
-    while index < gap.len() {
-        if gap[index] == b'\r' {
-            newlines += 1;
-            index += usize::from(gap.get(index + 1) == Some(&b'\n'));
-        } else if gap[index] == b'\n' {
-            newlines += 1;
-        }
-        index += 1;
-    }
-    let consumed_line_ending = usize::from(
-        left.kind() == "line_comment"
-            && left.end_position().column == 0
-            && left.end_position().row > left.start_position().row,
-    );
-    newlines.saturating_add(consumed_line_ending) <= 1
-}
-
-fn documentation_comment_starts_line(source: &[u8], node: &Node) -> bool {
-    let line_start = source[..node.start_byte()]
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
-    source[line_start..node.start_byte()]
-        .iter()
-        .all(u8::is_ascii_whitespace)
 }
 
 fn is_outer_doc_comment(node: &Node) -> bool {
@@ -1596,24 +1514,34 @@ fn text() {
 
     #[test]
     fn extracts_use_declarations() {
-        let path = common::write_tmp(
-            "rs",
+        let pending = fixture(
             "u.rs",
             "use std::path::PathBuf;\n\
-             use std::collections::{HashMap, BTreeMap};\n\
-             use serde::Serialize as Ser;\n",
+             use std::collections::{self, HashMap, BTreeMap};\n\
+             use serde::Serialize as Ser;\n\
+             use crate::tools::*;\n\
+             use crate::wire::{self as protocol, data::*, io::{Read, *}};\n",
         );
-        let root = path.parent().unwrap();
-        let pending = parse_one(&path, root, &RustExtractor).unwrap();
-        let imports: Vec<&str> = pending
+        let imports: Vec<_> = pending
             .edges
             .iter()
             .filter(|e| e.kind == "imports")
-            .map(|e| e.to_name.as_str())
+            .map(|e| (e.to_name.as_str(), e.to_path.as_deref().unwrap()))
             .collect();
-        assert!(imports.contains(&"PathBuf"));
-        assert!(imports.contains(&"HashMap"));
-        assert!(imports.contains(&"BTreeMap"));
-        assert!(imports.contains(&"Ser"));
+        assert_eq!(
+            imports,
+            [
+                ("PathBuf", "std::path::PathBuf"),
+                ("collections", "std::collections"),
+                ("HashMap", "std::collections::HashMap"),
+                ("BTreeMap", "std::collections::BTreeMap"),
+                ("Ser", "serde::Serialize"),
+                ("*", "crate::tools::*"),
+                ("protocol", "crate::wire"),
+                ("*", "crate::wire::data::*"),
+                ("Read", "crate::wire::io::Read"),
+                ("*", "crate::wire::io::*"),
+            ]
+        );
     }
 }

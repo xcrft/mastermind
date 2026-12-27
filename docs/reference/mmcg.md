@@ -187,7 +187,7 @@ An unexpected schema object counts as data even if it has no rows.
 
 #### Versions and time limits
 
-The database records its schema, extractor version (`mmcg-extractors-v13`)
+The database records its schema, extractor version (`mmcg-extractors-v14`)
 and concept version (`mmcg-concepts-v5`). Run `mastermind index .` after an
 upgrade to refresh what changed. A binary cannot open an index that requires
 a newer version. `status` allows 30 seconds for the source and history scan.

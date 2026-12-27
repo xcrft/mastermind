@@ -3,6 +3,8 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use std::time::Instant;
 
+const MAX_MESSAGE_CHARS: usize = 500;
+
 pub(super) struct ParsedJunit {
     pub cases: Vec<JunitCase>,
     pub facts_total: usize,
@@ -43,7 +45,9 @@ struct CaseBuilder {
     status: JunitStatus,
     message: String,
     duration_ms: u64,
-    reading_detail: bool,
+    detail: Option<Vec<char>>,
+    failed: bool,
+    errored: bool,
 }
 
 impl CaseBuilder {
@@ -61,71 +65,91 @@ impl CaseBuilder {
                 .filter(|value| value.is_finite() && *value >= 0.0)
                 .map(|seconds| (seconds * 1_000.0).round().min(u64::MAX as f64) as u64)
                 .unwrap_or(0),
-            reading_detail: false,
+            detail: None,
+            failed: false,
+            errored: false,
         }
     }
 
     fn start_detail(&mut self, status: JunitStatus, event: &quick_xml::events::BytesStart<'_>) {
+        self.failed |= matches!(status, JunitStatus::Failed);
+        self.errored |= matches!(status, JunitStatus::Error);
         self.status = status;
         self.message = xml_attribute(event, "message").unwrap_or_default();
-        self.reading_detail = true;
+        self.detail = Some(Vec::new());
     }
 
-    fn append_detail(&mut self, detail: &str) {
-        if self.message.is_empty() {
-            self.message = detail.to_string();
-        } else if !detail.is_empty() {
-            self.message.push_str(" · ");
-            self.message.push_str(detail);
+    fn append_detail(&mut self, text: &str) {
+        let Some(detail) = &mut self.detail else {
+            return;
+        };
+        if detail.len() > MAX_MESSAGE_CHARS {
+            return;
         }
-        self.message = truncate_text(&self.message, 500);
+        let text = if detail.is_empty() {
+            text.trim_start()
+        } else {
+            text
+        };
+        let mut chars = text.chars();
+        detail.extend(chars.by_ref().take(MAX_MESSAGE_CHARS - detail.len()));
+        if !chars.as_str().trim().is_empty() {
+            detail.push('…');
+        }
     }
 
-    fn finish(self) -> JunitCase {
+    fn end_detail(&mut self) {
+        if let Some(mut text) = self.detail.take() {
+            while text.last().is_some_and(|c| c.is_whitespace()) {
+                text.pop();
+            }
+            if !self.message.is_empty() && !text.is_empty() {
+                self.message.push_str(" · ");
+            }
+            self.message.extend(text);
+        }
+    }
+
+    fn finish(self, totals: &mut SuiteTotals) -> JunitCase {
+        totals.tests += 1;
+        totals.failures += usize::from(self.failed);
+        totals.errors += usize::from(self.errored);
         JunitCase {
             file: self.file,
             name: truncate_text(&self.name, 200),
             class_name: self.class_name.map(|value| truncate_text(&value, 240)),
             status: self.status,
-            message: truncate_text(&self.message, 500),
+            message: truncate_text(&self.message, MAX_MESSAGE_CHARS),
             duration_ms: self.duration_ms,
         }
     }
 }
 
-/// The totals a `testsuite` or `testsuites` element declares, and where its
-/// testcases start in the parsed list.
+#[derive(Default)]
 struct SuiteTotals {
-    tests: Option<usize>,
-    unsuccessful: Option<usize>,
-    first_case: usize,
+    tests: usize,
+    failures: usize,
+    errors: usize,
 }
 
 impl SuiteTotals {
-    fn from_event(event: &quick_xml::events::BytesStart<'_>, first_case: usize) -> Self {
-        let count = |name| xml_attribute(event, name).and_then(|value| value.parse::<usize>().ok());
-        let unsuccessful = match (count("failures"), count("errors")) {
-            (None, None) => None,
-            (failures, errors) => Some(failures.unwrap_or(0).saturating_add(errors.unwrap_or(0))),
+    fn expected_at_end(&self, event: &quick_xml::events::BytesStart<'_>) -> Self {
+        let count = |name| {
+            xml_attribute(event, name)
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0)
         };
         Self {
-            tests: count("tests"),
-            unsuccessful,
-            first_case,
+            tests: self.tests.saturating_add(count("tests")),
+            failures: self.failures.saturating_add(count("failures")),
+            errors: self.errors.saturating_add(count("errors")),
         }
     }
 
-    /// Only a shortfall is checked. Tools differ on whether `tests` counts
-    /// skipped cases, and a testcase with both a failure and an error keeps
-    /// only its last outcome here, so equality would reject valid reports.
-    fn short_of(&self, cases: &[JunitCase]) -> bool {
-        self.tests.is_some_and(|tests| cases.len() < tests)
-            || self.unsuccessful.is_some_and(|unsuccessful| {
-                unsuccessful > 0
-                    && !cases
-                        .iter()
-                        .any(|case| matches!(case.status, JunitStatus::Failed | JunitStatus::Error))
-            })
+    fn short_of(&self, expected: &Self) -> bool {
+        self.tests < expected.tests
+            || self.failures < expected.failures
+            || self.errors < expected.errors
     }
 }
 
@@ -138,8 +162,7 @@ impl SuiteTotals {
 /// deadline reached before that recognition also returns `InvalidFormat`.
 pub(super) fn parse(bytes: &[u8], deadline: Option<Instant>) -> Result<ParsedJunit, SourceFailure> {
     let mut reader = Reader::from_reader(bytes);
-    reader.config_mut().trim_text(true);
-    let mut buffer = Vec::new();
+    reader.config_mut().expand_empty_elements = true;
     let mut cases = Vec::new();
     let mut current = None;
     let mut facts_total = 0usize;
@@ -151,6 +174,7 @@ pub(super) fn parse(bytes: &[u8], deadline: Option<Instant>) -> Result<ParsedJun
     let mut events = 0usize;
     let mut depth = 0usize;
     let mut suites = Vec::new();
+    let mut totals = SuiteTotals::default();
     let mut totals_mismatch = false;
 
     loop {
@@ -161,7 +185,7 @@ pub(super) fn parse(bytes: &[u8], deadline: Option<Instant>) -> Result<ParsedJun
         }
         events += 1;
         let event = reader
-            .read_event_into(&mut buffer)
+            .read_event()
             .map_err(|_| SourceFailure::InvalidFormat)?;
         // quick-xml rejects an unmatched end tag, so this cannot underflow.
         match &event {
@@ -173,7 +197,7 @@ pub(super) fn parse(bytes: &[u8], deadline: Option<Instant>) -> Result<ParsedJun
             Event::Start(event) => match event.local_name().as_ref() {
                 "testsuites" | "testsuite" => {
                     saw_suite = true;
-                    suites.push(SuiteTotals::from_event(&event, cases.len()));
+                    suites.push(totals.expected_at_end(&event));
                 }
                 "testcase" => {
                     saw_suite = true;
@@ -202,61 +226,30 @@ pub(super) fn parse(bytes: &[u8], deadline: Option<Instant>) -> Result<ParsedJun
                 }
                 _ => {}
             },
-            Event::Empty(event) => match event.local_name().as_ref() {
-                "testsuites" | "testsuite" => {
-                    saw_suite = true;
-                    totals_mismatch |= SuiteTotals::from_event(&event, cases.len()).short_of(&[]);
-                }
-                "testcase" => {
-                    saw_suite = true;
-                    if facts_total >= MAX_SOURCE_FACTS {
-                        partial = true;
-                        work_limited = true;
-                        break;
-                    }
-                    facts_total += 1;
-                    cases.push(CaseBuilder::from_event(&event).finish());
-                }
-                "failure" => {
-                    if let Some(case) = current.as_mut() {
-                        case.start_detail(JunitStatus::Failed, &event);
-                        case.reading_detail = false;
-                    }
-                }
-                "error" => {
-                    if let Some(case) = current.as_mut() {
-                        case.start_detail(JunitStatus::Error, &event);
-                        case.reading_detail = false;
-                    }
-                }
-                "skipped" => {
-                    if let Some(case) = current.as_mut() {
-                        case.start_detail(JunitStatus::Skipped, &event);
-                        case.reading_detail = false;
-                    }
-                }
-                _ => {}
-            },
-            Event::Text(event) => {
-                if let Some(case) = current.as_mut().filter(|case| case.reading_detail) {
-                    let text = xml_unescape(event.as_ref())?;
-                    case.append_detail(&text);
+            Event::Text(text) => {
+                if let Some(case) = &mut current {
+                    case.append_detail(text.as_ref());
                 }
             }
-            Event::CData(event) => {
-                if let Some(case) = current.as_mut().filter(|case| case.reading_detail) {
-                    case.append_detail(event.as_ref());
+            Event::CData(text) => {
+                if let Some(case) = &mut current {
+                    case.append_detail(text.as_ref());
+                }
+            }
+            Event::GeneralRef(reference) => {
+                if let Some(case) = current.as_mut().filter(|case| case.detail.is_some()) {
+                    case.append_detail(&xml_unescape(&format!("&{};", reference.as_ref()))?);
                 }
             }
             Event::End(event) => match event.local_name().as_ref() {
                 "testsuites" | "testsuite" => {
                     if let Some(suite) = suites.pop() {
-                        totals_mismatch |= suite.short_of(&cases[suite.first_case..]);
+                        totals_mismatch |= totals.short_of(&suite);
                     }
                 }
                 "testcase" => {
                     if let Some(case) = current.take() {
-                        cases.push(case.finish());
+                        cases.push(case.finish(&mut totals));
                     } else {
                         partial = true;
                         invalid_records = true;
@@ -264,7 +257,7 @@ pub(super) fn parse(bytes: &[u8], deadline: Option<Instant>) -> Result<ParsedJun
                 }
                 "failure" | "error" | "skipped" => {
                     if let Some(case) = current.as_mut() {
-                        case.reading_detail = false;
+                        case.end_detail();
                     }
                 }
                 _ => {}
@@ -275,7 +268,6 @@ pub(super) fn parse(bytes: &[u8], deadline: Option<Instant>) -> Result<ParsedJun
             Event::Eof => break,
             _ => {}
         }
-        buffer.clear();
     }
     if current.is_some() {
         partial = true;

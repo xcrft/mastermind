@@ -100,14 +100,15 @@ class WorkflowContractTests(unittest.TestCase):
             {"actions": "read", "contents": "read", "security-events": "write"},
         )
         self.assertEqual(sarif_job["needs"], "review")
-        uses = [step.get("uses", "") for step in review["steps"]]
-        uses.extend(step.get("uses", "") for step in sarif_job["steps"])
-        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", uses)
-        self.assertIn("actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", uses)
-        self.assertIn("dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca", uses)
-        self.assertIn("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", uses)
-        self.assertIn("actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c", uses)
-        self.assertIn("github/codeql-action/upload-sarif@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2", uses)
+        references = [
+            step["uses"]
+            for job in (review, sarif_job)
+            for step in job["steps"]
+            if "uses" in step
+        ]
+        for reference in references:
+            self.assertRegex(reference, r"^[^@]+@[0-9a-f]{40}$")
+        self.assertEqual(validator.review_job_errors(workflow["jobs"]), [])
         self.assertEqual(
             sarif_job["if"],
             "github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'",
@@ -122,6 +123,28 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("persist-credentials: false", text)
         self.assertIn("github.event.pull_request.head.sha", text)
         self.assertNotIn("pull_request_target", text)
+
+    def test_review_pins_are_checked_in_each_job(self):
+        path = ROOT / "docs/examples/mastermind-review-pr.yml"
+        jobs = yaml.safe_load(path.read_text(encoding="utf-8"))["jobs"]
+        for job in ("review", "sarif"):
+            with self.subTest(job=job):
+                changed = copy.deepcopy(jobs)
+                checkout = next(
+                    step for step in changed[job]["steps"]
+                    if step.get("uses", "").startswith("actions/checkout@")
+                )
+                checkout["uses"] = "actions/checkout@" + "0" * 40
+                errors = validator.review_job_errors(changed)
+                self.assertEqual(len(errors), 1)
+                self.assertIn(job, errors[0])
+
+    def test_invalid_review_job_shapes_produce_diagnostics(self):
+        for value in (None, {"steps": None}, {"steps": ["checkout"]}):
+            with self.subTest(value=value):
+                errors = validator.review_job_errors({"review": value, "sarif": value})
+                self.assertEqual(len(errors), 2)
+                self.assertTrue(all("workflow steps" in error for error in errors))
 
     def test_attempt_specific_artifact_identity_is_mandatory(self):
         changed = copy.deepcopy(self.pr_workflow)

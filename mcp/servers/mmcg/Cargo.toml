@@ -42,10 +42,10 @@ tree-sitter-python = "0.25"
 tree-sitter-typescript = "0.23"
 tree-sitter-rust = "0.24"
 tree-sitter-javascript = "0.25"
-tree-sitter-c-sharp = "0.24"
+tree-sitter-c-sharp = "0.25.1"
 tree-sitter-go = "0.25"
 tree-sitter-java = "0.23"
-tree-sitter-php = "0.25"
+tree-sitter-php = "0.26"
 tree-sitter-cpp = "0.23"
 tree-sitter-html = "0.23"
 
@@ -53,14 +53,14 @@ tree-sitter-html = "0.23"
 rayon = "1.12"
 
 # Cross-platform filesystem watcher for `mmcg watch`.
-notify = "9.0"
+notify = "9.0.1"
 
 # JSON for MCP protocol
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 scip = "=0.10.0"
 protobuf = "=3.7.2"
-quick-xml = "0.42"
+quick-xml = "0.43"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 # HTML5 fragment parsing for CommonMark HTML blocks. A workflow marker is
 # live only when that comment is a top-level node of the fragment.

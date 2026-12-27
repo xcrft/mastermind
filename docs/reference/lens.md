@@ -91,7 +91,7 @@ it to source files or SQLite.
 |---|---|---|
 | SARIF 2.1 findings | `--sarif PATH`, repeatable | Errors and warnings rank ahead of notes |
 | Coverage | `--coverage PATH`, repeatable | LCOV or Cobertura, detected automatically |
-| JUnit XML | `--junit PATH`, repeatable | Only testcase `file` attributes. Mismatched totals give `junit_totals_mismatch` |
+| JUnit XML | `--junit PATH`, repeatable | Only the testcase `file` attribute links a result to a file. Lens marks the report partial with `junit_totals_mismatch` if a suite declares more tests, failures or errors than its cases show |
 | OTLP JSON traces | `--otel PATH`, repeatable | Only `code.file.path` or `code.filepath` span attributes. Runtime pairs decorate an existing static edge and never create one |
 | Project history | On by default, `--no-project-knowledge` turns it off | Exact path mentions in indexed project history. Changed documents give `project_history_stale` |
 | Document graph | `--document-graph PATH` | One packet under `.mastermind/research`. See [document graph](#document-graph) |

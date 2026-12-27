@@ -40,10 +40,9 @@ fn walk(
     module_index: usize,
 ) {
     let mut cursor = node.walk();
-    let mut active_parent = parent_index;
     for child in node.children(&mut cursor) {
         match child.kind() {
-            "namespace_declaration" => {
+            "namespace_declaration" | "file_scoped_namespace_declaration" => {
                 let name = name_field(&child, source).unwrap_or("<anon>").to_string();
                 let namespace_index = push_def_with_decorators(
                     pending,
@@ -51,7 +50,7 @@ fn walk(
                     "namespace",
                     &child,
                     Some(format!("namespace {name}")),
-                    active_parent,
+                    parent_index,
                     None,
                 );
                 if let Some(body) = child.child_by_field_name("body") {
@@ -59,21 +58,6 @@ fn walk(
                 } else {
                     walk(child, source, pending, Some(namespace_index), module_index);
                 }
-            }
-            "file_scoped_namespace_declaration" => {
-                let name = name_field(&child, source).unwrap_or("<anon>").to_string();
-                let namespace_index = push_def_with_decorators(
-                    pending,
-                    name.clone(),
-                    "namespace",
-                    &child,
-                    Some(format!("namespace {name}")),
-                    active_parent,
-                    None,
-                );
-                // C# 10 file-scoped namespaces own every following sibling in
-                // this compilation unit.
-                active_parent = Some(namespace_index);
             }
             "class_declaration" | "struct_declaration" | "record_declaration" => {
                 let kind = if child.kind() == "struct_declaration" {
@@ -93,7 +77,7 @@ fn walk(
                     kind,
                     &child,
                     signature,
-                    active_parent,
+                    parent_index,
                     decorators,
                 );
                 if let Some(body) = child.child_by_field_name("body") {
@@ -110,7 +94,7 @@ fn walk(
                     "interface",
                     &child,
                     signature,
-                    active_parent,
+                    parent_index,
                     decorators,
                 );
                 if let Some(body) = child.child_by_field_name("body") {
@@ -126,12 +110,12 @@ fn walk(
                     "enum",
                     &child,
                     signature,
-                    active_parent,
+                    parent_index,
                     collect_attributes(&child, source),
                 );
             }
             "method_declaration" | "local_function_statement" => {
-                let kind = method_kind_for(active_parent, pending);
+                let kind = method_kind_for(parent_index, pending);
                 let name = name_field(&child, source).unwrap_or("<anon>").to_string();
                 let signature = signature_until_body(&child, source);
                 let decorators = collect_attributes(&child, source);
@@ -141,7 +125,7 @@ fn walk(
                     kind,
                     &child,
                     signature,
-                    active_parent,
+                    parent_index,
                     decorators,
                 );
                 if let Some(body) = child.child_by_field_name("body") {
@@ -158,7 +142,7 @@ fn walk(
                     "method",
                     &child,
                     signature,
-                    active_parent,
+                    parent_index,
                     decorators,
                 );
                 if let Some(body) = child.child_by_field_name("body") {
@@ -171,10 +155,10 @@ fn walk(
             | "operator_declaration"
             | "conversion_operator_declaration" => {
                 let Some(name) = special_member_name(&child, source) else {
-                    walk(child, source, pending, active_parent, module_index);
+                    walk(child, source, pending, parent_index, module_index);
                     continue;
                 };
-                let kind = method_kind_for(active_parent, pending);
+                let kind = method_kind_for(parent_index, pending);
                 let signature = signature_until_body(&child, source);
                 let idx = push_def_with_decorators(
                     pending,
@@ -182,7 +166,7 @@ fn walk(
                     kind,
                     &child,
                     signature,
-                    active_parent,
+                    parent_index,
                     collect_attributes(&child, source),
                 );
                 if let Some(body) = child.child_by_field_name("body") {
@@ -196,7 +180,7 @@ fn walk(
                     "property",
                     &child,
                     property_signature(&child, source),
-                    active_parent,
+                    parent_index,
                     collect_attributes(&child, source),
                 );
                 for field in ["accessors", "value"] {
@@ -213,7 +197,7 @@ fn walk(
                     "delegate",
                     &child,
                     statement_signature(&child, source),
-                    active_parent,
+                    parent_index,
                     collect_attributes(&child, source),
                 );
             }
@@ -234,7 +218,7 @@ fn walk(
                         "event",
                         &child,
                         signature.clone(),
-                        active_parent,
+                        parent_index,
                         collect_attributes(&child, source),
                     ));
                 }
@@ -243,7 +227,7 @@ fn walk(
                 // by `event E A, B = ...` stays with the enclosing type.
                 let owner = match events.as_slice() {
                     [event] => Some(*event),
-                    _ => active_parent,
+                    _ => parent_index,
                 };
                 walk(child, source, pending, owner, module_index);
             }
@@ -256,12 +240,12 @@ fn walk(
                     "property",
                     &child,
                     signature,
-                    active_parent,
+                    parent_index,
                     collect_attributes(&child, source),
                 );
                 // Skip accessor bodies for symbols, but walk them for calls.
                 if let Some(acc) = child.child_by_field_name("accessors") {
-                    walk(acc, source, pending, active_parent, module_index);
+                    walk(acc, source, pending, parent_index, module_index);
                 }
             }
             "using_directive" => {
@@ -272,7 +256,7 @@ fn walk(
                     if let Some((name, path, to_type)) = leaf_and_path(&fn_node, source) {
                         push_call_with_type(
                             pending,
-                            active_parent.unwrap_or(module_index),
+                            parent_index.unwrap_or(module_index),
                             name,
                             path,
                             to_type,
@@ -280,14 +264,14 @@ fn walk(
                         );
                     }
                 }
-                walk(child, source, pending, active_parent, module_index);
+                walk(child, source, pending, parent_index, module_index);
             }
             "object_creation_expression" => {
                 if let Some(t) = child.child_by_field_name("type") {
                     if let Some((name, path, to_type)) = leaf_and_path(&t, source) {
                         push_call_with_type(
                             pending,
-                            active_parent.unwrap_or(module_index),
+                            parent_index.unwrap_or(module_index),
                             name,
                             path,
                             to_type,
@@ -295,9 +279,9 @@ fn walk(
                         );
                     }
                 }
-                walk(child, source, pending, active_parent, module_index);
+                walk(child, source, pending, parent_index, module_index);
             }
-            _ => walk(child, source, pending, active_parent, module_index),
+            _ => walk(child, source, pending, parent_index, module_index),
         }
     }
 }

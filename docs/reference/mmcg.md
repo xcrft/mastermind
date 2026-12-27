@@ -205,7 +205,7 @@ it refuses an unrooted leftover before a writable open, so it does not create
 `-wal` or `-shm` beside that file. `serve --root` through a symlink to a work
 tree follows that directory as `cd` would.
 It
-also stores its schema, extractor contract (`mmcg-extractors-v12`) and concept
+also stores its schema, extractor contract (`mmcg-extractors-v13`) and concept
 contract (`mmcg-concepts-v5`). After an upgrade changes one, the next `index`
 rebuilds what it needs. An index written by a newer mmcg is refused on every
 open. `status` checks source and history freshness within 30 seconds, and
@@ -227,7 +227,7 @@ imports and statements. Call targets keep their literal spelling, so
 | C# | class, struct, record, interface, enum, delegate, method, property, event, namespace. Operators (`operator +`), conversions (`operator decimal`) and finalizers (`~Money`) are methods, an indexer is the property `this` | Calls, `new Foo()` | `using System.Collections.Generic;` is `Generic` / `System.Collections.Generic::*`, also with `global` or `static` | Lambdas unnamed. `partial class` stored per file, collapsed on query |
 | Go | function, method, struct, interface, type | Calls, `Foo{}`, `pkg.Fn()` | `import f "fmt"` is `f` / `fmt::*` | Goroutine launches, closures |
 | Java | class, interface, enum, record, method, constructor | Calls, `new Foo()` | `import java.util.List` is `List` / `java.util.List`. Wildcard `java.util::*` | Anonymous inner classes, lambdas |
-| PHP | namespace, class, interface, trait, enum, method, function | Calls, `new Foo`, `Foo::bar()`, `$this->method()` | `use App\Foo as Bar` is `Bar` / `App\Foo`. Groups expand per item | Magic method targets |
+| PHP | namespace, class, interface, trait, enum, method, function | Calls, `new Foo`, `Foo::bar()`, `$this->method()` | Each import in a list or group gets its own edge. In `use App\{Foo, function run as start}`, `start` points to `App\run` | Magic method targets |
 | C/C++ | Function and method definitions and declarations, class, struct, union, enum, namespace, type alias (`using X = ...` and `typedef`, kind `type`). A typedef that repeats its struct, union, enum or class tag adds no row. An opaque enum (`enum class Tone : int;`) is an enum row with the `;` in its signature, unless the same file or another indexed file defines an enum with the same qualified name. Then only the definition is a row. Across files the match uses the named namespaces and classes only, so an opaque enum in an anonymous namespace also matches a definition of the same name in another file. `.h` and `.inl` parse as C++ | Best effort, no preprocessor | `#include "sub/dir/x.h"` is `x.h` / `sub/dir/x.h::*`, resolved to indexed files. `namespace fs = std::filesystem;` is `fs` / `std::filesystem::*` | Macros (`TEST(Suite, Name)` parses as a call), templates, ADL, overloads, duplicate header rows. An anonymous namespace adds no symbol. C++20 modules |
 
 ### Explain a symbol query

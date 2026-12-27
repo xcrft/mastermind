@@ -3589,12 +3589,46 @@ mod tests {
     }
 
     #[test]
+    fn junit_failure_preserves_split_text_and_character_references() {
+        let report = br#"<testsuite><testcase name="a"><failure message="mismatch">a &amp; b&lt;&#x32;<![CDATA[!]]></failure></testcase></testsuite>"#;
+        let parsed = junit::parse(report, None).unwrap();
+        assert_eq!(parsed.cases[0].message, "mismatch · a & b<2!");
+    }
+
+    #[test]
+    fn junit_truncation_is_independent_of_xml_text_boundaries() {
+        let prefix = "界".repeat(500);
+        for suffix in [" y", " &#121;", " <![CDATA[y]]>"] {
+            let report = format!("<testcase><failure>{prefix}{suffix}</failure></testcase>");
+            let parsed = junit::parse(report.as_bytes(), None).unwrap();
+            assert_eq!(parsed.cases[0].message, format!("{prefix}…"));
+        }
+    }
+
+    #[test]
+    fn junit_allows_totals_that_exclude_skipped_cases() {
+        let report =
+            br#"<testsuite tests="1"><testcase/><testcase><skipped/></testcase></testsuite>"#;
+        let parsed = junit::parse(report, None).unwrap();
+        assert_eq!(parsed.cases.len(), 2);
+        assert!(!parsed.partial);
+    }
+
+    #[test]
     fn junit_suite_short_of_its_declared_totals_is_partial() {
         let root = tempfile::tempdir().unwrap();
         // A jest-style suite that failed to run reports an error but no
         // testcase. A testcase with both a failure and an error is counted
         // twice by pytest and must not trip the check.
         for (report, status) in [
+            (
+                r#"<testsuite failures="2"><testcase file="tests/pay_test.rs"><failure/></testcase><testcase file="tests/pay_test.rs"/></testsuite>"#,
+                "partial",
+            ),
+            (
+                r#"<testsuites errors="1"><testsuite><testcase file="tests/pay_test.rs"><failure/></testcase></testsuite></testsuites>"#,
+                "partial",
+            ),
             (
                 r#"<testsuites><testsuite tests="1"><testcase name="a" file="tests/pay_test.rs"/></testsuite><testsuite tests="0" errors="1"/></testsuites>"#,
                 "partial",

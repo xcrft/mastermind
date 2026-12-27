@@ -52,6 +52,8 @@ impl Fixture {
             // locations; the test process and real user environment are untouched.
             .env_clear()
             .envs(std::env::vars_os().filter(|(key, _)| key == "PATH" || key == "SystemRoot"))
+            .env("TMPDIR", std::env::temp_dir())
+            .env("TMP", std::env::temp_dir())
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("CODEX_HOME", &self.codex)

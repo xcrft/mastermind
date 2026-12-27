@@ -108,9 +108,19 @@ async function executablePaths(sessions) {
   });
 }
 
+async function linuxChildPids(pid) {
+  try {
+    return fs.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim();
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    const { stdout } = await exec("ps", ["--ppid", String(pid), "-o", "pid="], { timeout: 15_000, maxBuffer: LIMIT });
+    return stdout.trim();
+  }
+}
+
 async function unixExecutableFor(child) {
   if (process.platform === "linux") {
-    const children = fs.readFileSync(`/proc/${child.pid}/task/${child.pid}/children`, "utf8").trim();
+    const children = await linuxChildPids(child.pid);
     const paths = children ? children.split(/\s+/).map((pid) => fs.readlinkSync(`/proc/${pid}/exe`)) : [];
     const native = paths.filter((value) => path.basename(value) === "mmcg");
     assert.equal(native.length, 1, `expected one native mmcg child of ${child.pid}: ${paths}`);

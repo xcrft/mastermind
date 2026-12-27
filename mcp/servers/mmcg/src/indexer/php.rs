@@ -233,57 +233,45 @@ fn walk(
 
 /// `use Foo\Bar;` / `use Foo\Bar as Baz;` / `use Foo\{A, B as C};`.
 fn collect_use(decl: &Node, source: &[u8], pending: &mut PendingFile, module_index: usize) {
-    let line = line_of(decl);
-    let Some(text) = node_text(decl, source) else {
-        return;
-    };
-    let raw = text.trim().trim_end_matches(';').trim();
-    let after_use = raw.strip_prefix("use").unwrap_or(raw).trim_start();
-    // Skip optional `function ` / `const `.
-    let body = after_use
-        .strip_prefix("function ")
-        .or_else(|| after_use.strip_prefix("const "))
-        .unwrap_or(after_use);
-
-    // Grouped form: `Foo\Bar\{A, B as C}`.
-    if let Some(brace) = body.find('{') {
-        let prefix = body[..brace].trim().trim_end_matches('\\').trim();
-        let inside = body[brace + 1..].trim_end_matches('}').trim();
-        for item in inside.split(',') {
-            emit_use_item(item.trim(), Some(prefix), pending, module_index, line);
+    let mut prefix = String::new();
+    let mut cursor = decl.walk();
+    let mut body = *decl;
+    for child in decl.children(&mut cursor) {
+        match child.kind() {
+            "\\" | "namespace_name" => {
+                prefix.push_str(node_text(&child, source).unwrap_or_default())
+            }
+            "namespace_use_group" => body = child,
+            "namespace_use_clause" => break,
+            _ => {}
         }
-    } else {
-        emit_use_item(body, None, pending, module_index, line);
     }
-}
 
-fn emit_use_item(
-    item: &str,
-    prefix: Option<&str>,
-    pending: &mut PendingFile,
-    module_index: usize,
-    line: u32,
-) {
-    if item.is_empty() {
-        return;
+    let mut cursor = body.walk();
+    for clause in body.named_children(&mut cursor) {
+        if clause.kind() != "namespace_use_clause" {
+            continue;
+        }
+        let mut names = clause.walk();
+        let Some(path) = clause
+            .named_children(&mut names)
+            .find(|child| matches!(child.kind(), "name" | "qualified_name"))
+            .and_then(|child| node_text(&child, source))
+        else {
+            continue;
+        };
+        let leaf = clause
+            .child_by_field_name("alias")
+            .and_then(|alias| node_text(&alias, source))
+            .unwrap_or_else(|| path.rsplit('\\').next().unwrap_or(path));
+        push_import(
+            pending,
+            module_index,
+            leaf.to_owned(),
+            Some(format!("{prefix}{path}")),
+            line_of(&clause),
+        );
     }
-    let (raw_path, alias) = if let Some((p, a)) = item.split_once(" as ") {
-        (p.trim(), Some(a.trim()))
-    } else {
-        (item, None)
-    };
-    let full_path = match prefix {
-        Some(p) => format!("{p}\\{raw_path}"),
-        None => raw_path.to_string(),
-    };
-    let leaf = alias.map(str::to_string).unwrap_or_else(|| {
-        full_path
-            .rsplit('\\')
-            .next()
-            .unwrap_or(&full_path)
-            .to_string()
-    });
-    push_import(pending, module_index, leaf, Some(full_path), line);
 }
 
 fn leaf_and_path(node: &Node, source: &[u8]) -> Option<(String, Option<String>, Option<String>)> {
@@ -418,6 +406,40 @@ mod tests {
         assert!(imports
             .iter()
             .any(|(n, p)| *n == "C" && *p == Some("App\\Sub\\B")));
+    }
+
+    #[test]
+    fn resolves_each_php_import_clause_and_its_alias() {
+        let path = common::write_tmp(
+            "php",
+            "Imports.php",
+            r#"<?php
+use App\One, App\Two as Other;
+use App\Sub\{Alpha, function helper AS run, const FLAG};
+USE FUNCTION Vendor\format as pretty;
+use \Vendor\Product\{Thing as Item, Widget};
+"#,
+        );
+        let pending = parse_one(&path, path.parent().unwrap(), &PhpExtractor).unwrap();
+        let imports: Vec<_> = pending
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == "imports")
+            .map(|edge| (edge.to_name.as_str(), edge.to_path.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            imports,
+            [
+                ("One", r"App\One"),
+                ("Other", r"App\Two"),
+                ("Alpha", r"App\Sub\Alpha"),
+                ("run", r"App\Sub\helper"),
+                ("FLAG", r"App\Sub\FLAG"),
+                ("pretty", r"Vendor\format"),
+                ("Item", r"\Vendor\Product\Thing"),
+                ("Widget", r"\Vendor\Product\Widget"),
+            ]
+        );
     }
 
     #[test]

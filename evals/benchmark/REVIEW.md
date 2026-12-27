@@ -1,6 +1,10 @@
 # Offline answer review
 
-Use this runbook after a benchmark batch or campaign has run. You export the answers as blinded packets, have reviewers fill an assessment form, import each assessment and compare the arms. The review CLI makes no model calls and doesn't run Git, an indexer or the researched application, except the optional `judge` command, which calls a Claude model.
+After a benchmark run, export the answers without identifying the test
+conditions. Have reviewers fill in the assessment forms, import each form
+and compare the results. Only the optional `judge` command calls Claude.
+The offline steps read saved files without running Git, an indexer or
+the application under study.
 
 You need Python 3.10+, a POSIX host and a task key with structured research fields, as in the [calibration](README.md#calibration-corpus) and [qualification](README.md#qualification-corpus) corpora. Run every command from the repository root.
 

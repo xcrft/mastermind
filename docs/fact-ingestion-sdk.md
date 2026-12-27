@@ -1,14 +1,12 @@
 # Fact ingestion
 
-You can import scanner findings, coverage, test results, traces or your own
-analysis as a JSON manifest bound to one Git revision. Mastermind validates and
-stores the dataset, and Lens, review export, `query facts` and the `mmcg_facts`
-MCP tool show it next to the codegraph. Producer code never runs inside
-Mastermind.
+Import coverage, test results, traces or findings for a specific Git
+revision. Lens, review exports, `query facts` and `mmcg_facts` show them
+alongside the code they describe.
 
-The manifest format is `mastermind-facts/v1`, defined by the
-[public schema](../schemas/mastermind-facts-v1.schema.json). It supports
-annotations and relationships.
+For a custom tool, export annotations and relationships as JSON using the
+[`mastermind-facts/v1` schema](../schemas/mastermind-facts-v1.schema.json).
+Mastermind reads the file without loading your tool.
 
 ## Import an existing report
 

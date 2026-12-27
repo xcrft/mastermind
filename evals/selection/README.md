@@ -1,18 +1,18 @@
 # Skill selection
 
-A host picks a skill or subagent from its name and description alone, before
-it reads the body. Two tools look at that choice:
+A client sees each skill’s name and description before it reads the
+instructions. To check a description change, choose the test that answers
+your question.
 
-- `python -m evals.selection` checks the case list and the catalogue. It runs
-  without a model and is part of `just check`. It never decides which choice a
-  prompt should get, so a green run says nothing about routing quality.
-- The `selection` suite in [behavioural evals](../behavior/README.md) sends the
-  prompts to Claude. That is the only thing here that measures picks.
+| Question | Check |
+|---|---|
+| Do the cases and catalogue agree with the files on disk? | `python3 -m evals.selection`, also run by `just check`. No model calls |
+| Which skill does Claude pick for a prompt? | The `selection` suite in [behavioral evaluations](../behavior/README.md) |
 
 The cases live in [`../behavior/cases/selection.jsonl`](../behavior/cases/selection.jsonl).
 [`catalogue.md`](catalogue.md) is the system prompt for model runs. It lists
 every skill and every subagent, because Claude Code sees both. It is built from
-the descriptions, so run `python -m evals.selection --write` after you change
+the descriptions, so run `python3 -m evals.selection --write` after you change
 one, or the check fails.
 
 ## A case
@@ -48,7 +48,7 @@ one, or the check fails.
 | Lexical plausibility | the expected choice does not score above every rejected one on shared description words, and no `lexical_exception` explains why. A `none` case fails when some choice shares too many words with it. An exception the words do not need also fails |
 | Conflicts | a `sel-conflict-` case has no `tie_break`, the cited text is not in a rejected choice's `Not for ... (use <winner>)` clause or only in the winner's trigger, the winner sends that text back to the loser, or the prompt matches the winner's hand-off to the loser as well as the cited clause |
 | Known neighbours | a pair in `ADJACENT_PAIRS` has no conflict case that expects one and rejects the other |
-| Trigger overlap | two `Use when` clauses share 20% or more of their words and no case expects one and rejects the other. A link between the descriptions no longer excuses it |
+| Trigger overlap | two `Use when` clauses share 20% or more of their words and no case expects one and rejects the other. Linking the descriptions does not resolve the overlap |
 | Hand-offs | a core skill hands off to a skill core does not install, or three or more skills hand a prompt on in a loop |
 | Coverage | a core skill has fewer than two cases for it or two against it, or another skill fewer than one |
 | Leak rate | more than one third of positive cases, in the corpus or in the held-out split, share two or more rare description words only with the expected choice, or a `-paraphrase` case shares any rare word with it |

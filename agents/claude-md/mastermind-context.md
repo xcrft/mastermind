@@ -1,6 +1,6 @@
 ---
 name: mastermind-context
-description: Project-level CONTEXT.md template — accumulated institutional memory for the Mastermind workflow (identity, active goals, decision log, gotchas, glossary, external dependencies, don't-touch list). Lives at the project root alongside CLAUDE.md. Updated by the planner during post-flight semantic review when work surfaces something worth preserving across sessions.
+description: Template for CONTEXT.md. Record project goals, decisions and constraints that readers cannot infer from the code.
 metadata:
   version: 0.2.0
   authors:
@@ -12,32 +12,10 @@ metadata:
 ---
 
 <!--
-  Project-level CONTEXT.md template — institutional memory for the Mastermind workflow.
-
-  HOW TO USE
-  - Copy the body below (everything after the next ─── marker) to <project-root>/CONTEXT.md
-  - Delete sections that don't apply
-  - The planner (via `mastermind-task-planning` skill) updates this file during
-    post-flight semantic review when new discoveries surface (decisions, gotchas,
-    glossary entries)
-  - The agent reads CONTEXT.md on session start (via a pointer in CLAUDE.md)
-
-  WHAT BELONGS HERE
-  - Things that are TRUE about the project but NOT derivable from the code
-  - Decisions, their dates, and *why* — so the audit trail survives author handoff
-  - Surprises discovered during work — "we tried X, it broke because Y"
-  - Domain terms that mean something specific in this codebase
-
-  WHAT DOES NOT BELONG HERE
-  - Style conventions, command lists, architecture — those go in CLAUDE.md
-  - Ephemeral state — current in-progress work (use `.mastermind/tasks/`)
-  - Anything inferable by reading the code or `git log`
-  - Sycophancy ("the team is amazing"), trivia, generic best practices
-
-  GROWTH RULE
-  - Prune the Active goals section regularly — finished goals leave, they don't accumulate
-  - Decision log and Gotchas grow append-only — past decisions are reference, not clutter
-  - If a section gets longer than ~50 entries, archive the oldest half to `CONTEXT-archive-<YYYY>.md`
+Copy the marked section to CONTEXT.md in the project root. Keep commands and
+style rules in the client instructions and task progress in .mastermind/tasks/.
+When a section exceeds about 50 entries, move the oldest half to
+CONTEXT-archive-<YYYY>.md and link to it.
 -->
 
 <!-- ─── COPY FROM HERE ─── -->
@@ -46,77 +24,49 @@ metadata:
 
 ## Identity
 
-**What it is:** <one or two sentences — be specific about scope>
+**Purpose:** <What the project does and where its scope ends>
 
-**What it is not:** <one or two sentences — useful to bound scope; e.g., "not a real-time system", "not for external users yet">
-
-**Primary users:** <internal team / external customers / open-source contributors>
-
----
+**Primary users:** <Who uses it and for what>
 
 ## Active goals
 
-*What this project is trying to achieve right now. Prune as goals complete — this section is not append-only.*
-
-- <Goal 1 — concrete and measurable, e.g., "Ship v2 auth migration by Q3">
-- <Goal 2>
-
----
+- <A current goal and how you will know it is complete>
 
 ## Decision log
 
-*Most recent first. Append-only: supersede old decisions explicitly instead of rewriting history.*
-
 <!--
-Add an entry only for durable knowledge. Use a dated level-three heading and
-fields: Decision, Why, Status, Supersedes, Provenance, Evidence, Alternatives
-rejected, Source, optional Critic verdict, and Reusable lesson.
+Add a dated level-three heading for each decision, newest first. Include
+Decision, Why, Status, Supersedes, Provenance, Evidence, Alternatives rejected,
+Source, Reusable lesson and, if available, Critic verdict. Keep the original
+entry when another decision supersedes it.
 -->
-
----
 
 ## Known gotchas
 
-*Verified surprises discovered during work. Keep empty until one exists.*
-
----
+<!-- Record what triggers the problem and how to avoid it. Keep prior entries. -->
 
 ## Domain glossary
 
-*Terms that mean something specific in this codebase. Keep empty until one exists.*
-
----
+<!-- Define terms that have a specific meaning in this project. -->
 
 ## External dependencies
 
-*Non-derivable constraints for services or vendors. Keep empty until one exists.*
-
----
+<!-- Record service limits and vendor requirements that affect the design. -->
 
 ## Don't-touch list
 
-*Code or areas with verified hidden constraints. Keep empty until one exists.*
-
----
+<!-- Name the affected files and explain what depends on them. -->
 
 ## How this file gets updated
 
-The planner (`mastermind-task-planning` skill) appends to this file during post-flight semantic review when work surfaces something worth preserving across sessions:
+During task review, the planner removes completed goals and adds any decisions
+or constraints that future maintainers need. Link technical claims to evidence.
+Approval records who agreed to a decision.
 
-| Discovery type | Section to update |
-|---|---|
-| Non-trivial design decision the critic agreed with | Decision log |
-| Workflow surprised by something — "almost broke X" | Known gotchas |
-| New term that took explaining during brainstorming | Domain glossary |
-| New external dependency added | External dependencies |
-| Code area found to have hidden constraints | Don't-touch list |
+For structured tasks, submit the Context and Lesson decisions with
+`mastermind review-task submit`. Both must be `no_change` to finish.
 
-After a completed task, resolve its `history-review.md`: mark Context and Lesson
-as `updated` or `not applicable` and record the reason. Never add an entry only
-to make the review green.
-
-Approval proves that an authorized person accepted a decision. It does not prove
-that a runtime, security, performance, or compatibility claim is technically
-true; those claims need their own evidence.
+Only legacy tasks need edits to `history-review.md`. Keep the audit snapshot,
+mark Context and Lesson as `updated` or `not applicable` and explain why.
 
 <!-- ─── COPY TO HERE ─── -->

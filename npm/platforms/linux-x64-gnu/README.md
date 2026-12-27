@@ -1,7 +1,6 @@
 # @xcraftmind/mmcg-linux-x64-gnu
 
-The native Mastermind engine for **Linux x64 with glibc**.
+Native Mastermind binary for **Linux x64 with glibc**.
 
-You normally never install this package directly. npm selects it automatically
-for [`@xcraftmind/mastermind`](https://www.npmjs.com/package/@xcraftmind/mastermind),
-which provides the `mastermind` and `mmcg` commands.
+Install [`@xcraftmind/mastermind`](https://www.npmjs.com/package/@xcraftmind/mastermind).
+npm selects this binary automatically for the `mastermind` and `mmcg` commands.

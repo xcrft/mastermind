@@ -1,15 +1,14 @@
 # Agents
 
-Claude Code roles for research, implementation and review. Portable task
-behavior lives in [skills](../skills/). These files also depend on Claude Code's
-delegation runtime.
+Claude Code can delegate research, implementation and review to the roles
+below. For instructions that also work in Codex, see [skills](../skills/).
 
 | Directory | Contents |
 |---|---|
-| [`subagents/`](subagents/) | Spawnable Claude Code subagents with bounded responsibilities |
+| [`subagents/`](subagents/) | Role definitions and tool permissions for Claude Code |
 | [`claude-md/`](claude-md/) | Project-level `CLAUDE.md` and `CONTEXT.md` templates |
-| [`blocks/`](blocks/) | Shared paragraphs copied verbatim into skills and subagents; not installed on their own |
-| [`instructions/`](instructions/) | Source-routing instruction variants compared by the [context-routing benchmark](../evals/benchmark/README.md); not installed |
+| [`blocks/`](blocks/) | Shared instructions copied into each role that needs them |
+| [`instructions/`](instructions/) | Prompts used only in the [research benchmark](../evals/benchmark/README.md) |
 
 ## Choose a role
 

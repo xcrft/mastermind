@@ -4,7 +4,7 @@ version = "5.3.2"
 edition = "2021"
 rust-version = "1.96"
 build = "build.rs"
-description = "Mastermind Codegraph — fast multi-language code indexer (Python, TypeScript, JavaScript, Vue SFC, Rust, C#, Go, Java, PHP, C/C++) with MCP interface. Truth layer for AI coding agents."
+description = "Index code locally and trace calls and imports through the CLI or MCP. Supports Python, TypeScript, JavaScript, Vue SFC, Rust, C#, Go, Java, PHP and C/C++."
 authors = ["mastermind"]
 license = "MIT"
 repository = "https://github.com/xcrft/mastermind"
@@ -13,7 +13,6 @@ readme = "README.md"
 keywords = ["mcp", "codegraph", "indexer", "tree-sitter", "ai-agents"]
 categories = ["development-tools", "command-line-utilities", "parser-implementations"]
 publish = ["crates-io"]
-# Keep the published tarball small — exclude build output, smoke fixtures, etc.
 exclude = [
     "target/*",
     "assets/lens/*.test.cjs",
@@ -49,7 +48,6 @@ tree-sitter-php = "0.26"
 tree-sitter-cpp = "0.23"
 tree-sitter-html = "0.23"
 
-# Data-parallel iterator — used to parse multiple files concurrently.
 rayon = "1.12"
 
 # Cross-platform filesystem watcher for `mmcg watch`.

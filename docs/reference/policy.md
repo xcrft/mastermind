@@ -1,9 +1,9 @@
 # Policy as code
 
-`mastermind policy check --since REF` checks a change against architecture rules
-that the repository keeps in `mastermind-policy.yml`. It exits nonzero for a
-violation or for incomplete required evidence, so it can gate a pull request.
-The evaluator runs no Rego, OPA daemon, network call or general-purpose runtime.
+Put project rules in `mastermind-policy.yml`. Use `mastermind policy check`
+to check a diff locally or in a pull request. The command exits nonzero
+if a rule fails or the required data is incomplete. It needs no network
+connection or policy server.
 
 ```bash
 mastermind index .

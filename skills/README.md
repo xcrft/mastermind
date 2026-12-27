@@ -1,19 +1,18 @@
 # Skills
 
-Portable task capabilities included in the npm workflow bundle. Use the skill
-that matches the work. Claude Code-specific roles are listed in
-[agents](../agents/). `mastermind init` installs them, and
-`mastermind update --workflow-only` refreshes them, see
-[getting started](../docs/getting-started.md).
+Run `mastermind init` to install skills for Claude Code or Codex.
+Use `mastermind update --workflow-only` to refresh them. See
+[Getting started](../docs/getting-started.md) to choose a profile
+and [Agents](../agents/) for roles specific to Claude Code.
 
-`just validate` checks this catalogue and bundle staging against the shipped
-`SKILL.md` files.
+After editing a `SKILL.md` file, run `just validate` to check the catalogue
+and the files included in the npm package.
 
-## Move a task from request to evidence
+## Plan, implement and check a change
 
 | Skill | Description |
 |---|---|
-| [`mastermind-agent-handoff`](workflow/mastermind-agent-handoff/SKILL.md) | Selects effort and applies it to ordinary agent spawns with a bounded context packet. |
+| [`mastermind-agent-handoff`](workflow/mastermind-agent-handoff/SKILL.md) | Chooses a reasoning effort and passes the task details to a new agent. |
 | [`mastermind-task-planning`](workflow/mastermind-task-planning/SKILL.md) | Selects Direct, Verified or Strict and writes the task contract. |
 | [`mastermind-task-executor`](workflow/mastermind-task-executor/SKILL.md) | Implements the approved contract and writes `executor-report.md`. |
 | [`mastermind-codegraph-research`](workflow/mastermind-codegraph-research/SKILL.md) | Uses mmcg to discover symbols and inspect repository structure. |
@@ -37,7 +36,7 @@ that matches the work. Claude Code-specific roles are listed in
 |---|---|
 | [`no-ai-slop-comments`](coding/no-ai-slop-comments/SKILL.md) | Reviews new comments while preserving useful rationale. |
 
-## Review what actually changed
+## Review a change
 
 | Skill | Description |
 |---|---|

@@ -1,6 +1,11 @@
 # Refiner evaluation
 
-This runs the 40 synthetic multilingual cases in `cases.jsonl` through the production refiner parser and records how the processor's output compares with the author's labels. You pick the processor, because the harness never chooses a provider or credentials. The ordinary Python tests use disposable processors and make no model calls. From the repository root:
+Compare the refiner’s answers with the labels for the 40 multilingual
+examples in `cases.jsonl`. The runner uses the production parser. You
+choose the processor and supply any credentials it needs. The Python
+unit tests use local stand-ins and do not call a model.
+
+From the repository root, run
 
 ```sh
 python3 -m evals.intake --binary /absolute/path/to/mmcg \

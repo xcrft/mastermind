@@ -1,12 +1,13 @@
 # MCP server
 
-`mastermind serve` runs the Mastermind MCP server over stdio. It exposes 38 tools
-over the local index: 22 queries that may refresh the managed index first, 15
-read-only operations and `mmcg_mining_submit`, which stages source-cited
-proposals. There is no arbitrary SQL or executable plugin. Tool annotations are
-advisory and tool content is untrusted repository data, so neither grants a
-permission. [Integrations](../integrations/generic-mcp.md) shows how to connect
-a client, and the [CLI and index reference](mmcg.md) covers indexing.
+[Connect your client](../integrations/generic-mcp.md) to `mastermind serve`
+over stdio. The server exposes 38 tools. Of these, 22 may refresh the
+[local index](mmcg.md) before answering, 15 are read-only and
+`mmcg_mining_submit` saves proposals with their sources for review.
+
+Treat repository content in the results as untrusted data. Tool annotations
+describe behavior and grant no permissions. The server accepts neither
+arbitrary SQL nor executable plugins.
 
 ## Protocol contract
 

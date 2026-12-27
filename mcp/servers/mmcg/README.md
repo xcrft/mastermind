@@ -1,6 +1,6 @@
 ---
 name: mmcg
-description: Mastermind Codegraph, a local multi-language code indexer for Python, TypeScript/TSX, JavaScript/JSX, Vue SFC, Rust, C#, Go, Java, PHP, and C/C++. Stores symbols, calls, imports, evidence, and project history in SQLite and exposes bounded MCP tools.
+description: Index a local repository and query its symbols, calls, imports and documentation from the command line or an MCP client.
 metadata:
   version: 5.3.2
   authors:
@@ -24,79 +24,74 @@ metadata:
 
 # mmcg (Mastermind Codegraph)
 
-mmcg indexes repository symbols, calls, imports and project evidence into a
-local SQLite database. The CLI, the MCP server and the Lens UI read it to show
-structure, change impact and verification evidence. It supports Python and
-type stubs, TypeScript/TSX, JavaScript/JSX, Vue SFC, Rust, C#, Go, Java, PHP
-and C/C++.
+`mmcg` builds a SQLite index of your code. Use it to look up definitions,
+find callers or check which tests might be affected by a change. These
+commands run locally without a model.
+
+The parser supports Python and type stubs, TypeScript/TSX, JavaScript/JSX,
+Vue SFC script blocks, Rust, C#, Go, Java, PHP and C/C++.
 
 ## Install
 
-With Cargo and Rust 1.96 or later:
+With Rust 1.96 or later, run
 
 ```bash
 cargo install mmcg --locked
 mmcg --version
 ```
 
-Cargo installs only `mmcg`. SQLite and tree-sitter are bundled. For the
-`mastermind` command and the workflow skills, install the npm package with
-Node.js 24 or later instead: `npm install -g @xcraftmind/mastermind`.
+SQLite and tree-sitter are bundled. If you also want the `mastermind`
+command and client workflows, install the
+[npm package](https://www.npmjs.com/package/@xcraftmind/mastermind) with Node.js 24 or later.
 
 ## Index and review
 
-Run this inside a Git repository, with `main` replaced by the baseline you want
-to review:
+Run these commands in a Git repository. Replace `charge` with a function
+in your code and `main` with the branch you want to compare against.
 
 ```bash
 mmcg index .
-mmcg map .
+mmcg query callers charge
 mmcg impact --since main
 mmcg ui --since main
 ```
 
-The default index is `.mastermind/mmcg.db`. Indexing is incremental. Use
-`mmcg watch` while editing or `mmcg index . --force` to reparse all files.
+Open the URL printed by `ui` to review the diff in Lens. The index lives
+in `.mastermind/mmcg.db`. Run `mmcg index .` again after edits or leave
+`mmcg watch` running. Use `mmcg index . --force` if a tool changed files
+without updating their modification times.
 
 | Task | Command |
 |---|---|
-| Look up a definition | `mmcg query search PaymentService` |
-| Find callers | `mmcg query callers charge` |
-| Find symbols by plain-language terms, without a model | `mmcg concept "payment retry handler" --top 10` |
-| Check which candidates implement an operation | `mmcg concept-review prepare "payment retry handler" --top 5`, then `mmcg concept-review finish --packet packet.json --assessment assessment.json` |
-| Build a question-specific shortlist | `mmcg repo-map "payment retry handler" --source-sha256 <verified-source-digest> --budget-bytes 1600` |
-| Prepare a role briefing | `mmcg brief --role executor --since main --budget-tokens 2000` |
-| Search project history | `mmcg history "retry policy"` |
-| Add compiler-resolved evidence | `mmcg enrich --scip index.scip` |
-| Add declarative facts | `mmcg enrich --facts facts.json` |
+| Show the project structure | `mmcg map .` |
+| Look up a definition by name | `mmcg query search PaymentService` |
+| Find code when you don’t know its name | `mmcg concept "payment retry handler" --top 10` |
+| Look up a decision | `mmcg history "retry policy"` |
+| Import compiler results | `mmcg enrich --scip index.scip` |
+| Import facts from another tool | `mmcg enrich --facts facts.json` |
 
 ## Connect an agent
 
+Preview the Claude Code registration, then apply it if the command and
+arguments look right.
+
 ```bash
-mmcg setup claude --scope user          # preview
-mmcg setup claude --scope user --write  # apply
+mmcg setup claude --scope user
+mmcg setup claude --scope user --write
 ```
 
-For direct stdio use, run `mmcg serve`. Structural MCP queries may refresh the
-managed index before they read it, and a custom index needs an explicit
-refresh. The only other write is a task-mining submission. Other clients are
-covered in
-[getting started](https://github.com/xcrft/mastermind/blob/main/docs/getting-started.md#register-mcp-without-init)
-and [other MCP clients](https://github.com/xcrft/mastermind/blob/main/docs/integrations/generic-mcp.md).
+For [other clients](https://github.com/xcrft/mastermind/blob/main/docs/integrations/generic-mcp.md),
+use `mmcg serve` over stdio. Structural queries can refresh the default index.
+If you chose a custom index, refresh it yourself.
 
 ## Read the results
 
-| Result | Limits |
-|---|---|
-| Default graph | Syntactic, with gaps for name collisions, dynamic dispatch, reflection, generated code and cross-language calls |
-| SCIP | Compiler evidence, labeled separately |
-| Imported facts | Source and revision metadata, with no plugin code loaded |
-| Unreferenced symbols | Candidates for review. Code can still run through paths the graph misses |
-| Candidate tests | Suggested coverage. No test has run |
-| Stale inputs, omissions and work limits | Reported in the result. `query`, `map`, `repo-map` and `impact` print a stale-index warning on stderr |
+A caller match is a place to look. Two definitions can share a name, and
+dynamic calls may be missing. Check the source before removing an apparently
+unused symbol. The suggested tests still need to run.
 
-Indexing, queries and Lens run locally with no model calls. Native execution,
-review and persona analysis use the client or provider you select.
+If the CLI reports a stale index, run `mmcg index .` and repeat the query.
+Lens opens the index read-only. `impact` refuses a stale source tree.
 
 ## Reference
 

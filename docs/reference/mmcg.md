@@ -1,14 +1,12 @@
 # mmcg CLI and index
 
-`mmcg` builds a local SQLite index of a repository's symbols, calls and imports.
-The CLI, the [MCP server](mcp.md) and [Lens](lens.md) all read that index. This
-page lists the commands, what gets indexed, freshness, environment variables and
-limits. Start with [Getting started](../getting-started.md) if you have not
-installed it yet.
+The CLI, [MCP server](mcp.md) and [Lens](lens.md) read the same local
+SQLite index of symbols, calls and imports.
 
-`mastermind` and `mmcg` are the same binary. The npm package installs both
-names and a Cargo install provides only `mmcg`. Examples use `mastermind`, and
-`mastermind COMMAND --help` lists every argument.
+The [npm package](../getting-started.md) installs `mastermind` and `mmcg`.
+Both launch the native binary. The `mastermind` wrapper also handles
+workflow installation and updates. If you installed with Cargo, use
+`mmcg` for the native commands below. Run `mmcg --help` for the full list.
 
 ## CLI commands
 
@@ -52,30 +50,31 @@ mastermind query imported-by collections.abc.Iterable --match-kind path
 mastermind query impact extract --depth 3
 ```
 
-`index` is incremental. It reparses a file when its mtime differs from the
-stored one in either direction, and `--force` reparses every file, for example
-after a writer kept the exact mtime while it changed content. The run ends with
-one summary line:
+Run `mastermind index .` after editing files. It reparses files whose
+modification times changed, even if the new time is earlier. Use `--force`
+when another tool preserves modification times while changing the contents.
 
+The last line summarizes the run.
+
+```text
+indexed 3 (unchanged 124, purged 1, skipped binary 2, skipped large 1, failed 0) / scanned 1247 | 87 symbols | 412 edges | 87 concept rows (orphans purged 0, contract rebuilt false) | 40 documentation entries (languages javascript,python,rust,tsx,typescript, secret omitted 0, size omitted 0, unsupported files 3) | 4 task specs | 84 history entries (skipped 0, truncated false) | 84 ms
 ```
-indexed 3 (unchanged 124, purged 1, skipped binary 2, skipped large 1, failed 0) / scanned 1247 | 87 symbols | 412 edges | 87 concept rows (orphans purged 0, contract rebuilt false) | 40 documentation documents (languages javascript,python,rust,tsx,typescript, secret omitted 0, size omitted 0, unsupported files 3) | 4 task specs | 84 history entries (skipped 0, truncated false) | 84 ms
-```
 
-`index` and `ci` exit 1 when any source fails, after they print the failed
-paths. The rest of the run is still committed.
+If `failed` is greater than zero, `index` and `ci` print the affected paths
+and exit 1. Successfully indexed files stay in the database.
 
-If `doctor` reports incomplete history, check `skipped` and `truncated` beside
-`history entries` and the [history limits](mcp.md#history-search). A Markdown
-example that assigns a literal token can exclude the entire guide from the
-index. Describe the parameter without a value and run `mastermind index .`
-again. The `secret omitted` count under `documentation documents` covers
-source code documentation separately.
+If `doctor` reports incomplete project history, check `skipped` and `truncated`
+under `history entries` against the [history limits](mcp.md#history-search).
+For example, a token assignment in a Markdown example can exclude the entire
+guide. Describe the parameter without a value and reindex. The `secret omitted`
+count under `documentation entries` applies separately to source code comments.
 
-Every `query`, `map`, `repo-map` and `impact` first compares the source tree
-with the index and warns on stderr when the index is not current. The check
-walks the whole source inventory, so on a large repository it can take seconds
-per command. `--skip-freshness-check` leaves the walk out and prints
-`freshness check skipped` on stderr instead:
+### When to skip the freshness check
+
+By default, `query`, `map`, `repo-map` and `impact` scan the source tree
+before answering. On a large repository the scan can take seconds. If you
+maintain a mirror that runs `index` after every fetch, you can skip that scan.
+Keep the default in a working checkout.
 
 ```bash
 mastermind query --skip-freshness-check callers commit_file
@@ -83,65 +82,49 @@ mastermind map --skip-freshness-check
 mastermind impact --since main --skip-freshness-check
 ```
 
-For `query` the flag goes before the subcommand. For the other commands it goes
-after the command name.
+For `query`, put the flag before the subcommand. Each command prints
+`freshness check skipped` on stderr.
 
-| Index | Answer with the flag |
+| With `--skip-freshness-check` | What to expect |
 |---|---|
-| Current with the files | The same answer as without it |
-| Behind the files: a file was changed, added or deleted after `index` | `query`, `map` and `repo-map` give the old answer, with no warning. `impact` exits 1 with `index_stale` |
-| Built by an older extractor | The repository's own index is rebuilt first, as without the flag, because that check is one metadata read |
-| Missing or with an old schema | The same error and exit 1 as without it |
-
-The flag saves only the time of the scan. The gain is largest for `query` and
-`repo-map`. `map` and `impact` do more work of their own, so they gain less.
-
-`impact` keeps its own check of the source files against the index, and the
-flag does not skip it. See [change impact freshness](#change-impact-freshness).
-
-Use the flag only when the index is built after every change, such as a mirror
-that runs `index` after each fetch. Never use it on a working tree.
+| `query`, `map`, `repo-map` | Results can be out of date without a stale-index warning |
+| `impact` | [Checks the graph separately](#change-impact-freshness) and exits 1 with `index_stale` if a source changed |
+| Older extractor | A default index still rebuilds automatically |
+| Missing index or incompatible schema | The command still fails |
 
 ### Index from an older extractor
 
-When a release changes the extractors, an existing index holds rows the new
-extractors would not write. `query`, `map`, `repo-map` and `impact` rebuild
-such an index before they answer, so the answer is never from the old rows.
-They print `re-indexed: the index was built by an older extractor, ...` on
-stderr, and stdout stays the same. The rebuild is `mastermind index .` with
-the same rules, on the repository's own `ROOT/.mastermind/mmcg.db` only. It
-runs even with `--skip-freshness-check`.
+After an upgrade, `query`, `map`, `repo-map` and `impact` can rebuild the
+default index before answering. A message beginning `re-indexed:` goes to
+stderr. Only `<root>/.mastermind/mmcg.db` qualifies. The root is the working
+directory for the first three commands and `--root` for `impact`. An empty
+index stays empty.
 
-The rebuild never writes the live index while it indexes. It copies the index
-to `.mastermind/mmcg.db.rebuild`, re-indexes the copy, and copies it back in one
-SQLite transaction only when every file indexed. A failed, interrupted or
-killed rebuild leaves the old index as it was. The next rebuild removes a copy
-that a killed one left. The copy back holds the index writer lock, so a
-`mastermind index`, an MCP refresh or a watcher update that starts during it
-waits for it, and one that ran while the copy was indexed stops the copy back
-instead of being overwritten. A raw SQL write that skips the writer lock is not
-covered after that check. A cancel does not stop the copy back, because SQLite
-does not check for an interrupt inside a backup step. The copy back finishes
-and the request then reports the cancel.
+| Error | What happened | What to do |
+|---|---|---|
+| `index_stale` | The index is custom, belongs to another root or could not be rebuilt | Check the root and failed paths, then run `mastermind index .` with the correct index path |
+| `index_busy` | Another rebuild is running or a writer held the lock for over 30 seconds | Wait for the writer to finish and retry |
+| `index_rebuild_required` | The rebuild exceeded `MMCG_QUERY_BUDGET_MS` | Run `mastermind index .` without a time limit or raise the query budget. The default is 60 seconds and `0` removes the limit |
 
-`.mastermind/mmcg.db.rebuild.lock` and `.mastermind/mmcg.db-writer.lock` stay
-after a run. They are the locks that keep two rebuilds, and two writers, apart.
-Removing a lock file would let a process that opened the old file and one that
-creates a new one both hold the lock. A second rebuild while one runs fails as
-busy.
+These errors return exit code 1. `impact` prints just the code. The other
+commands add details after it.
 
-| Case | Result |
-|---|---|
-| The repository's own index | Rebuilt, then the command answers |
-| A custom `--index` that is not `ROOT/.mastermind/mmcg.db`, or the index of another repository, such as `--index ../other/.mastermind/mmcg.db` | Not touched. The repository is the working directory for `query`, `map` and `repo-map` and `--root` for `impact`. `impact` exits 1 with `index_stale`. The other commands exit 1 with an error that starts with `index_stale:` |
-| Another process holds the index writer lock for more than 30 seconds, or runs a rebuild | The old index stays. `impact` exits 1 with `index_busy`. The other commands exit 1 with an error that starts with `index_busy:`. Retry the command |
-| Another writer, such as `mastermind index .`, writes the index while the copy is indexed | The copy is dropped. When that writer left the index current, the command answers from it. Otherwise it fails with `index_stale` as below |
-| The rebuild fails, such as a file that cannot be indexed | The same exit 1 and `index_stale`, and the old index stays unchanged |
-| The rebuild does not fit `MMCG_QUERY_BUDGET_MS` (default 60 seconds, `0` is no limit) | The old index stays. `impact` exits 1 with `index_rebuild_required`. The other commands exit 1 with an error that starts with `index_rebuild_required:`. Run `mastermind index .`, which has no budget, or raise the budget |
-| An index with no indexed files | Not rebuilt. The command reports the empty index as before |
+#### What happens to the database
 
-The MCP server does the same for its managed index. See
-[managed index refresh](mcp.md#managed-index-refresh).
+Mastermind indexes a copy at `.mastermind/mmcg.db.rebuild`. It replaces the
+live contents in one SQLite transaction only after every file succeeds.
+If indexing fails or the process stops, the next attempt discards the
+unfinished copy.
+
+If another writer updates the database during the scan, the rebuild
+discards its copy. The query uses the other writer’s index if it is current
+and reports `index_stale` otherwise. The final copy holds the writer lock.
+SQLite finishes that step before reporting cancellation. Direct SQL writes
+outside the locking protocol can still conflict.
+
+Leave `mmcg.db.rebuild.lock` and `mmcg.db-writer.lock` in place. Removing
+a lock file can let two processes lock different files at the same path.
+See also [how MCP refreshes an index](mcp.md#managed-index-refresh).
 
 ### Which files get indexed
 
@@ -172,44 +155,43 @@ inventory.
 | `concept`, `concept-review` | `<repository root>/.mastermind/mmcg.db` |
 | Override | `--index <path>` or `MMCG_INDEX_PATH`. Both skip the Git and leftover checks, so `mastermind doctor` warns when a project MCP config, `.vscode/mcp.json` included, sets `MMCG_INDEX_PATH` or passes `--index` in `args` |
 
-The index records its canonical project root on the first run and rejects any
-other root before a write, so use a separate `--index` for another root. In a
-Git work tree, an index with no recorded root and no graph rows, as a `serve`
-session that ended before its first index finished leaves it, is bound by the
-next run on that root, `serve` included. Emptiness compares the file with the
-whole schema a fresh index builds in memory, read from `sqlite_master` and
-SQLite's pragmas: tables, column types, defaults and keys, indexes, `WITHOUT
-ROWID`, `STRICT`, foreign keys, triggers, views and virtual table arguments.
-Every user table may hold no rows, except `meta` and the shadow tables of real
-FTS5 virtual tables, which are found from their `CREATE VIRTUAL TABLE ...
-USING fts5` entries, not from a name pattern. Any difference counts as data
-even when every table is empty, so that leftover is not claimed. A leftover
-from another schema version, or with another `user_version` or
-`application_id`, answers `schema_incompatible` and names its schema version
-and the one this mastermind uses. An older one is migrated in memory first,
-and an empty one is still claimed. An unrooted file that still holds graph rows or such planted
-objects is not claimed and not served. The answer is `leftover_unrooted`
-(leftover index has data but no root). In a Git work tree, a leftover that
-records another root stays unread. CLI index commands (`status`, `query`,
-`map` and the other default-index commands) exit non-zero with `index_stale`
-and do not print that foreign data, as MCP already does. Outside a Git work
-tree, `serve` does not create `.mastermind/mmcg.db`. A leftover file there is
-left as it is, even when it records this folder or another root, and index
-tools and default-index CLI commands answer `not_a_repository` (outside a Git
-work tree) instead of opening it. `doctor` and `engram` still run: `doctor` reports leftover or index problems
-in its checks, and `engram` still reviews lessons. If Git is missing, the
-probe times out, or Git fails in a folder with a `.git` entry in it or above
-it, the answer is `git_unavailable`. `mmcg_effort_route` and `mmcg_profile` still run.
-`mastermind index .` still indexes a folder that is not a Git work tree, but
-it refuses an unrooted leftover before a writable open, so it does not create
-`-wal` or `-shm` beside that file. `serve --root` through a symlink to a work
-tree follows that directory as `cd` would.
-It
-also stores its schema, extractor contract (`mmcg-extractors-v13`) and concept
-contract (`mmcg-concepts-v5`). After an upgrade changes one, the next `index`
-rebuilds what it needs. An index written by a newer mmcg is refused on every
-open. `status` checks source and history freshness within 30 seconds, and
-`doctor` runs the same scan within 10 seconds.
+Use a separate index for each project. On the first run, the database
+records the canonical path to its root. A symlink passed to `serve --root`
+resolves to the same directory as `cd`.
+
+| Result | What to check |
+|---|---|
+| `index_stale` | The index may belong to another project. Run the command from the right root or select that project's index |
+| `leftover_unrooted` | A database contains data but has no project root. Back it up and move it aside before indexing. Mastermind won't claim or serve it |
+| `schema_incompatible` | Read the versions in the error. A newer database needs a newer binary. Check the root before rebuilding an older index |
+| `not_a_repository` | Start `serve` or the default query in a Git worktree. Outside Git, `serve` leaves the default database untouched |
+| `git_unavailable` | Check that Git is installed and can inspect the repository. A timeout or failed probe can produce this result |
+
+`mastermind index .` also works outside Git. It checks an unclaimed database
+before opening it for writing, so a refused file gets no WAL or shared-memory
+sidecars. You can still run `doctor` and review lessons with `engram`.
+`mmcg_effort_route` and `mmcg_profile` can run when Git is unavailable.
+
+#### Empty databases
+
+If `serve` stops before finishing its first index, it can leave an empty
+database without a project root. The next run in a Git worktree can claim
+it only if it matches a fresh database. Mastermind compares tables, columns,
+keys, constraints, indexes, views, triggers, virtual tables and SQLite
+version fields. An older supported schema is migrated in memory for the
+comparison.
+
+Every user table must be empty except `meta` and the internal tables that
+belong to actual FTS5 indexes. A matching table name alone is insufficient.
+An unexpected schema object counts as data even if it has no rows.
+
+#### Versions and time limits
+
+The database records its schema, extractor version (`mmcg-extractors-v13`)
+and concept version (`mmcg-concepts-v5`). Run `mastermind index .` after an
+upgrade to refresh what changed. A binary cannot open an index that requires
+a newer version. `status` allows 30 seconds for the source and history scan.
+`doctor` allows 10 seconds.
 
 ### Language coverage
 
@@ -259,25 +241,28 @@ SARIF rules in [SARIF export](lens.md#sarif-export).
 
 ### Change impact freshness
 
-`impact` answers from the whole graph, so it refuses an index that is behind
-any source file, not only the files in the `--since` diff. A complete `index`
-run records the commit `HEAD` names and the source files that differ from it,
-staged, unstaged or untracked. `impact` asks Git which paths differ from that
-commit now, adds the recorded paths and the `--since` diff, and compares each
-source file among them with the index by SHA-256. This runs with or without
-`--skip-freshness-check`. The index also records a fingerprint of its file rows
-outside the recorded list. Every write by this version keeps the list and the
-fingerprint current. A row changed by mastermind 5.0.0 or older no longer
-matches the fingerprint, so `impact` treats the index as having no recorded
-commit.
+An unchanged caller can affect the result. For that reason, `impact` checks
+the whole project even when the diff is small and `--skip-freshness-check`
+is set.
 
-| Case | Result |
+A complete `index` records `HEAD`, the paths that differ from it and a
+fingerprint of the remaining file rows. `impact` compares source digests
+for the recorded paths, paths Git reports as changed since that commit
+and paths in the requested diff. This includes staged, unstaged and
+untracked files. A write from `watch` adds the affected path to the list.
+
+| File state | Result |
 |---|---|
-| A source file changed, added or deleted after `index`, committed or not | Exit 1, `index_stale` |
-| A file with no extractor, such as `notes.txt` | Not compared. The index never holds it, so it cannot make the graph old |
-| A source the indexer skips: binary, larger than 5 MiB, not a regular file, or under a skipped directory | Not stale while the index has no row for it |
-| `watch` or another single-file write after `index` | Its path joins the recorded list, so it is still compared |
-| No recorded commit: an index from an older mastermind, a file row an older mastermind changed after the commit was recorded, an `index` run that did not finish or ran outside a Git worktree, a commit made during the run, a recorded commit Git no longer has, more than 1,000 recorded paths, or more than 10,000 changed paths | The full source scan decides, with the mtime rule of the freshness check. The next complete `index` records a commit |
+| An indexed source changed or disappeared, or a new source appeared | Exit 1 with `index_stale` |
+| No matching extractor, for example `notes.txt` | Ignored |
+| Binary, over 5 MiB, outside the indexed directories or not a regular file | Ignored if there is no index row for it |
+
+The command falls back to a full scan using modification times when the
+recorded commit or fingerprint is missing or unreliable. This can happen
+after an interrupted run, a commit during the scan, a write by an older
+version, or a change to the available Git history. The same fallback applies
+outside Git, above 1,000 recorded paths or above 10,000 changed paths.
+Run `mastermind index .` in the worktree to record a fresh baseline.
 
 `impact` prints only an error code on stderr and exits 1. Over
 [MCP](mcp.md#managed-index-refresh), `mmcg_change_impact` and

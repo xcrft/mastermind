@@ -1,10 +1,11 @@
 # Task runtime contracts
 
-These are the rules `run-task` applies when it approves a task, runs checks,
-launches the native executor and reviewer, and retries. Spec fields and executor
-reports are in [specs, reports and CI](spec-and-report.md). Every receipt here
-is an unsigned local JSON file that records what ran and with which result. It
-says nothing about test quality or whether the change is correct.
+`mastermind run-task` records what ran, which files it used and how each
+check ended. These records are unsigned JSON files on your machine.
+Review the diff to judge whether the tests cover the change.
+
+See [specs and reports](spec-and-report.md) for the input formats and
+[the workflow guide](../workflow.md) for a complete example.
 
 ## Project settings
 

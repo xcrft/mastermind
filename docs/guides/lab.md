@@ -1,11 +1,13 @@
 # Run a measured experiment with question cards
 
-With this guide you keep a measured research question on one Markdown card: the
-plan is frozen before the first measurement, a technical failure stays an
-attempt and never becomes a result, and a claim is promoted only after an
-independent re-score. The Python helper makes no model calls and creates no
-task state. You run the helper directly. Your client supplies the agent for
-an independent review.
+Does a smaller prompt save tokens on the same tasks? Put the question, test
+cases and scoring rule on one Markdown card. Freeze the plan before the
+first run. If a run produces no measurement, mark the attempt `failed` and
+leave the card verdict `unmeasured`. Get an independent score before
+promoting a claim.
+
+Run the Python helper yourself. It makes no model calls and keeps the card
+separate from task state. Use your client to start the independent review.
 
 ## Choose the path
 

@@ -1,12 +1,14 @@
 # Persona evidence: what it proves and how to check it
 
-This page is for maintainers who change mining or extraction. All persona data
-is local and writable by its owner, so none of it attests who wrote something.
-The checks below test control flow, the confidence formula and a synthetic
-detector corpus, and none shows that a claim about a person is true or that a
-profile makes tasks better. Git observations are attributed to an author filter,
-so bots, shared accounts, coauthors, formatters and model help stay attribution
-limits. Collection and review commands are in the [persona reference](persona.md).
+Use these checks when you change how Mastermind extracts preferences.
+They cover control flow, confidence scores and a synthetic set of examples.
+To collect or review a suggestion, use the [persona commands](persona.md).
+
+Profile files can be edited locally. Git filters by author, but shared
+accounts, coauthors, bots, formatters and model assistance can all affect
+what a commit contains. Review the examples before attributing a habit
+to a person. To find out whether the profile improves task results, measure
+those results separately.
 
 ## Git measurement fields
 
@@ -33,7 +35,7 @@ neither side, and commits with neither signal are excluded.
 The score is the lower bound of the Wilson interval with `z = 1.96` and
 `p = A/E`:
 
-```
+```text
 L = (p + z²/(2E) - z sqrt(p(1-p)/E + z²/(4E²))) / (1 + z²/E)
 ```
 

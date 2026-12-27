@@ -1,9 +1,11 @@
 # GitHub audit Action
 
-The Docker Action audits the task contracts a pull request changes and seals
-the result as schema-v3 evidence for an exact repository revision. The example
-workflows keep pull-request analysis apart from privileged publication, so pull
-request code never runs with secrets or write permissions.
+Use this Action to check the task specs changed by a pull request.
+It records the result and the exact Git revision in a schema-v3 audit envelope.
+
+Keep the two example workflows separate. The first runs against pull request
+code with read-only permissions. The second verifies the results before
+publishing them.
 
 ## Set up the workflows
 

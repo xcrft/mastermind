@@ -1,7 +1,7 @@
 {
   "name": "@xcraftmind/mastermind",
   "version": "5.3.2",
-  "description": "Local-first repository context for coding agents: codegraph, cited project knowledge, change impact, and evidence-backed workflows.",
+  "description": "Index code and documentation locally, trace callers and review changes with Claude Code, Codex or another MCP client.",
   "license": "MIT",
   "author": "xcraftmind",
   "type": "module",

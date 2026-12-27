@@ -1,28 +1,24 @@
 # Contributing
 
-This page is for changing Mastermind itself. Run every command from the
-repository root.
+To change Mastermind, run the commands below from the repository root.
+For help installing it in another project, see [Getting started](docs/getting-started.md).
 
 ## Set up
 
-You need Rust through `rustup`, which installs the version
-[rust-toolchain.toml](rust-toolchain.toml) pins with Clippy and rustfmt
-(the crate declares `rust-version = "1.96"` for Cargo users), Node.js 24 or
-newer, Python 3.11 or newer, [`just`](https://github.com/casey/just) and
-`cargo-deny`. On Windows, the native npm update test also needs PowerShell 7
-(`pwsh.exe` on `PATH`) to check which executable each session runs.
+Install `rustup`, Node.js 24 or later, Python 3.11 or later,
+[just](https://github.com/casey/just) and `cargo-deny`. Rustup reads the
+[pinned toolchain](rust-toolchain.toml) and installs Clippy and rustfmt.
+The Windows npm update test also uses PowerShell 7 (`pwsh.exe` on `PATH`).
 
 ```bash
 just bootstrap
 just check
 ```
 
-`bootstrap` creates the Python virtual environment with the pinned validator
-dependencies. `check` runs formatting, Clippy, Rust tests, the repository
-validator, npm and Lens tests, the deterministic eval harness and the
-dependency policy. Run it before you open a pull request, outside any command
-sandbox, because Lens and invocation tests bind local ports and manage process
-groups.
+`bootstrap` sets up the Python environment in `.venv`. Run `just check`
+before pushing. It checks formatting, runs Clippy and the tests, validates
+project files and checks dependencies. Run it outside the command sandbox.
+Lens needs a local port and the CLI tests manage process groups.
 
 ## Run a focused check
 
@@ -66,13 +62,14 @@ information can push a debug build past that.
 
 ## Write the docs
 
-Docs describe current behavior. Each topic has one owning document, and other
-documents link to it. Check every command and flag against the current CLI, and
-use tables for inputs, outputs, limits and failure behavior. History goes in
-the [changelog](CHANGELOG.md), and measurements go in retained reports under
-`evals/baselines/` with their source, revision, corpus, command, environment
-and limits. Agent instructions and their mirrored templates change together,
-and only when the instruction contract changes. Fixture Markdown is test input.
+Write for someone trying to finish a task. Give them a command they can
+try, tell them what to expect and show how to recover if it fails.
+Check flags against `--help`. Link to the reference for details.
+
+Keep release notes in the [changelog](CHANGELOG.md) and measurements with
+their sources and limits in `evals/baselines/`. Treat fixture Markdown as
+test input. If you change a project template, run `just sync-templates`
+and `just validate`.
 
 ## Open a pull request
 

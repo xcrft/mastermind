@@ -1,12 +1,14 @@
 # Concept search
 
-Concept search finds symbols by plain-language terms, such as "payment retry
-handler", with no model, embeddings or network access. `mastermind concept` and
-`mmcg_concept` return lexical candidates. For a question about behavior, use the
-[source review](#review-operation-relevance) (`concept-review prepare` and
-`finish`, or `mmcg_concept_prepare`, `mmcg_read` and `mmcg_concept_finish`). It
-adds candidates from operation bodies, and the calling agent judges each one
-against source.
+If you know what the code does but can’t remember the function name, try
+`mastermind concept "payment retry handler"`. It searches the local index
+using words from your query, without a model, embeddings or a network call.
+
+A name match gives you somewhere to start. To find the function that
+implements the behavior, [inspect the source](#review-operation-relevance)
+with `concept-review prepare` and `finish`. MCP clients use `mmcg_concept`
+for search and `mmcg_concept_prepare`, `mmcg_read` and `mmcg_concept_finish`
+for review.
 
 ## Search by concept
 

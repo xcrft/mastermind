@@ -4,70 +4,72 @@
 [![CI status](https://github.com/xcrft/mastermind/actions/workflows/ci-mmcg.yml/badge.svg)](https://github.com/xcrft/mastermind/actions/workflows/ci-mmcg.yml)
 [![MIT license](https://img.shields.io/badge/license-MIT-4f46e5.svg)](https://github.com/xcrft/mastermind/blob/main/LICENSE)
 
-Mastermind indexes your code and documentation locally, gives coding agents
-that context over MCP and prompt hooks, and checks a task's evidence before the
-task counts as done. This package ships the prebuilt native binary as both
-`mastermind` and `mmcg`, plus the workflow skills for Claude Code and Codex. It
-indexes source code, Markdown and Vue SFC script blocks.
+Use `mastermind` to find callers, inspect a diff or connect Claude Code and
+Codex to a local index. This package includes the native `mmcg` executable
+and the workflow skills. You need Node.js 24 or later.
 
 ## Quick start
 
-You need Node.js 24 or later, and no Rust toolchain. Run this inside your
-repository:
+From the repository you want to explore, run
 
 ```bash
 npm install -g @xcraftmind/mastermind
-mastermind init
-mastermind status --json
+mastermind index .
+mastermind query search PaymentService
 ```
 
-`init` sets up the clients it finds, indexes the repository and saves its
-choices in `.mastermind/setup.json`. Restart the client afterwards and review
-the hook definitions in `/hooks`.
+Replace `PaymentService` with the exact name of a class or function.
+The index covers code, including Vue SFC script blocks, and Markdown.
+To review your changes, run `mastermind ui --since main` and open the
+local URL it prints. Replace `main` with your base branch.
 
-| Command | Purpose |
+## Connect a coding agent
+
+On macOS and Linux, setup enables profile access and lets the active agent
+suggest preferences from your sessions. To skip both, add
+`--mining off --profile-access off` to both `init` commands. On Windows,
+use `--mining off`.
+
+```bash
+mastermind init --dry-run --json
+mastermind init
+mastermind status
+```
+
+The first command previews the clients and settings. The second saves your
+choices in `.mastermind/setup.json` and applies them. Restart your client,
+then run `mastermind doctor` if the server doesn't connect.
+
+## Supported platforms
+
+npm selects a binary for the architecture of Node.js. On Windows ARM64,
+install ARM64 Node.js to run natively.
+
+| System | Architectures |
 |---|---|
-| `mastermind update` | Updates in the existing npm scope and refreshes the installed workflows. `--dry-run` previews with no network calls |
-| `mastermind ui --since main` | Opens the read-only review UI against a Git baseline |
-| `mastermind --help` | Setup and project commands |
-| `mmcg --help` | The complete native CLI |
-
-| Platform | Support |
-|---|---|
-| macOS arm64 or x64 | Native tools, hooks and managed mining |
-| Linux arm64 or x64, glibc or musl | Native tools, hooks and managed mining |
-| Windows arm64 or x64 | Local indexing and client setup with `--mining off`. No native hooks or managed mining |
-
-npm selects the binary for the Node.js architecture. On Windows ARM64, use
-ARM64 Node.js to run natively. An x64 Node.js install selects the x64 binary.
-
-The platform binaries are separate packages, listed in the
-[package manifest](https://github.com/xcrft/mastermind/blob/main/npm/mastermind/package.json).
+| macOS | arm64, x64 |
+| Linux with glibc or musl | arm64, x64 |
+| Windows | arm64, x64. Local indexing and client setup only |
 
 ## Native runtime storage and updates
 
-Both npm launchers run a short native preparation process, then execute an
-immutable native copy under `~/.mastermind/runtimes/v1/`, outside `node_modules`.
-This works on every supported platform. Each copy is bound to the platform
-package, version and native file digest. Operating-system shared locks keep
-active copies, including those used by native background workers, out of
-automatic cleanup. Each launch keeps all active copies and the two newest
-inactive copies per platform.
+```bash
+mastermind update --dry-run
+mastermind update
+```
 
-Sessions started through these launchers keep running during npm updates. New
-sessions use the updated installation. A new launch can still overlap package
-replacement during preparation. If it fails, finish the update and retry the
-launch. Unsafe paths, damaged copies and permission failures stop startup with an
-error instead of running a long-lived command from the npm installation.
+The preview stays offline. The update replaces the package in its original
+npm location and refreshes the workflows. Restart your client to use the
+new version. Active MCP sessions can finish on the previous version because
+the launchers run a private copy under `~/.mastermind/runtimes/v1/`.
 
-The first Windows upgrade may need old MCP sessions stopped once because older
-launchers run the executable inside `node_modules`. Existing direct-native MCP
-registrations need migration too. Preview the appropriate `mastermind setup`
-command, then apply it with `--write`. If setup reports a customized entry,
-save any custom settings you need before using `--write --force` to replace
-the `mmcg` entry. See [update and migration steps](https://github.com/xcrft/mastermind/blob/main/docs/getting-started.md#native-processes-during-an-update).
+If a session fails to start during an update, wait for the update to finish
+and retry. For a locked Windows binary, custom registration or damaged
+runtime, see [update and recovery](https://github.com/xcrft/mastermind/blob/main/docs/getting-started.md#native-processes-during-an-update).
 
 ## Documentation
+
+Run `mastermind --help` for setup commands and `mmcg --help` for the full CLI.
 
 | Guide | Covers |
 |---|---|
@@ -78,5 +80,4 @@ the `mmcg` entry. See [update and migration steps](https://github.com/xcrft/mast
 | [CLI and index](https://github.com/xcrft/mastermind/blob/main/docs/reference/mmcg.md) | Native commands and language coverage |
 | [MCP tools](https://github.com/xcrft/mastermind/blob/main/docs/reference/mcp.md) | The MCP server and its tools |
 
-Cargo package: [mmcg](https://crates.io/crates/mmcg).
-License: [MIT](https://github.com/xcrft/mastermind/blob/main/LICENSE).
+[Cargo package](https://crates.io/crates/mmcg) · [MIT license](https://github.com/xcrft/mastermind/blob/main/LICENSE)

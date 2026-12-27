@@ -1,9 +1,11 @@
 # Python tests
 
-These tests cover the eval harnesses, process supervision and the repository's
-release and audit contracts. They use temporary Git and SQLite repositories and
-fake processors, and make no model calls. Run every command from the repository
-root, after `just bootstrap` once for the pinned validator dependencies.
+Run `just bootstrap` from the repository root, then choose a test below.
+The tests use temporary Git repositories, SQLite databases and local
+stand-ins for model providers. They make no model calls.
+
+Activate the environment with `source .venv/bin/activate` before running
+`python3` commands directly.
 
 | Goal | Command |
 |---|---|

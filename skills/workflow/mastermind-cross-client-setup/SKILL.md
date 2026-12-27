@@ -2,44 +2,63 @@
 name: mastermind-cross-client-setup
 description: Use when installing Mastermind in Claude Code, Cursor, Codex, Continue or another client, or fixing its MCP setup. Not for using Mastermind once installed. Covers project or user scope, previews, updates, removal and doctor checks.
 metadata:
-  version: 0.2.1
+  version: 0.2.2
   authors: [mastermind]
   tags: [workflow, mcp, setup]
 ---
 
-# Mastermind Cross-Client Setup
+# Set up a Mastermind client
 
-Use the built-in adapter. Do not hand-edit client configuration unless the
-adapter reports an unsupported case.
+Use the built-in adapter. Edit a client configuration by hand only if the
+adapter reports that it cannot handle the request.
 
-## Workflow
+## Install the workflow
 
-1. Separate the workflow bundle from MCP registration. For Claude or Codex
-   workflow skills, use `mastermind install --client CLIENT`; use `--client
-   all` for both. Claude also receives spawnable subagents. Verify installed
-   ownership and SHA-256 content parity with
-   `mastermind doctor --workflow --client CLIENT`.
-2. Resolve MCP client and scope from the request. Respect the capability matrix:
-   Codex is user-scope only; Generic requires an explicit config path; Continue
-   owns its standalone Mastermind YAML file.
-3. Run an MCP dry-run first:
+Claude Code and Codex can use the workflow skills independently of MCP.
+Claude Code also gets subagents. If the user asked for the workflow, run
+these commands for the selected client. Replace `codex` with `claude` or
+`all` as needed.
 
-   ```bash
-   mastermind setup CLIENT --scope SCOPE --root . [--config PATH]
-   ```
+```bash
+mastermind install --client codex
+mastermind doctor --workflow --client codex
+```
 
-4. Explain only the redacted action summary. Never print existing config,
-   environment values, unknown fields, or subprocess output.
-5. If the user authorized installation/update/removal and the preview matches,
-   repeat with `--write`. Add `--remove` only for removal.
-6. Use `--force` only after explicitly showing that a customized Mastermind
-   entry will be backed up and replaced/removed. Never use force to imply write.
-7. Run `mastermind doctor ROOT`, using the same root passed to setup, and report
-   structural config status separately from the trusted current-binary MCP
-   handshake. On a new project without `.mastermind/mmcg.db`, explain that the
-   config can be canonical while the overall doctor exits nonzero and skips the
-   handshake; index the project before requiring an all-green doctor.
+Check that Mastermind owns the installed files and that the SHA-256 hashes
+match the files in the package.
 
-Preserve unrelated servers/settings. Stop on malformed/duplicate configs,
-symlinks, concurrent edits, unsupported scope, missing native CLI, or unsafe
-path resolution. Do not execute the command stored in client configuration.
+## Register the MCP server
+
+1. From the repository root, preview the requested registration. Pick the
+   client's scope from the request. Codex only supports user scope.
+
+   | Client | Example preview |
+   |---|---|
+   | Codex | `mastermind setup codex --scope user --root .` |
+   | Claude Code | `mastermind setup claude --scope project --root .` |
+   | Cursor | `mastermind setup cursor --scope project --root .` |
+   | Continue | `mastermind setup continue --scope project --root .` |
+   | Other JSON client | `mastermind setup generic --scope project --root . --config ./mcp.json` |
+
+   Continue uses a separate `mastermind.yaml`. For `generic`, pass the
+   actual configuration path. For removal, include `--remove` in the preview.
+
+2. Share only the redacted summary. Keep existing configuration, environment
+   values, unknown fields and subprocess output private.
+
+3. If the preview matches what the user authorized, repeat the same command
+   with `--write`. Preserve unrelated servers and settings. Only use
+   `--force` after explaining that Mastermind will back up and replace or
+   remove a customized entry. You still need `--write`.
+
+4. Run `mastermind doctor .` from the same root. Report the configuration
+   check and the handshake with the current binary separately. Never run
+   a command from client configuration.
+
+   A new project can have a valid configuration and no index. In that case
+   `doctor` skips the handshake and exits with an error. Run
+   `mastermind index .` and repeat `mastermind doctor .`.
+
+Stop if the configuration is malformed or has duplicate entries, the scope
+is unsupported, or the native CLI is missing. Also stop for symlinks,
+unsafe paths or concurrent edits.

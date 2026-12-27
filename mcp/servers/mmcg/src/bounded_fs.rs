@@ -1215,13 +1215,99 @@ fn rename_directory_noclobber(
     source: &std::ffi::OsStr,
     target: &std::ffi::OsStr,
 ) -> std::io::Result<()> {
-    // Windows directory rename rejects an existing target; cap-std performs
-    // the operation relative to the retained parent descriptor.
-    match parent.rename(source, parent, target) {
-        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Err(
-            std::io::Error::new(std::io::ErrorKind::AlreadyExists, error),
-        ),
-        result => result,
+    use std::io::{Error, ErrorKind};
+    use std::mem::{offset_of, size_of_val};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileRenameInformation, NtOpenFile, NtSetInformationFile, FILE_DIRECTORY_FILE,
+        FILE_OPEN_REPARSE_POINT, FILE_RENAME_INFORMATION, FILE_SYNCHRONOUS_IO_NONALERT,
+    };
+    use windows_sys::Win32::Foundation::{
+        RtlNtStatusToDosError, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    fn component(name: &std::ffi::OsStr) -> std::io::Result<(Vec<u16>, u16)> {
+        let wide: Vec<u16> = name.encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(Error::new(ErrorKind::InvalidInput, "NUL in directory name"));
+        }
+        let bytes = u16::try_from(size_of_val(wide.as_slice()))
+            .map_err(|_| Error::new(ErrorKind::InvalidInput, "directory name too long"))?;
+        Ok((wide, bytes))
+    }
+
+    fn nt_error(status: i32) -> Error {
+        // SAFETY: the conversion accepts any NTSTATUS.
+        Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
+    }
+
+    let (mut source, source_bytes) = component(source)?;
+    let (target, target_bytes) = component(target)?;
+    let name = UNICODE_STRING {
+        Length: source_bytes,
+        MaximumLength: source_bytes,
+        Buffer: source.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut handle = std::ptr::null_mut();
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: the parent, counted source name and output storage outlive the synchronous open.
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            DELETE | SYNCHRONIZE,
+            &attributes,
+            &mut iosb,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+    };
+    if status < 0 {
+        return Err(nt_error(status));
+    }
+    // SAFETY: NtOpenFile returned a newly owned handle.
+    let directory = unsafe { OwnedHandle::from_raw_handle(handle) };
+
+    // cap-std's rename can replace an empty directory. Keep ReplaceIfExists zero
+    // so the filesystem checks for collisions atomically with the rename.
+    let offset = offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let bytes = size_of::<FILE_RENAME_INFORMATION>().max(offset + usize::from(target_bytes));
+    let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    // SAFETY: word-aligned storage covers the header and the full trailing UTF-16
+    // name, including padding for short names. Both handles outlive the synchronous call.
+    let status = unsafe {
+        (*info).RootDirectory = parent.as_raw_handle();
+        (*info).FileNameLength = u32::from(target_bytes);
+        std::ptr::copy_nonoverlapping(target.as_ptr(), info.byte_add(offset).cast(), target.len());
+        NtSetInformationFile(
+            directory.as_raw_handle(),
+            &mut iosb,
+            info.cast(),
+            bytes as u32,
+            FileRenameInformation,
+        )
+    };
+    if status >= 0 {
+        return Ok(());
+    }
+    let error = nt_error(status);
+    if error.kind() == ErrorKind::DirectoryNotEmpty {
+        Err(Error::new(ErrorKind::AlreadyExists, error))
+    } else {
+        Err(error)
     }
 }
 
@@ -2494,16 +2580,29 @@ mod tests {
         assert_eq!(std::fs::read(target).unwrap(), b"concurrent");
         assert_eq!(std::fs::read(source).unwrap(), b"generated");
 
-        std::fs::create_dir(root.path().join("staging")).unwrap();
-        std::fs::create_dir(root.path().join("active")).unwrap();
-        capability
+        let staging = root.path().join("staging");
+        let active = root.path().join("active");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("payload"), b"new").unwrap();
+        std::fs::create_dir(&active).unwrap();
+        let error = capability
             .rename_child_directory_noclobber("staging".as_ref(), "active".as_ref())
             .unwrap_err();
-        assert!(root.path().join("active").is_dir());
+        assert!(matches!(
+            error,
+            BoundedReadError::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert!(std::fs::read_dir(active).unwrap().next().is_none());
+        assert_eq!(std::fs::read(staging.join("payload")).unwrap(), b"new");
+
         capability
-            .rename_child_directory_noclobber("staging".as_ref(), "ready".as_ref())
+            .rename_child_directory_noclobber("staging".as_ref(), "λ".as_ref())
             .unwrap();
-        assert!(root.path().join("ready").is_dir());
+        assert!(!staging.try_exists().unwrap());
+        assert_eq!(
+            std::fs::read(root.path().join("λ/payload")).unwrap(),
+            b"new"
+        );
     }
 
     #[cfg(unix)]

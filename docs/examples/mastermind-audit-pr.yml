@@ -42,7 +42,7 @@ jobs:
       - name: Produce and verify audit envelopes
         id: mastermind
         # Pin a reviewed Mastermind commit. A PR cannot change pinned Action code.
-        uses: xcrft/mastermind@d22fa1bb777308deab691687e299b450ca7b0288
+        uses: xcrft/mastermind@488479f38d5651b8d0ff84349f94c389a4462c02
         with:
           root: .
           since: ${{ github.event.pull_request.base.sha }}
@@ -64,7 +64,7 @@ jobs:
 
       - name: Upload one source artifact
         id: upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mastermind-pr-audit-attempt-${{ github.run_attempt }}
           path: .mastermind/mastermind-pr-audit

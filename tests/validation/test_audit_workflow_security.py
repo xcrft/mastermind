@@ -103,11 +103,11 @@ class WorkflowContractTests(unittest.TestCase):
         uses = [step.get("uses", "") for step in review["steps"]]
         uses.extend(step.get("uses", "") for step in sarif_job["steps"])
         self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", uses)
-        self.assertIn("actions/setup-node@820762786026740c76f36085b0efc47a31fe5020", uses)
-        self.assertIn("dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca", uses)
-        self.assertIn("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", uses)
-        self.assertIn("actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c", uses)
-        self.assertIn("github/codeql-action/upload-sarif@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2", uses)
+        self.assertIn("actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce", uses)
+        self.assertIn("dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1", uses)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", uses)
+        self.assertIn("actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333", uses)
+        self.assertIn("github/codeql-action/upload-sarif@faf3e3d1797bc5b1e86869552ce4a683cbc8d678", uses)
         self.assertEqual(
             sarif_job["if"],
             "github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'",

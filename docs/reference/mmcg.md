@@ -205,7 +205,7 @@ it refuses an unrooted leftover before a writable open, so it does not create
 `-wal` or `-shm` beside that file. `serve --root` through a symlink to a work
 tree follows that directory as `cd` would.
 It
-also stores its schema, extractor contract (`mmcg-extractors-v12`) and concept
+also stores its schema, extractor contract (`mmcg-extractors-v13`) and concept
 contract (`mmcg-concepts-v5`). After an upgrade changes one, the next `index`
 rebuilds what it needs. An index written by a newer mmcg is refused on every
 open. `status` checks source and history freshness within 30 seconds, and

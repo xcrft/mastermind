@@ -2064,11 +2064,11 @@ def validate_review_package_contract() -> list[Issue]:
     else:
         for token in (
             "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-            "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
-            "dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca",
-            "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
-            "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
-            "github/codeql-action/upload-sarif@2892aa5e19bbd11bc0cff5427e3b750a04d9e3c2",
+            "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+            "dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1",
+            "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+            "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+            "github/codeql-action/upload-sarif@faf3e3d1797bc5b1e86869552ce4a683cbc8d678",
             "github.event.pull_request.head.sha",
             "github.event.pull_request.base.sha",
             "refs/pull/${{ github.event.pull_request.number }}/head",
@@ -2623,8 +2623,8 @@ def validate_untrusted_content_block() -> list[Issue]:
 
 AUDIT_ACTION_PINS = {
     "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
-    "actions/upload-artifact": "043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
-    "actions/download-artifact": "3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+    "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
     "actions/attest": "1e69f48acb82d1966a394da916b4c1698aa569d6",
 }
 AUDIT_EXAMPLES = (
@@ -2971,8 +2971,8 @@ def validate_audit_action_security() -> list[Issue]:
         issues.append(Issue(docker_path, "error", f"cannot read Dockerfile: {error}"))
     else:
         expected_from = [
-            "rust:1.100-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85",
-            "buildpack-deps:bookworm-scm@sha256:c1074fbc2283024832adb97a9dab3f7717bbbb49e606cd00ccbfcdcb4ca92c8d",
+            "rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d",
+            "buildpack-deps:bookworm-scm@sha256:f72a59dae9cb6862c944362ab93ec2d99cda8d2b8dbbabfb4b0b8a2ae832ebae",
         ]
         actual_from = dockerfile_from_images(docker_text)
         if actual_from != expected_from:

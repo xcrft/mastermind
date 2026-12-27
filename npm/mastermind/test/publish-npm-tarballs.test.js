@@ -178,41 +178,29 @@ test("an accepted package that stays unavailable stops publication before the ro
   }
 });
 
-test("an existing npm version with different bytes fails before any publish", () => {
-  const spec = "@scope/platform-a@1.2.3";
-  const f = fixture({ published: { [spec]: "sha512-not-the-local-tarball" } });
-  try {
+for (const [label, state, error] of [
+  [
+    "an existing npm version with different bytes fails before any publish",
+    { published: { "@scope/platform-a@1.2.3": "sha512-not-the-local-tarball" } },
+    /integrity mismatch/,
+  ],
+  [
+    "a mismatched existing root aborts before filling missing platforms",
+    { published: { "@scope/root@1.2.3": "sha512-not-the-local-root" } },
+    /integrity mismatch/,
+  ],
+  [
+    "a registry lookup failure is not mistaken for an unpublished version",
+    { lookupErrors: { "@scope/platform-a@1.2.3": "npm error code EAI_AGAIN" } },
+    /registry lookup failed/,
+  ],
+]) {
+  test(label, (t) => {
+    const f = fixture(state);
+    t.after(f.cleanup);
     const result = f.run();
     assert.notEqual(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stderr, /integrity mismatch/);
+    assert.match(result.stderr, error);
     assert.deepEqual(f.state().events, []);
-  } finally {
-    f.cleanup();
-  }
-});
-
-test("a mismatched existing root aborts before filling missing platforms", () => {
-  const rootSpec = "@scope/root@1.2.3";
-  const f = fixture({ published: { [rootSpec]: "sha512-not-the-local-root" } });
-  try {
-    const result = f.run();
-    assert.notEqual(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stderr, /integrity mismatch/);
-    assert.deepEqual(f.state().events, []);
-  } finally {
-    f.cleanup();
-  }
-});
-
-test("a registry lookup failure is not mistaken for an unpublished version", () => {
-  const spec = "@scope/platform-a@1.2.3";
-  const f = fixture({ lookupErrors: { [spec]: "npm error code EAI_AGAIN" } });
-  try {
-    const result = f.run();
-    assert.notEqual(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stderr, /registry lookup failed/);
-    assert.deepEqual(f.state().events, []);
-  } finally {
-    f.cleanup();
-  }
-});
+  });
+}

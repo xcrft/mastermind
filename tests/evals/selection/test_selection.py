@@ -75,8 +75,11 @@ class ShippedCorpusTests(unittest.TestCase):
         self.assertIn("- `mastermind-feedback-collector`:", catalogue)
         self.assertIn("`Agent: <name>`", catalogue)
 
-    def test_weak_one_step_prompt_was_replaced(self):
-        self.assertNotEqual(shipped()["sel-codegraph-callers"].prompt, "Who calls parse_config right now?")
+    def test_current_callers_prompt_routes_to_codegraph_research(self):
+        case = shipped()["sel-codegraph-callers"]
+        self.assertRegex(case.prompt, r"\bcall parse_config\b")
+        self.assertIn("return value", case.prompt)
+        self.assertEqual(case.accept, {"mastermind-codegraph-research"})
 
     def test_selection_suite_runs_without_tools_on_the_catalogue(self):
         self.assertIn("selection", runner.PROMPT_ONLY_SUITES)
@@ -89,7 +92,8 @@ class ShippedCorpusTests(unittest.TestCase):
         self.assertRegex(runner.evaluation_target_digest("selection", cfg, []), r"^[0-9a-f]{64}$")
 
     def test_held_out_split_is_fixed_and_about_forty_percent(self):
-        self.assertEqual(runner.selection_split("sel-style-deep"), runner.selection_split("sel-style-deep"))
+        self.assertEqual(runner.selection_split("sel-style-deep"), "held-out")
+        self.assertEqual(runner.selection_split("sel-codegraph-callers"), "train")
         report = selection.check(catalogue=None)
         total = sum(report.splits.values())
         self.assertGreaterEqual(report.splits["held-out"] / total, selection.HELD_OUT_MIN_SHARE)

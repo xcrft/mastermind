@@ -6120,81 +6120,37 @@ mod tests {
 
     #[test]
     fn concept_orphan_shadow_tables_repair_only_for_managed_indexes() {
-        let (root, store) = impact_fixture("concept-orphan-shadows");
-        let db = store.db_path().to_path_buf();
-        drop(store);
-        let remove_virtual_table_record = || {
-            let connection = rusqlite::Connection::open(&db).unwrap();
-            connection
-                .execute_batch(
-                    "PRAGMA writable_schema = ON;
-                     DELETE FROM sqlite_master
-                     WHERE type = 'table' AND name = 'symbol_concepts_fts';
-                     PRAGMA writable_schema = OFF;
-                     PRAGMA schema_version = 99;",
-                )
-                .unwrap();
-        };
-
-        remove_virtual_table_record();
-        let mut managed = crate::store::Store::open_for_serve(&db, Some(&root)).unwrap();
-        assert!(managed.concept_schema_objects_current().unwrap());
-        assert!(!managed.concept_contract_current().unwrap());
-        let result = handle_tools_call(
-            ProtocolVersion::Current,
-            &mut managed,
-            &json!({ "name": "mmcg_concept", "arguments": { "query": "value" } }),
-        )
-        .unwrap();
-        assert_eq!(result["isError"], false);
-        assert!(managed.concept_contract_current().unwrap());
-        drop(managed);
-
-        remove_virtual_table_record();
-        let source_paths = [
-            db.clone(),
-            db.with_extension("db-wal"),
-            db.with_extension("db-shm"),
-        ];
-        let before = source_paths
-            .iter()
-            .map(|path| std::fs::read(path).ok())
-            .collect::<Vec<_>>();
-        let mut custom = crate::store::Store::open_for_serve(&db, None).unwrap();
-        let result = handle_tools_call(
-            ProtocolVersion::Current,
-            &mut custom,
-            &json!({ "name": "mmcg_concept", "arguments": { "query": "value" } }),
-        )
-        .unwrap();
-        assert_eq!(result["isError"], true);
-        assert_eq!(unwrap_content(&result)["code"], "index_stale");
-        let after = source_paths
-            .iter()
-            .map(|path| std::fs::read(path).ok())
-            .collect::<Vec<_>>();
-        assert_eq!(after, before);
-
-        std::fs::remove_dir_all(root).ok();
+        assert_managed_shadow_repair(
+            "concept-orphan-shadows",
+            "PRAGMA writable_schema = ON;
+             DELETE FROM sqlite_master
+             WHERE type = 'table' AND name = 'symbol_concepts_fts';
+             PRAGMA writable_schema = OFF;
+             PRAGMA schema_version = 99;",
+        );
     }
 
     #[test]
     fn concept_malformed_shadow_view_repairs_only_for_managed_indexes() {
-        let (root, store) = impact_fixture("concept-shadow-view");
+        assert_managed_shadow_repair(
+            "concept-shadow-view",
+            "DROP TABLE symbol_concepts_fts_data;
+             CREATE VIEW symbol_concepts_fts_data
+             AS SELECT 1 AS id, x'' AS block;",
+        );
+    }
+
+    fn assert_managed_shadow_repair(name: &str, damage_sql: &str) {
+        let (root, store) = impact_fixture(name);
         let db = store.db_path().to_path_buf();
         drop(store);
-        let replace_shadow_with_view = || {
-            let connection = rusqlite::Connection::open(&db).unwrap();
-            connection
-                .execute_batch(
-                    "DROP TABLE symbol_concepts_fts_data;
-                     CREATE VIEW symbol_concepts_fts_data
-                     AS SELECT 1 AS id, x'' AS block;",
-                )
+        let damage = || {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(damage_sql)
                 .unwrap();
         };
-
-        replace_shadow_with_view();
+        damage();
         let mut managed = crate::store::Store::open_for_serve(&db, Some(&root)).unwrap();
         assert!(managed.concept_schema_objects_current().unwrap());
         assert!(!managed.concept_contract_current().unwrap());
@@ -6208,7 +6164,7 @@ mod tests {
         assert!(managed.concept_contract_current().unwrap());
         drop(managed);
 
-        replace_shadow_with_view();
+        damage();
         let source_paths = [
             db.clone(),
             db.with_extension("db-wal"),

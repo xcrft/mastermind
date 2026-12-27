@@ -6887,6 +6887,23 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_files(
+        &self,
+        paths: impl IntoIterator<Item = String>,
+        symbol_count: u32,
+    ) -> SqlResult<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut insert = tx.prepare(
+            "INSERT INTO files(path, indexed_at, symbol_count, production) VALUES (?1, 1, ?2, ?3)",
+        )?;
+        for path in paths {
+            insert.execute(params![path, symbol_count, is_production_path(&path)])?;
+        }
+        drop(insert);
+        tx.commit()
+    }
+
     pub fn upsert_file(&self, path: &str, mtime: i64, symbol_count: u32) -> SqlResult<()> {
         let tx = self.conn.unchecked_transaction()?;
         note_file_row_write_on(&tx, path)?;
@@ -15308,12 +15325,16 @@ mod tests {
         // real cycles, so this must never look like "just more available".
         let path = tmp_db("dep_cycles_cap");
         let store = Store::open(&path).unwrap();
-        store.conn.execute_batch("BEGIN").unwrap();
-        store
-            .insert_symbol("Shared", "function", "shared.py", 1, 2, None, None)
-            .unwrap();
-        let over_cap = DEPENDENCY_CYCLE_PAIR_LIMIT + 1;
-        for index in 0..over_cap {
+        let sources = 200;
+        let targets = 250;
+        assert_eq!(sources * targets, DEPENDENCY_CYCLE_PAIR_LIMIT);
+        for index in 0..targets {
+            let file = format!("target_{index}.py");
+            store
+                .insert_symbol("Shared", "function", &file, 1, 2, None, None)
+                .unwrap();
+        }
+        for index in 0..sources {
             let file = format!("src/mod_{index}.py");
             let module = store
                 .insert_symbol("<module>", "module", &file, 1, 2, None, None)
@@ -15322,7 +15343,17 @@ mod tests {
                 .insert_edge(module, None, "Shared", "imports", 1)
                 .unwrap();
         }
-        store.conn.execute_batch("COMMIT").unwrap();
+        assert_eq!(store.dependency_cycles(None, 2).unwrap(), (vec![], false));
+
+        store
+            .insert_symbol("Back", "function", "src/mod_0.py", 1, 2, None, None)
+            .unwrap();
+        let module = store
+            .insert_symbol("<module>", "module", "target_0.py", 1, 2, None, None)
+            .unwrap();
+        store
+            .insert_edge(module, None, "Back", "imports", 1)
+            .unwrap();
         let (cycles, truncated) = store.dependency_cycles(None, 2).unwrap();
         assert!(truncated);
         assert!(cycles.is_empty());

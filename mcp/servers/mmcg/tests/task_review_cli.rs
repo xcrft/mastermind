@@ -452,14 +452,16 @@ fn prepare_is_read_only_and_unknown_until_typed_positive_review_closes_across_pr
     assert_eq!(fixture.state()["semantic_review_sha256"], revision);
     assert_eq!(fixture.state()["semantic_review_required"], true);
     assert_eq!(fixture.state()["status"], "history_review_required");
-    assert_success(&fixture.status().0);
-    assert_eq!(fixture.status().1["status"], "accepted");
+    let (output, status) = fixture.status();
+    assert_success(&output);
+    assert_eq!(status["status"], "accepted");
     let informational_markdown = fs::read(fixture.path(HISTORY)).unwrap();
     assert!(!String::from_utf8_lossy(&informational_markdown).contains("**Context:** pending"));
     assert_success(&fixture.run(&["run-task", SPEC]));
     assert_eq!(fixture.state()["status"], "learned");
-    assert_success(&fixture.status().0);
-    assert_eq!(fixture.status().1["status"], "accepted");
+    let (output, status) = fixture.status();
+    assert_success(&output);
+    assert_eq!(status["status"], "accepted");
 }
 
 #[test]

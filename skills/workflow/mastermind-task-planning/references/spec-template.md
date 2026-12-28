@@ -5,61 +5,79 @@ repository tests.
 
 ## Verified
 
-Use `mastermind new-spec "<description>" --mode verified`; it generates the
-canonical frontmatter and headings. Fill this compact contract:
+Use `mastermind new-spec "<description>" --mode verified` in the repository
+root. Keep the generated task ID. The example below assumes a Python project
+with `src` and `tests` packages, an existing `total` function and a new test
+module. Replace the paths, snapshot and commands with the project's own.
 
 ````markdown
 ---
+id: "001"
+title: Return zero for an empty price list
+mode: verified
+risk: low
+touches:
+  - file: src/pricing.py
+    symbols: [total]
+creates: [tests/test_pricing.py]
+expected_docs: []
 verify:
-  - cmd: "<focused test>"
+  - cmd: python3 -m unittest tests.test_pricing
     run:
-      id: focused
-      argv: [<executable>, <argument>]
+      id: pricing
+      argv: [python3, -m, unittest, tests.test_pricing]
       cwd: .
-      timeout_secs: 300
-  - cmd: "<repository-required gate>"
+      timeout_secs: 60
+  - cmd: python3 -m unittest discover -s tests -t .
     run:
       id: gate
-      argv: [<executable>, <argument>]
+      argv: [python3, -m, unittest, discover, -s, tests, -t, .]
       cwd: .
       timeout_secs: 300
 acceptance:
-  - id: outcome
-    statement: "<observable behavior this task must achieve>"
-    checks: [focused, gate]
+  - id: empty
+    statement: An empty price list returns zero.
+    checks: [pricing, gate]
+  - id: populated
+    statement: A nonempty price list still returns the sum of its entries.
+    checks: [pricing, gate]
 ---
 
-# Task NNN: <title>
+# Return zero for an empty price list
 
 ## Goals
-- <observable definition of done>
+Give callers a numeric total for every price list.
 
 ## Scope
-- Change: `<path>` — <intended outcome>
-- Do not change: <boundary>
+Change `total` in `src/pricing.py` and add `tests/test_pricing.py`.
+Keep the function signature and input validation unchanged.
 
 ## Acceptance Criteria
-- [ ] <behavior that can be asserted>
+- [ ] `total([])` returns `0`.
+- [ ] `total([3, 5])` still returns `8`.
 
 ## Pre-edit Snapshot
-- `<symbol>` — <N> callers; signature `<signature>`
+- `total` — 0 callers; signature `def total(prices)`
 
 ## Implementation Plan
-1. <outcome-oriented change>
-2. <test or compatibility work>
+Cover both inputs, then remove the special case that returns `None`.
 
 ## Tests Plan
-- `<test>` — proves <criterion>
+Assert the result for an empty list and a list with two different prices.
 
 ## Final Verification
 ```bash
-<focused test>
-<repository-required gate>
+python3 -m unittest tests.test_pricing
+python3 -m unittest discover -s tests -t .
 ```
-
-## Notes
-- <only material assumptions, alternatives, docs, observability, or performance impact>
 ````
+
+Before approval, run `mastermind verify-spec <spec> --require-index` on the
+current index. Compare the declared files with the request and trace each
+criterion to its check IDs and assertions. A valid spec can still allow an
+unrelated edit or omit a requirement. Keep search misses and other research
+notes outside `Pre-edit Snapshot`. Omit that section when no existing symbol
+changes.
 
 Use literal `FIND:` / `CHANGE TO:` blocks only when exact replacement is part
 of the contract. Otherwise acceptance criteria define correctness.

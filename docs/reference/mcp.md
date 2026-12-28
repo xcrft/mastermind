@@ -180,7 +180,7 @@ The tool reads no source and writes no configuration. The CLI form is
 | `mmcg_dependency_cycles` | Optional `language`, `min_size` (2-100, default 2), `top` (1-200, default 50) | Groups of files that import each other. See [cycle limits](#dependency-cycle-limits) |
 | `mmcg_symbols_changed_since` | `git_ref`, optional `root`, `top` (default 100, max 500) | Symbol diff against a Git ref: `files_in_diff`, `added`, `removed`, `signature_changed`, `errors`, each capped at `top` with exact totals in `coverage`. At 10,000 files totals are null and `source_truncated` is set |
 | `mmcg_change_impact` | `since`, optional `root`, `depth` (1-5), `top` (1-500) | Staged, unstaged and untracked changes: changed symbols, dependency candidates, component crossings, ranked test candidates and `disciplines` |
-| `mmcg_test_impact` | `since`, optional `root`, `depth` (1-5), `top` (1-500) | The test part of `mmcg_change_impact`. See [test candidates](#test-candidates) |
+| `mmcg_test_impact` | `since`, optional `root`, `depth` (1-5), `top` (1-500), `cursor` | The test part of `mmcg_change_impact` with [continuation for more candidates](#test-candidates) |
 | `mmcg_brief` | `role` (`planner`, `executor`, `auditor`), `since`, optional `root`, `budget_tokens` (256-8,000, default 2,000) | One role packet. See [bounded role briefs](#bounded-role-briefs) |
 | `mmcg_status` | none | Index path, counts, contract flags and freshness. See [status fields](#status-fields) |
 
@@ -239,6 +239,26 @@ you act on a cycle.
 Test attributes such as Rust `test`, `tokio::test` and `async_std::test` mark a
 test whatever the file name. The classes rank candidates. They do not show that
 a test ran or reaches the change, so keep the repository's full test gate.
+
+Start with `mmcg_test_impact` and `{"since":"HEAD"}`. The first page matches
+the tests in `mmcg_change_impact` and CLI `impact` for the same arguments.
+Each page holds up to 500 tests. The `top` argument controls the caller list.
+
+1. If the result includes `next_cursor`, pass its value as `cursor` to
+   `mmcg_test_impact`. Keep the other arguments unchanged.
+2. Append `tests.items` in page order. A test with multiple kinds of evidence
+   appears once, at its strongest rank. `tests.returned` counts this page.
+   A known `tests.total` counts all distinct candidates across pages.
+3. Stop when `next_cursor` is absent. With a known total, `test_limit` means
+   another page follows. The last page has `tests.truncated: false`.
+   On `invalid_test_cursor` or `snapshot_changed`, discard the partial list
+   and restart without a cursor.
+
+An unknown total (`null`) means the analysis was incomplete. Keep the
+truncation reason and precision notes. Incomplete results have no continuation.
+The heuristic scan stops at 50,000 component paths, 50,000 candidate rows
+or 16 MiB of test names, paths and kinds. Exceeding any bound produces
+`heuristic_work_limit`. Graph results remain available within their own limits.
 
 For Rust, change impact starts from the changed declaration when it is still
 indexed. The graph checks each call or reference before following its callers.

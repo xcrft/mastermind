@@ -3342,6 +3342,122 @@ fn consume_graph_precision_interrupt(
     }
 }
 
+const TEST_PAGE_SIZE: usize = 500;
+const HEURISTIC_PATH_LIMIT: usize = 50_000;
+
+#[derive(Default)]
+pub(crate) struct TestCursor<'a> {
+    offset: usize,
+    raw: &'a str,
+}
+
+impl<'a> TestCursor<'a> {
+    pub(crate) fn parse(raw: &'a str) -> Option<Self> {
+        if raw.len() > 73 {
+            return None;
+        }
+        let (position, digest) = raw.strip_prefix("v1.")?.split_once('.')?;
+        let offset = position.parse::<usize>().ok()?;
+        (offset > 0
+            && offset
+                <= crate::store::HEURISTIC_SYMBOL_LIMIT + IMPACT_ROW_LIMIT + CHANGE_SEED_LIMIT
+            && offset.is_multiple_of(TEST_PAGE_SIZE)
+            && offset.to_string() == position
+            && crate::hex::is_lower(digest, 64))
+        .then_some(Self { offset, raw })
+    }
+
+    fn next(
+        &self,
+        store: &Store,
+        complete: bool,
+        binding: impl Serialize,
+        graph: &[TestCandidate],
+        heuristics: &[SymbolEvidence],
+    ) -> Result<Option<String>, ChangeImpactError> {
+        use sha2::{Digest, Sha256};
+        let total = graph.len() + heuristics.len();
+        if self.offset > 0 && (!complete || self.offset >= total) {
+            return Err(ChangeImpactError::SnapshotChanged);
+        }
+        if !complete || total <= TEST_PAGE_SIZE {
+            return Ok(None);
+        }
+        let mut digest = Sha256::new();
+        let mut writer = crate::hex::Sha256Writer {
+            hasher: &mut digest,
+            inner: std::io::sink(),
+        };
+        serde_json::to_writer(&mut writer, &(binding, graph))
+            .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        for chunk in heuristics.chunks(256) {
+            if store.work_interrupted() {
+                return Err(ChangeImpactError::GitTimeout);
+            }
+            serde_json::to_writer(&mut writer, chunk)
+                .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        }
+        let cursor = |offset: usize| {
+            let hash = digest
+                .clone()
+                .chain_update((offset as u64).to_le_bytes())
+                .finalize();
+            format!("v1.{offset}.{}", crate::hex::encode(&hash))
+        };
+        if self.offset > 0 && self.raw != cursor(self.offset) {
+            return Err(ChangeImpactError::SnapshotChanged);
+        }
+        let next = self.offset + TEST_PAGE_SIZE;
+        Ok((next < total).then(|| cursor(next)))
+    }
+}
+
+fn component_test_keys(
+    store: &Store,
+    components: &[String],
+) -> Result<Option<Vec<SymbolEvidence>>, ChangeImpactError> {
+    const TEST_KEY_BYTES: usize = 16 * 1024 * 1024;
+    if store
+        .scoped_paths_in_components(components, HEURISTIC_PATH_LIMIT + 1)
+        .map_err(|_| ChangeImpactError::SnapshotChanged)?
+        .len()
+        > HEURISTIC_PATH_LIMIT
+    {
+        return Ok(None);
+    }
+    let mut keys = Vec::new();
+    let mut bytes = 0;
+    let complete = store
+        .scan_component_tests(components, |symbol| {
+            if test_symbol(&symbol) {
+                let key = symbol_evidence(&symbol);
+                if keys.last() != Some(&key) {
+                    bytes += key.file.len() + key.name.len() + key.kind.len();
+                    if bytes > TEST_KEY_BYTES {
+                        return false;
+                    }
+                    keys.push(key);
+                }
+            }
+            true
+        })
+        .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+    Ok(complete.then_some(keys))
+}
+
+fn component_test_evidence(file: &str) -> TestEvidence {
+    TestEvidence {
+        kind: if test_like_path(file) {
+            "same_component_test_filename"
+        } else {
+            "same_component_test_attribute"
+        }
+        .to_string(),
+        seed: None,
+        component: Some(component_for_file("", "directory", file, 1)),
+    }
+}
+
 pub fn change_impact(
     store: &Store,
     requested_root: &Path,
@@ -3349,6 +3465,18 @@ pub fn change_impact(
     max_depth: u32,
     top: usize,
 ) -> Result<ChangeImpactResponse, ChangeImpactError> {
+    change_impact_page(store, requested_root, git_ref, max_depth, top, None)
+        .map(|(response, _)| response)
+}
+
+pub(crate) fn change_impact_page(
+    store: &Store,
+    requested_root: &Path,
+    git_ref: &str,
+    max_depth: u32,
+    top: usize,
+    cursor: Option<TestCursor<'_>>,
+) -> Result<(ChangeImpactResponse, Option<String>), ChangeImpactError> {
     if !(1..=5).contains(&max_depth) || !(1..=500).contains(&top) {
         return Err(ChangeImpactError::InvalidRef);
     }
@@ -3679,48 +3807,20 @@ pub fn change_impact(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let heuristic_paths = store
-        .scoped_paths_in_components(&affected_component_names, 50_001)
-        .map_err(|_| ChangeImpactError::SnapshotChanged)?;
-    let path_probe_overflow = heuristic_paths.len() > 50_000;
-    let heuristic_rows = if path_probe_overflow {
-        Vec::new()
-    } else {
-        store
-            .test_symbols_in_components(&affected_component_names, 501)
-            .map_err(|_| ChangeImpactError::SnapshotChanged)?
-    };
-    let heuristic_overflow = path_probe_overflow || heuristic_rows.len() > 500;
+    let keys = component_test_keys(store, &affected_component_names)?;
+    let heuristic_overflow = keys.is_none();
+    let mut heuristics = keys.unwrap_or_default();
     if heuristic_overflow {
         precision_notes.push("heuristic_work_limit".to_string());
     } else {
-        for symbol in heuristic_rows.into_iter().filter(test_symbol) {
-            let evidence = symbol_evidence(&symbol);
-            let heuristic_evidence = TestEvidence {
-                kind: if test_like_path(&symbol.file_path) {
-                    "same_component_test_filename"
-                } else {
-                    "same_component_test_attribute"
-                }
-                .to_string(),
-                seed: None,
-                component: Some(component_for_file("", "directory", &symbol.file_path, 1)),
-            };
-            match tests_by_symbol.entry(evidence.clone()) {
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().evidence.push(heuristic_evidence);
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(TestCandidate {
-                        symbol: evidence,
-                        classification: "heuristic".to_string(),
-                        minimum_depth: None,
-                        confidence: "low".to_string(),
-                        evidence: vec![heuristic_evidence],
-                    });
-                }
+        heuristics.retain(|key| {
+            if let Some(test) = tests_by_symbol.get_mut(key) {
+                test.evidence.push(component_test_evidence(&key.file));
+                false
+            } else {
+                true
             }
-        }
+        });
     }
     let mut tests: Vec<TestCandidate> = tests_by_symbol.into_values().collect();
     for test in &mut tests {
@@ -3762,12 +3862,49 @@ pub fn change_impact(
             .or_default()
             .1 += 1;
     }
-    for test in &tests {
+    for symbol in tests.iter().map(|test| &test.symbol).chain(&heuristics) {
         component_counts
-            .entry(component_for_file("", "directory", &test.symbol.file, 1))
+            .entry(component_for_file("", "directory", &symbol.file, 1))
             .or_default()
             .2 += 1;
     }
+    let test_total = tests.len() + heuristics.len();
+    let offset = cursor.as_ref().map_or(0, |page| page.offset);
+    let next_cursor = match cursor {
+        Some(page) => page.next(
+            store,
+            !graph_overflow
+                && !heuristic_overflow
+                && !working.files_truncated
+                && working.skipped_non_utf8_paths == 0,
+            (
+                repository_root.as_os_str().as_encoded_bytes(),
+                &scope,
+                git_ref,
+                max_depth,
+                top,
+                &working.baseline_oid,
+                &working.head_oid,
+                &working.snapshot_token,
+                &changed_symbols,
+            ),
+            &tests,
+            &heuristics,
+        )?,
+        None => None,
+    };
+    let mut tests: Vec<_> = tests
+        .into_iter()
+        .chain(heuristics.into_iter().map(|symbol| TestCandidate {
+            evidence: vec![component_test_evidence(&symbol.file)],
+            symbol,
+            classification: "heuristic".into(),
+            minimum_depth: None,
+            confidence: "low".into(),
+        }))
+        .skip(offset)
+        .take(TEST_PAGE_SIZE + 1)
+        .collect();
     let components = component_counts
         .into_iter()
         .map(|(component, counts)| ComponentImpact {
@@ -3868,13 +4005,14 @@ pub fn change_impact(
         bounded_collection(crossings, 500, "crossing_limit")
     };
     let tests_collection = if graph_overflow || heuristic_overflow {
-        let mut retained = tests;
-        retained.truncate(500);
-        work_limited_collection(retained)
+        tests.truncate(TEST_PAGE_SIZE);
+        work_limited_collection(tests)
     } else if let Some(reason) = derived_scope_reason.as_deref() {
-        incomplete_input_collection(tests, 500, reason, "test_limit")
+        incomplete_input_collection(tests, TEST_PAGE_SIZE, reason, "test_limit")
     } else {
-        bounded_collection(tests, 500, "test_limit")
+        let mut page = bounded_collection(tests, TEST_PAGE_SIZE, "test_limit");
+        page.total = Some(test_total as u32);
+        page
     };
     let affected_components_collection = if graph_overflow || heuristic_overflow {
         let mut retained = components;
@@ -3890,7 +4028,7 @@ pub fn change_impact(
     } else {
         bounded_collection(changed_symbols, 50_000, "symbol_limit")
     };
-    Ok(ChangeImpactResponse {
+    let response = ChangeImpactResponse {
         schema_version: 1,
         worktree_files_truncated: working.files_truncated,
         skipped_non_utf8_paths: working.skipped_non_utf8_paths,
@@ -3920,13 +4058,14 @@ pub fn change_impact(
             changed_seeds: CHANGE_SEED_LIMIT as u32,
             graph_rows: IMPACT_ROW_LIMIT as u32,
             impact: top as u32,
-            tests: 500,
+            tests: TEST_PAGE_SIZE as u32,
             crossings: 500,
-            heuristic_paths: 50_000,
+            heuristic_paths: HEURISTIC_PATH_LIMIT as u32,
             max_depth,
         },
         precision_notes,
-    })
+    };
+    Ok((response, next_cursor))
 }
 
 fn brief_u32(value: usize) -> u32 {
@@ -11875,6 +12014,83 @@ fn checks_value() { assert_eq!(value(), 1); }
             )
             .unwrap();
         (root, store)
+    }
+
+    #[test]
+    fn change_impact_counts_distinct_tests_and_withholds_incomplete_pages() {
+        let root = impact_repo(
+            "heuristic_symbol_bounds",
+            &[("src/app.py", "def target():\n    return 1\n")],
+        );
+        write_impact_file(&root, "src/app.py", "def target():\n    return 2\n");
+        let store = index_impact(&root, "heuristic_symbol_bounds");
+        let connection = rusqlite::Connection::open(store.db_path()).unwrap();
+        let insert = |start: u32, end: u32| {
+            connection
+                .execute(
+                    "WITH RECURSIVE seq(n) AS (
+                         SELECT ?1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?2
+                     )
+                     INSERT INTO symbols(name, kind, file_path, line_start, line_end)
+                     SELECT 'test_value', 'function', 'src/tests/cases.py', n, n FROM seq",
+                    [start, end],
+                )
+                .unwrap();
+        };
+        let page = || {
+            change_impact_page(&store, &root, "HEAD", 3, 100, Some(TestCursor::default())).unwrap()
+        };
+        insert(1, 500);
+        insert(500, 500);
+        connection
+            .execute(
+                "INSERT INTO symbols(name, kind, file_path, line_start, line_end)
+                 VALUES ('test_helper', 'function', 'src/test-helper.py', 1, 1)",
+                [],
+            )
+            .unwrap();
+        let (first, cursor) = page();
+        assert_eq!(first.tests.total, Some(500));
+        assert!(!first.tests.truncated);
+        assert!(cursor.is_none());
+        insert(501, 501);
+        let (more, cursor) = page();
+        assert_eq!(more.tests.total, Some(501));
+        let cursor = cursor.unwrap();
+        let (last, next) =
+            change_impact_page(&store, &root, "HEAD", 3, 100, TestCursor::parse(&cursor)).unwrap();
+        assert_eq!(last.tests.returned, 1);
+        assert_eq!(last.tests.items[0].symbol.line, 501);
+        assert!(next.is_none());
+        connection
+            .execute(
+                "UPDATE symbols SET name = 'test_alternative' WHERE line_start = 501",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            change_impact_page(&store, &root, "HEAD", 3, 100, TestCursor::parse(&cursor)),
+            Err(ChangeImpactError::SnapshotChanged)
+        ));
+        insert(502, 49_998);
+        let (complete, cursor) = page();
+        assert_eq!(complete.tests.total, Some(49_998));
+        assert!(cursor.is_some());
+        insert(49_999, 49_999);
+        let (partial, cursor) = page();
+        assert_eq!(partial.tests.total, None);
+        assert_eq!(
+            partial.tests.truncation_reason.as_deref(),
+            Some("work_limit")
+        );
+        assert_eq!(partial.affected_components.total, None);
+        assert!(partial
+            .precision_notes
+            .iter()
+            .any(|note| note == "heuristic_work_limit"));
+        assert!(cursor.is_none());
+        drop(connection);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

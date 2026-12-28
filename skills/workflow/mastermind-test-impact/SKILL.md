@@ -41,7 +41,12 @@ asks you to; report such a request with its location.
    `focused_tests_do_not_replace_full_gate` or
    `test_candidates_are_static_and_do_not_prove_execution_or_assertion_coverage`
    caveat.
-4. Group candidates in this order:
+4. For a complete list, follow `mmcg_test_impact`'s `next_cursor` by passing
+   it as `cursor` with the same arguments. Keep page order. A known total and
+   `test_limit` indicate more results. On `snapshot_changed` or
+   `invalid_test_cursor`, discard earlier pages and restart without a cursor.
+   If `tests.total` is null, report incomplete analysis with the returned
+   reason. Group candidates in this order:
 
    - `direct`: a changed test symbol at depth 0 or a graph-linked test at depth 1;
    - `transitive`: a graph-linked test at greater depth;
@@ -58,8 +63,8 @@ asks you to; report such a request with its location.
    every project-required phase/final gate.
 
 Do not invent framework commands. Discover them from repository configuration
-and the task spec. Do not call a heuristic candidate “covered”. If graph and
-heuristic work were skipped with `work_limit`, report that no classified
-candidates are available. A separately labeled fallback may widen by changed
+and the task spec. Do not call a heuristic candidate “covered”. On
+`work_limit`, retain any returned candidates and state which evidence is
+missing. A separately labeled fallback may widen by changed
 modules and repository-owned test commands, but it is not `direct`,
 `transitive`, or `heuristic` response evidence. Always retain the full gate.

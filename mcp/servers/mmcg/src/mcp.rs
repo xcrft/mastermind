@@ -2508,10 +2508,15 @@ fn schema_concept_finish() -> Value {
 }
 
 fn schema_test_impact() -> Value {
-    impact_input_schema(
+    let mut schema = impact_input_schema(
         "mmcg_test_impact",
-        "Exact candidate-test projection of mmcg_change_impact. Focused candidates never replace the full repository gate.",
-    )
+        "Candidate tests from mmcg_change_impact. Pass next_cursor as cursor with the same arguments to read the next 500 tests. Focused candidates never replace the full repository gate.",
+    );
+    schema["inputSchema"]["properties"]["cursor"] = json!({
+        "type": "string",
+        "description": "Continuation returned by the previous page. Restart without it if the snapshot changed."
+    });
+    schema
 }
 
 fn schema_recent_changes() -> Value {
@@ -3319,14 +3324,20 @@ fn run_change_impact(
     store: &mut Store,
     args: &Value,
 ) -> Result<queries::ChangeImpactResponse, HandlerError> {
-    run_change_impact_with_engine(store, args, &queries::change_impact)
+    run_change_impact_with_engine(store, args, queries::change_impact)
 }
 
-fn run_change_impact_with_engine(
+fn run_change_impact_with_engine<T>(
     store: &mut Store,
     args: &Value,
-    impact_engine: &queries::ImpactEngine<'_>,
-) -> Result<queries::ChangeImpactResponse, HandlerError> {
+    impact_engine: impl FnOnce(
+        &Store,
+        &std::path::Path,
+        &str,
+        u32,
+        usize,
+    ) -> Result<T, queries::ChangeImpactError>,
+) -> Result<T, HandlerError> {
     let (since, root, depth, top) = impact_arguments(store, args)?;
     ensure_fresh_index(store)?;
     impact_engine(store, &root, &since, depth, top)
@@ -3698,9 +3709,23 @@ fn test_impact_projection(
 }
 
 fn handle_test_impact(store: &mut Store, args: &Value) -> Result<Value, HandlerError> {
-    let response = run_change_impact(store, args)?;
-    test_impact_projection(&response)
-        .map_err(|error| HandlerError::internal("serialize_response", error))
+    let cursor = match args.get("cursor") {
+        None => queries::TestCursor::default(),
+        Some(value) => value
+            .as_str()
+            .and_then(queries::TestCursor::parse)
+            .ok_or_else(|| HandlerError::InvalidArguments("invalid_test_cursor".into()))?,
+    };
+    let (response, next) =
+        run_change_impact_with_engine(store, args, |store, root, since, depth, top| {
+            queries::change_impact_page(store, root, since, depth, top, Some(cursor))
+        })?;
+    let mut projection = test_impact_projection(&response)
+        .map_err(|error| HandlerError::internal("serialize_response", error))?;
+    if let Some(next) = next {
+        projection["next_cursor"] = Value::String(next);
+    }
+    Ok(projection)
 }
 
 fn handle_test_impact_with_engine(
@@ -6808,6 +6833,93 @@ mod tests {
             .collect()
         );
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn test_impact_pages_merge_late_evidence_and_reject_mixed_snapshots() {
+        let mut source = String::from("fn value() -> u8 { 1 }\n");
+        for i in 0..999 {
+            source.push_str(&format!("#[test]\nfn check_{i:03}() {{}}\n"));
+        }
+        source.push_str("#[test]\nfn reaches_value() { assert_eq!(value(), 2); }\n");
+        let (root, mut store) = impact_fixture_with_source(
+            "paged_tests",
+            "src/lib.rs",
+            &source,
+            &source.replacen("{ 1 }", "{ 2 }", 1),
+        );
+        let args = json!({"root": root, "since": "HEAD"});
+        let full = handle_change_impact(&mut store, &args).unwrap();
+        assert_eq!(full["tests"]["total"], 1000);
+        assert_eq!(full["tests"]["returned"], 500);
+        assert_eq!(full["tests"]["truncation_reason"], "test_limit");
+        assert_eq!(
+            full["affected_components"]["items"][0]["candidate_tests"],
+            1000
+        );
+        let first = &full["tests"]["items"][0];
+        assert_eq!(first["symbol"]["name"], "reaches_value");
+        assert_eq!(first["classification"], "direct");
+        assert_eq!(first["evidence"].as_array().unwrap().len(), 2);
+
+        let mut continuation = args.clone();
+        for version in [ProtocolVersion::Current, ProtocolVersion::Legacy] {
+            let mut page = |arguments: &Value| {
+                let result = handle_tools_call(
+                    version,
+                    &mut store,
+                    &json!({"name":"mmcg_test_impact", "arguments":arguments}),
+                )
+                .unwrap();
+                assert_eq!(result["isError"], false);
+                unwrap_content(&result)
+            };
+            let head = page(&args);
+            assert_eq!(head["tests"], full["tests"]);
+            continuation["cursor"] = head["next_cursor"].clone();
+            let tail = page(&continuation);
+            assert_eq!(tail["tests"]["total"], 1000);
+            assert_eq!(tail["tests"]["returned"], 500);
+            assert_eq!(tail["tests"]["truncated"], false);
+            assert!(tail.get("next_cursor").is_none());
+            let names: Vec<_> = [&head, &tail]
+                .into_iter()
+                .flat_map(|p| p["tests"]["items"].as_array().unwrap())
+                .skip(1)
+                .map(|r| r["symbol"]["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                names,
+                (0..999)
+                    .map(|i| format!("check_{i:03}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut wrong_query = continuation.clone();
+        wrong_query["depth"] = json!(1);
+        let mut rejected = |arguments: &Value, error: &str| {
+            let result = handle_tools_call(
+                ProtocolVersion::Current,
+                &mut store,
+                &json!({"name":"mmcg_test_impact", "arguments":arguments}),
+            )
+            .unwrap();
+            assert_eq!(result["isError"], true);
+            assert_eq!(unwrap_content(&result)["error"], error);
+        };
+        rejected(&wrong_query, "snapshot_changed");
+        for bad in [
+            Value::Null,
+            json!("bad"),
+            json!(format!("v1.0.{}", "0".repeat(64))),
+        ] {
+            let mut broken = args.clone();
+            broken["cursor"] = bad;
+            rejected(&broken, "invalid_test_cursor");
+        }
+        std::fs::write(root.join("note.txt"), "changed worktree").unwrap();
+        rejected(&continuation, "snapshot_changed");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

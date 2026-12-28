@@ -827,6 +827,7 @@ pub const DEFAULT_CLI_BUDGET_MS: u64 = 60_000;
 /// reported as truncated ("incomplete and possibly inaccurate") without
 /// computing SCCs at all.
 pub const DEPENDENCY_CYCLE_PAIR_LIMIT: usize = 50_000;
+pub(crate) const HEURISTIC_SYMBOL_LIMIT: usize = 50_000;
 
 const DEPENDENCY_CYCLE_FILE_LIMIT: usize = DEPENDENCY_CYCLE_PAIR_LIMIT + 1;
 const DEPENDENCY_CYCLE_PATH_BYTES: usize = 8 * 1024 * 1024;
@@ -8186,6 +8187,41 @@ impl Store {
         if components.is_empty() || row_limit == 0 || row_limit > 501 {
             return Ok(Vec::new());
         }
+        let mut rows = Vec::new();
+        self.visit_component_tests(components, row_limit, SYMBOL_COLS_S, |symbol| {
+            rows.push(symbol);
+            true
+        })?;
+        Ok(rows)
+    }
+
+    pub(crate) fn scan_component_tests(
+        &self,
+        components: &[String],
+        mut visit: impl FnMut(Symbol) -> bool,
+    ) -> SqlResult<bool> {
+        if components.is_empty() {
+            return Ok(true);
+        }
+        let mut count = 0;
+        self.visit_component_tests(
+            components,
+            HEURISTIC_SYMBOL_LIMIT + 1,
+            "s.id, s.name, s.kind, s.file_path, s.line_start, s.line_end, NULL, s.parent_id, s.decorators",
+            |symbol| {
+                count += 1;
+                count <= HEURISTIC_SYMBOL_LIMIT && visit(symbol)
+            },
+        )
+    }
+
+    fn visit_component_tests(
+        &self,
+        components: &[String],
+        row_limit: usize,
+        columns: &str,
+        mut visit: impl FnMut(Symbol) -> bool,
+    ) -> SqlResult<bool> {
         let placeholders = (1..=components.len())
             .map(|index| format!("(?{index})"))
             .collect::<Vec<_>>()
@@ -8193,7 +8229,7 @@ impl Store {
         let limit_param = components.len() + 1;
         let sql = format!(
             "WITH component(path) AS (VALUES {placeholders})
-             SELECT DISTINCT {SYMBOL_COLS_S}
+             SELECT {columns}
              FROM symbols s
              WHERE s.kind != 'module'
                AND EXISTS (
@@ -8244,7 +8280,12 @@ impl Store {
         values.push(SqlValue::Integer(row_limit as i64));
         let mut statement = self.conn.prepare(&sql)?;
         let rows = statement.query_map(rusqlite::params_from_iter(values), Self::row_to_symbol)?;
-        rows.collect()
+        for row in rows {
+            if !visit(row?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Incoming-edge count per file: for every defining file, how many

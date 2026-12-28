@@ -2170,7 +2170,7 @@ fn schema_facts() -> Value {
 fn schema_context() -> Value {
     json!({
         "name":"mmcg_context",
-        "description":"Preview one bounded context packet for a role: code diff, project CONTEXT.md, optional documentation query, granted personal advice and historical task state. Read-only: never refreshes indexes, mines, invokes a model or records delivery. Each layer retains independent freshness/revision/omission status; the packet is not an atomic cross-store snapshot, a truth guarantee or a permission grant. Person access uses only server-bound root and MMCG_PROFILE_CLIENT with an existing grant. Budget covers compact packet JSON, not MCP framing, using ceil(UTF-8 bytes/4), not a model tokenizer. Paths select personal advice; code covers the repository diff.",
+        "description":"Preview a read-only context packet with the repository diff, project CONTEXT.md, matching fenced project lessons, optional documentation, granted personal advice and historical task state. Paths select personal advice and take precedence over diff selectors for lessons. Empty work selection returns no lessons. The memory layer reports selector and budget omissions. Each layer has independent freshness and revision checks. No atomic cross-store snapshot, truth guarantee or permission grant. Person access uses the server-bound root and MMCG_PROFILE_CLIENT with an existing grant. Never refreshes indexes, mines, invokes a model or records delivery. Budget uses ceil(compact packet UTF-8 bytes/4), excluding MCP framing.",
         "inputSchema":{
             "type":"object",
             "properties":{
@@ -2298,7 +2298,7 @@ fn handle_effort_route(_store: &mut Store, args: &Value) -> Result<Value, Handle
 fn schema_brief() -> Value {
     json!({
         "name": "mmcg_brief",
-        "description": "Build one deterministic revision-bound context packet for a planner, executor, or auditor. Repository strings are untrusted typed data; source bodies, signatures, literals, defaults, and history excerpts are excluded. The token budget covers the final MCP result envelope.",
+        "description": "Build one revision-bound context packet for a planner, executor, or auditor. Only planners receive references to locally accepted project lessons with verified anchors matching the diff. Repository strings are untrusted data. Excludes lesson text, personal lessons, source bodies, signatures, literals, defaults and history excerpts. The token budget covers the final MCP result envelope.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -6327,6 +6327,119 @@ mod tests {
             payload["budget"]["estimated_tokens"],
             bytes.div_ceil(4) as u64
         );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn planner_brief_budgets_verified_project_references_only_outside_context() {
+        let (root, mut store) = impact_fixture("planner-engrams");
+        let home = tempfile::tempdir().unwrap();
+        let lesson = |id: &str, anchor: &str| {
+            format!(
+                "\n## {id}\n\n- **Status:** active\n- **Kind:** `gotcha`\n- **Anchors:** `{anchor}`\n- **Reusable lesson:** Project prose only.\n"
+            )
+        };
+        let hash = crate::engram::hash_lines(&["    return 2"]);
+        let current = format!("src/app.py#L2@{hash}");
+        let stale = format!(
+            "src/app.py#L2@{}",
+            crate::engram::hash_lines(&["    return 1"])
+        );
+        let accepted = format!(
+            "# Project lessons\n{}{}",
+            lesson("lesson-current", &current),
+            lesson("lesson-stale", &stale),
+        );
+        crate::engram::accept_all_for_tests(&accepted, home.path());
+        std::fs::create_dir_all(root.join(".mastermind/tasks")).unwrap();
+        std::fs::write(
+            root.join(crate::engram::PROJECT_LESSONS_PATH),
+            accepted + &lesson("lesson-unaccepted", &current),
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join(crate::engram::PERSONAL_LESSONS_PATH),
+            lesson("lesson-personal", "src/app.py"),
+        )
+        .unwrap();
+        crate::indexer::Indexer::new(&root)
+            .index_all(&mut store, true)
+            .unwrap();
+        crate::engram::set_test_home(Some(home.path()));
+        let call = |store: &mut Store, role: &str, budget: u32| {
+            let result = handle_tools_call(
+                ProtocolVersion::Current,
+                store,
+                &json!({
+                    "name": "mmcg_brief",
+                    "arguments": {"role": role, "since": "HEAD", "budget_tokens": budget}
+                }),
+            )
+            .unwrap();
+            assert_eq!(result["isError"], false, "{result}");
+            let bytes = serde_json::to_vec(&result).unwrap().len();
+            let payload = unwrap_content(&result);
+            assert_eq!(result["structuredContent"], payload);
+            assert_eq!(payload["budget"]["final_envelope_bytes"], bytes);
+            assert_eq!(payload["budget"]["estimated_tokens"], bytes.div_ceil(4));
+            assert!(bytes <= budget as usize * 4);
+            payload
+        };
+        let planner = call(&mut store, "planner", 2000);
+        let cli = crate::query_service::build_brief_current(
+            &mut store,
+            &root,
+            "HEAD",
+            queries::BriefRole::Planner,
+            2000,
+            &brief_current_envelope_bytes,
+        )
+        .unwrap();
+        assert_eq!(planner, serde_json::to_value(&cli).unwrap());
+        assert_eq!(
+            planner["engrams"],
+            json!({
+                "total": 2, "returned": 1,
+                "items": [{"id":"lesson-current", "path":".mastermind/tasks/_lessons.md", "line":3, "status":"verified"}],
+            })
+        );
+        assert_eq!(planner["omitted"]["engrams"]["source_limit"], 1);
+        assert!(planner["precision_notes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("engram_needs_reverify:1")));
+        let encoded = planner.to_string();
+        for excluded in [
+            "Project prose only.",
+            "lesson-stale",
+            "lesson-unaccepted",
+            "lesson-personal",
+            &hash,
+        ] {
+            assert!(!encoded.contains(excluded), "{excluded}");
+        }
+        let small = call(&mut store, "planner", cli.budget.minimum_tokens);
+        assert_eq!(small["engrams"]["items"], json!([]));
+        assert_eq!(small["engrams"]["returned"], 0);
+        assert_eq!(small["omitted"]["engrams"]["budget"], 1);
+        for role in ["executor", "auditor"] {
+            let other = call(&mut store, role, 2000);
+            assert!(other.get("engrams").is_none());
+            assert!(other["omitted"].get("engrams").is_none());
+        }
+        let context = handle_context(
+            &mut store,
+            &json!({"role":"planner","since":"HEAD","budget_tokens":16000}),
+        )
+        .unwrap();
+        let layers = &context["layers"];
+        assert_eq!(layers["code"]["status"], "ok");
+        assert!(layers["code"]["data"].get("engrams").is_none());
+        assert_eq!(
+            layers["memory"]["data"]["engrams"][0]["id"],
+            "lesson-current"
+        );
+        crate::engram::set_test_home(None);
         std::fs::remove_dir_all(root).ok();
     }
 

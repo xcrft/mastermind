@@ -371,6 +371,80 @@ fn accept_refuses_a_lesson_anchored_to_a_secret_file() {
 }
 
 #[test]
+fn hashed_anchor_replaces_only_the_matching_controller_suggestion() {
+    let root = repository(
+        "",
+        &[
+            ("src/limits.rs", "fn limit() {}\n"),
+            ("src/other.rs", "fn other() {}\n"),
+        ],
+    );
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(root.path())
+        .status()
+        .unwrap()
+        .success());
+    super::super::set_test_home(Some(&root.home()));
+    let scope = crate::spec::Frontmatter {
+        creates: vec!["src/limits.rs".into()],
+        ..Default::default()
+    };
+    let fixed = crate::lessons::FixedCheck {
+        check_id: "unit".into(),
+        failed_attempt: 1,
+        failed_exit_code: Some(9),
+        passed_attempt: 2,
+    };
+    crate::lessons::append_scoped_check_fixed_candidate(
+        &root.path(),
+        Path::new("spec.md"),
+        Path::new("unit.json"),
+        &fixed,
+        Some(&scope),
+    )
+    .unwrap();
+    let id = parse(&lessons(&root), Scope::Project).entries.remove(0).id;
+    write_lesson(&root.path(), &id, "Keep the limit in sync.").unwrap();
+    add_anchor(&root.path(), None, &id, "src/other.rs#L1").unwrap();
+    assert!(only(&root, &id)
+        .anchors
+        .iter()
+        .any(|a| a.render() == "src/limits.rs"));
+    add_anchor(&root.path(), None, &id, "src/limits.rs#L1").unwrap();
+    let entry = only(&root, &id);
+    assert_eq!(entry.anchors.len(), 2);
+    assert!(entry.anchors.iter().all(Anchor::hashed));
+    let packet =
+        auto::review_packet(&root.path(), None, Some(&root.home()), &id, 1_800_000_000).unwrap();
+    assert!(
+        packet.gate_failures.is_empty(),
+        "{:?}",
+        packet.gate_failures
+    );
+    assert!(!root.accepted(&id));
+    super::super::set_test_home(None);
+}
+
+#[test]
+fn explicit_selector_survives_anchoring_the_same_file() {
+    let id = "lesson-aaaaaaaaaaaaaaaa";
+    let body = entry(
+        id,
+        "candidate",
+        "- **Anchors:** `src/limits.rs`\n",
+        "Keep limits in sync.",
+    )
+    .replace("sync_rule", "check_failed_then_passed");
+    let root = repository(&body, &[("src/limits.rs", "fn limit() {}\n")]);
+    add_anchor(&root.path(), None, id, "src/limits.rs#L1").unwrap();
+    let anchors = only(&root, id).anchors;
+    assert_eq!(anchors.len(), 2);
+    assert_eq!(anchors[0].render(), "src/limits.rs");
+    assert!(anchors[1].hashed());
+}
+
+#[test]
 fn add_anchor_writes_the_hash_into_the_entry_and_refuses_secret_files() {
     let body = format!(
         "# Project lessons\n{}",

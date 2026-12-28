@@ -179,8 +179,10 @@ does and does not stop.
 
 ## Retrieval
 
-A request selects lessons by paths, symbols and triggers. With no selection it
-returns the strongest active lessons.
+Use `mastermind query engrams` or `mmcg_engrams` to select lessons by path,
+symbol or trigger. Without selectors these direct queries search all eligible
+entries in the requested scope. Automatic delivery in context and planner
+briefs requires at least one usable path or symbol.
 
 | Match | Weight |
 |---|---|
@@ -190,36 +192,33 @@ returns the strongest active lessons.
 | Path selector covering a requested path | 1 |
 | Only a broad selector such as `**`, `src/**` or `src/f?.rs` | 0.25, once per entry |
 
-A selector is broad when it has any glob character (`*`, `?`, `[` or `{`). A
-broad match counts once however many paths were asked about, so a weak lesson
-about the exact file ranks above a strong lesson that matches a whole tree.
+A selector is broad when it has any glob character (`*`, `?`, `[` or `{`).
+A broad match contributes its weight once per entry, regardless of how many
+requested paths it covers.
 
-Ranking runs in this order:
+1. Rank eligible matches by their base score, the match weight times
+   `1 + ln(1 + effective strength)`. Strength halves every 90 days since
+   the latest of `Last verified`, `Last seen` and `Created`.
+2. Check hashes in that order. Give the first slots to entries with at least
+   one matching hashed anchor and all hashes verified. A hash on a different
+   file cannot promote a match through `**`. In an unfiltered query every
+   hashed anchor is in scope. Stop when these entries fill `top`.
+   Each request checks at most 64 distinct hashed anchors. Repeated
+   anchors reuse the same result. Further checks return `unchecked`.
+3. Fill any remaining slots by base score times the worst anchor factor.
+   This includes entries with only selectors or triggers. They carry no hash
+   to recheck. Inspect the anchors before relying on a lesson. A false
+   `needs_reverify` flag alone does not establish that a hash matched.
+4. In both passes at most two returned entries can share a group. A full
+   group blocks admission and increments `capped`. The group keys include
+   the task within its scope, matched triggers and symbols, files matched by
+   hash and requested paths matched by selector. Without a task, the entry's
+   set of triggers and anchor paths takes its place. In this set, globs with
+   the same literal directory prefix share a key such as `src/**`.
 
-1. Each matching entry gets a base score, the match weight times
-   `1 + ln(1 + effective strength)`. Effective strength halves every 90 days
-   since `Last verified`, or `Last seen` and `Created` when it is missing. The
-   logarithm keeps `Strength: 100` at about three times `Strength: 1`.
-2. Entries are taken by base score until `top` are chosen. At most 2 chosen
-   entries share a cap group, and an entry is skipped when any of its groups
-   is full. The rest are counted in `capped`. An entry's groups are:
-   - its `Task`, or for an entry with no `Task`, its whole set of anchors and
-     triggers, with selectors normalised as below and order ignored
-   - each trigger and symbol it matched
-   - each file of a hashed anchor it matched
-   - each selector it matched, normalised. A literal selector is its own
-     group. A glob is grouped by the literal directories in front of its first
-     glob segment, so `src/f?.rs`, `src/f[1].rs`, `src/f1.r?` and `src/**`
-     share the group `src/**`, and `**` or `*.md` share `**`
-3. Hashed anchors are checked only for the chosen entries, at most 64 per
-   request. Anchors past the budget are `unchecked` and counted in
-   `anchor_checks_skipped`.
-4. The final score is the base score times the worst anchor factor.
-
-Ties sort by entry id, so the same files and the same date give the same
-answer.
-
-The read path is the CLI and MCP:
+Ties sort by scope and entry ID. `anchor_checks_skipped` counts checks
+omitted for budget in returned lessons. A changed or missing anchor can
+still appear with `needs_reverify` when there is room.
 
 ```bash
 mastermind query engrams --path src/limits.rs --trigger check:api-version
@@ -230,14 +229,26 @@ The MCP tool is `mmcg_engrams`, with the same `paths`, `symbols`, `triggers`,
 lessons are the user's own notes, so an MCP client gets them only when it asks
 for `personal` or `all`. The CLI `query engrams` defaults to `all`.
 
-The `memory` layer of a [context packet](persona.md#context-packets) carries
-up to 8 accepted project lessons for the requested paths and the paths and
-symbols changed since `since`. It is dropped for budget right after
-documentation. Personal lessons stay out of context packets, because a packet
-can be handed to a native executor or reviewer. Every answer carries each
-lesson's free text once more inside a fence, in `fenced`. In the packet the
-loose `lesson`, `kind`, `task` and `triggers` fields are dropped, so the
-fenced copy is the only one:
+A standalone [planner brief](mcp.md#bounded-role-briefs) can include
+references to locally accepted project lessons. A hashed anchor must match
+a changed path or symbol and every hash must verify. Each reference gives
+the ID, the project lessons file and line, and the verification status.
+Use the changed path or symbol in `mmcg_engrams` with `scope: project` and
+match the ID in its response to read the lesson. Recheck the match if the
+files have changed. The brief's precision notes count matches excluded for
+rechecking and anchor checks skipped during selection. Its budget omissions
+count references removed to fit the final response.
+
+The [context packet](persona.md#context-packets) carries up to eight accepted
+project lessons in `memory`. Explicit paths have first claim on the 32
+selectors. Changed paths and symbols share the remaining slots. An empty
+selection leaves memory out. When the packet is too large, it drops whole
+lessons starting at the end of the ranking. The nested code brief skips
+this lookup. Personal lessons stay out of both delivery paths.
+
+Direct queries include a fenced copy of the lesson. Context keeps only the
+fenced copy of the free text so a native executor or reviewer receives it
+once.
 
 ```text
 <engram-lesson id="lesson-3f2a9c01d4e5b6a7" fence="9b1e0c7d2a4f6e83">
@@ -291,33 +302,44 @@ left out whole.
 
 ## Writes
 
-Agents read engrams and do not write them. The controller writes `candidate`
-entries from mechanical events only, and never rewrites an entry after review.
+The controller creates `candidate` entries from observed events. A separate
+review decides whether the observation supports a reusable lesson.
 
 | Event | Kind | Engram fields written |
 |---|---|---|
 | An audit finds drift or a broken contract | `audit_contract_failure` | `Triggers: check:audit` and path selectors for up to 8 files the audit named as unexpected or missing |
-| `mastermind verification run` passes right after a failed attempt of the same check, and the worktree changed between the two runs | `check_failed_then_passed` | `Triggers: check:<id>` |
+| `mastermind verification run` passes right after a failed attempt of the same check, and the worktree changed between the two runs | `check_failed_then_passed` | `Triggers: check:<id>` and a path selector for a single eligible file in the declared scope |
 | A task runs out of iterations | `iteration_budget_exhausted` | none |
 
-A check counts as failed only on a non-zero exit, so a timeout, a changed input
-or a rerun on the same tree never produces a candidate. Only the check id,
-attempt numbers, exit code and receipt path are written, never command output.
-A file name becomes a selector only when it reads back as a plain path inside
-the repository. Repeats fold into the same entry and refresh `Observed`,
+Only a non-zero exit counts as a failure. A timeout, changed input during
+the run or a repeat on the same tree cannot produce this transition.
+The observation records check and receipt details without command output.
+
+The candidate can name a single file declared in `touches` or `creates`.
+Both attempts must have the same repository identity, spec path and spec
+contents. Otherwise the candidate keeps only the trigger. The same applies
+to multiple paths, deletions, globs, missing files and unsafe paths.
+A passing run after a change does not establish which edit fixed the check.
+
+Repeats fold into the same entry and refresh `Observed`,
 `Last seen` and `Occurrences`. The engram fields are written once, so edits
 made in review survive. A failure to record the candidate is reported as a
 warning and never changes the verification result.
 
 ## Review
 
-Project entries are reviewed from the CLI. No MCP tool can make an entry
-`active`. Agent proposals in the plan below follow the same rule. Whatever an
-agent produces lands as `candidate`. A person makes it `active` with
-`engram accept`, or the gate in [automatic acceptance](#automatic-acceptance)
-does when a reviewer agent's verdict and every deterministic check pass.
+Review project entries from the CLI. Only a person using `engram accept`
+or the [automatic acceptance](#automatic-acceptance) gate can activate an
+entry. A candidate's suggested file supplies no review or hash. Inspect
+the change and check result first. If they support a reusable lesson,
+write it with `engram lesson` and anchor the relevant lines or symbol
+before requesting automatic review. A human can also review it directly.
+Anchoring the suggested file replaces its redundant selector on a locally
+recorded check candidate. Selectors on active or manually edited entries
+are preserved.
 
 ```bash
+mastermind engram lesson lesson-9c5e96a079fd6592 'Check both bounds when changing the limit.'
 mastermind engram anchor lesson-9c5e96a079fd6592 'src/limits.rs#limit'
 mastermind engram accept lesson-9c5e96a079fd6592
 mastermind engram confirm lesson-9c5e96a079fd6592
@@ -492,16 +514,23 @@ instructions tell it to read only the anchors in the packet. That is an
 instruction, not a sandbox, and the gate never relies on it. A lesson with no
 hashed anchor needs `engram anchor` first, or a person.
 
-## Delivery plan
+## Engram Replay
 
-Each slice is its own set of commits with its own tests. Slice 1, the
-context layer of slice 2, the candidate writes of slice 3 and the review
-commands of slice 4 are what this page describes above. The rest is planned.
+From the repository root with the project's Rust toolchain installed, run
 
-| Slice | Scope | Tests protect |
-|---|---|---|
-| 1. Format, anchors and read path | Entry parser, anchor hashing and verification, live reads of both files, `query engrams`, `engram anchor`, `mmcg_engrams` | Changed and missing anchors are flagged and ranked down, candidates, unaccepted entries and secrets are never served, personal hashed anchors are refused, a deleted lesson is gone on the next read |
-| 2. Delivery | A fenced `memory` layer in `mmcg_context` selected by the changed paths and symbols, then a bounded memory section in `mmcg_brief` | Lesson text cannot close its fence, and the layer does not take the person budget |
-| 3. Mechanical writes | A candidate when a declared check fails and then passes after a change, with a `check:<id>` trigger, plus a trigger and path selectors on audit candidates. Still planned: selectors for the files changed between the two check runs | One candidate per check and task, a rerun on the same tree records nothing, unsafe file names never become anchors |
-| 4. Proposals and review | CLI-only `engram accept`, `reject` and `confirm` for people, with a terminal question and a local acceptance store, plus `engram accept --auto` behind a deterministic gate and a reviewer verdict. Still planned: `mmcg_engram_propose` for agents (a verified anchor, a 20 to 600 character lesson, a daily budget), which also needs a decision on which agents may call a writing tool | Review refuses pending lessons, stale anchors and secret-bearing entries and keeps every other byte. Each automatic gate check and every verdict binding refuses on its own. Proposals will need a verified anchor and a budget |
-| 5. Evaluation | Replay fixtures for precision at k, stale-anchor mutation and a poisoned entry, then a model A/B on repeat failures and tokens per accepted task | The poisoned entry is never served as verified |
+```bash
+cargo test --manifest-path mcp/servers/mmcg/Cargo.toml --locked --test engram_replay
+```
+
+The test creates three synthetic project lessons with different strengths,
+each bound to a separate line in one file. It accepts them in a temporary
+home and changes every combination of those lines. For both `top=1` and
+`top=8`, a verified lesson must lead in all seven cases where one remains.
+When all three lines change, every returned lesson must require rechecking.
+The two-per-file limit still applies.
+
+A failure prints the three line values and the requested limit. A zero
+marks a changed line. Check the returned ID and anchor status against that
+case before changing the ranking or review rules. This test measures
+selection on synthetic inputs. It cannot establish whether an executor
+used the lesson or avoided repeating a mistake.

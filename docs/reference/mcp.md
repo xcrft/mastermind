@@ -274,7 +274,7 @@ and the Markdown file stays the source of truth.
 | `mmcg_docs` | `query`, optional `top` (default 10, max 50) | Markdown sections from the history corpus, root `README.md` and `docs/**/*.md`, with heading chains and line ranges. An older section parser reports `section_extractor_current: false` and withholds excerpts. Docs with detected secrets are skipped |
 | `mmcg_project_profile` | Optional `query` (max 256 characters), `top` (default 12, max 32) | Sections and claim candidates from the root `CONTEXT.md`. See [project profile](#project-profile) |
 | `mmcg_engrams` | Optional `paths`, `symbols`, `triggers` (32 selectors in total), `scope` (`project` by default, `all` or `personal`), `top` (default 8, max 32) | Active lessons accepted on this machine, read live from the lessons files, escaped and fenced, with the chosen entries' hashed anchors checked against the current files. Personal lessons only when `scope` asks for them. See [engram memory](engram.md) |
-| `mmcg_context` | `since`, `role`, optional `paths`, `workflow`, `query`, `budget_tokens` (1,024-16,000, default 8,000) | A read-only context packet. See [context packets](persona.md#context-packets) |
+| `mmcg_context` | `since`, `role`, optional `paths`, `workflow`, `query`, `budget_tokens` (1,024-16,000, default 8,000) | A read-only packet. Explicit paths take priority over diff selectors for project lessons. Only the memory layer carries lessons and reports selectors and whole entries omitted. With no work selectors it returns no lessons. See [context packets](persona.md#context-packets) |
 | `mmcg_profile` | Optional `paths` (max 64), `role`, `workflow`, `budget_tokens` (256-8,000, default from `init --profile-budget`, else 4,000) | The reviewed personal profile. See [profile access](persona.md#profile-access) |
 | `mmcg_mining_submit` | `ticket_id` from the prompt hook, `candidates` (0-2 objects with `when`, `behavior`, `exception`, `evidence_kind`, `quote`) | Stages candidates that cite exact user prose. See [mining in the current task](persona.md#mining-in-the-current-task) |
 
@@ -308,14 +308,16 @@ under `docs/adr`, `docs/adrs`, `docs/decisions`, `adr`, `adrs` and
 
 ## Bounded role briefs
 
-`mmcg_brief` and `mastermind brief` share one builder. CLI JSON is the MCP
-`structuredContent` packet. Paths and names are escaped as untrusted data, and
+`mmcg_brief` and `mastermind brief` share one builder. CLI JSON matches the
+current stateful MCP `structuredContent` packet. Legacy MCP sizes its text-only
+response separately. Paths and names are escaped as untrusted data, and
 source bodies, signatures, literals and history excerpts are left out.
 
 | Field | Content |
 |---|---|
 | `schema_version`, `repository_content_untrusted`, `role`, `freshness`, `baseline`, `scope`, `budget` | Packet identity and checks, with separate structural and history freshness |
 | `changes` | Changed files and symbols |
+| `engrams` | Optional standalone planner references. Each item has a lesson ID, the project lessons file path, the heading line and `status: "verified"` |
 | `callers` | Up to eight changed-symbol seeds each, with seed count, collision count and edge precision |
 | `api_crossings` | Changed seed, components, impacted symbol and minimum static depth |
 | `tests` | Up to eight direct, transitive or same-component evidence records each |
@@ -326,19 +328,36 @@ source bodies, signatures, literals and history excerpts are left out.
 | Cap | Value |
 |---|---:|
 | Changed files / changed symbols / API crossings | 100 / 100 / 50 |
+| Planner lesson references / work selectors / anchor checks | 8 / 32 / 64 |
 | Callers / seeds per caller | 100 / 8 |
 | Tests / evidence per test | 50 / 8 |
 | History citations / history terms | 10 / 8 |
 
 | Role | Admission order |
 |---|---|
-| `planner` | changes, API crossings, callers, history, tests |
+| `planner` | changes, project lesson references, API crossings, callers, history, tests |
 | `executor` | changes, API crossings, tests, callers, history |
 | `auditor` | tests, API crossings, callers, changes, history |
 
 The budget estimate is `ceil(serialized MCP tool-result bytes / 4)`, counting
 the JSON text and the structured copy. An incomplete change-file scope sets
 `scope_incomplete_reason`.
+
+Standalone planner briefs match changed paths and symbol names before budget
+cuts. A project lesson must be active, accepted locally in its current form
+and match a hashed anchor. All its hashed anchors must verify. A selector
+alone cannot qualify it. The brief excludes personal lessons, lesson text
+and anchor details. To read a referenced lesson, use `mmcg_engrams` with
+the relevant paths or symbols and check the returned ID and anchor statuses.
+See [Engram memory](engram.md) for review and revalidation.
+
+`engrams.total` counts accepted matches before verification and result limits.
+`omitted.engrams.source_limit` counts matches withheld by those checks and
+limits. A null total means the scope or source was incomplete.
+`precision_notes` reports incomplete selection, unavailable sources, group
+caps, entries needing revalidation and skipped anchor checks when applicable.
+`omitted.engrams.budget` counts whole verified references dropped to fit.
+With no matches or omissions the brief leaves out both Engram fields.
 
 | Failure | Meaning |
 |---|---|

@@ -474,36 +474,50 @@ fn memory_layer(
     paths: &[String],
     brief: Option<&queries::BriefPacket>,
 ) -> Result<Value, ContextError> {
-    let (changed_paths, changed_symbols) = brief.map_or((Vec::new(), Vec::new()), |brief| {
-        (
-            brief
-                .changes
-                .files
-                .items
-                .iter()
-                .map(|file| file.path.clone())
-                .collect(),
-            brief
-                .changes
-                .symbols
-                .items
-                .iter()
-                .map(|symbol| symbol.name.clone())
-                .collect(),
-        )
-    });
-    let selection = crate::engram::Selection::for_work(
-        paths.iter().cloned().chain(changed_paths),
-        changed_symbols,
+    let changes = brief.map(|brief| &brief.changes);
+    let change_scope = match changes {
+        None => "unavailable",
+        Some(changes)
+            if changes.files.total != Some(changes.files.returned)
+                || changes.symbols.total != Some(changes.symbols.returned) =>
+        {
+            "partial"
+        }
+        Some(_) => "as_reported",
+    };
+    let (selection, omissions) = crate::engram::Selection::for_context(
+        paths,
+        changes
+            .into_iter()
+            .flat_map(|changes| &changes.files.items)
+            .map(|file| file.path.clone()),
+        changes
+            .into_iter()
+            .flat_map(|changes| &changes.symbols.items)
+            .map(|symbol| symbol.name.clone()),
         crate::engram::DEFAULT_TOP,
     );
+    let mut memory = if selection.is_empty() {
+        omitted("not_requested", "no_work_selectors")
+    } else {
+        project_lessons(store, &selection)?
+    };
+    memory["selector_omissions"] = json!(omissions);
+    memory["change_scope"] = json!(change_scope);
+    Ok(memory)
+}
+
+fn project_lessons(
+    store: &Store,
+    selection: &crate::engram::Selection,
+) -> Result<Value, ContextError> {
     // The home holds the local acceptance store. Personal lessons stay out,
     // because the selection is project only.
     let home = crate::engram::default_home();
     let packet = crate::engram::select(
         store,
         home.as_deref(),
-        &selection,
+        selection,
         crate::engram::today_days(),
     );
     if packet.project.status != "ok" {
@@ -566,6 +580,14 @@ fn view_payload_tokens(person: &Value) -> u64 {
 
 /// Drops a layer for budget exactly as `bound_packet` does, so the probe measures the real cost.
 fn drop_layer_for_budget(packet: &mut Value, name: &str) {
+    if name == "memory" {
+        if let Some(remaining) = packet["layers"][name]["data"]["counts"]["returned"].as_u64() {
+            let removed = packet["layers"][name]["budget_omitted"]
+                .as_u64()
+                .unwrap_or_default();
+            packet["layers"][name]["budget_omitted"] = json!(removed + remaining);
+        }
+    }
     packet["layers"][name]["data"] = Value::Null;
     packet["layers"][name]["omitted_reason"] = json!("context_budget");
 }
@@ -618,34 +640,29 @@ fn shrink_person_budget(view_tokens: u64, overflow: u64) -> usize {
     view_tokens.saturating_sub(overflow + PERSON_SHRINK_SLACK_TOKENS) as usize
 }
 
-fn bound_packet(mut packet: Value, budget: u32) -> Result<Value, ContextError> {
-    // Whole optional components are removed with their provenance intact.
-    // Never cut a statement, its exception, a citation, or a JSON value.
-    for name in [
-        "documentation",
-        "memory",
-        "person",
-        "project",
-        "code",
-        "work",
-    ] {
-        stabilize_budget(&mut packet)?;
-        if packet["budget"]["estimated_tokens"]
-            .as_u64()
-            .unwrap_or(u64::MAX)
-            <= u64::from(budget)
-        {
-            break;
-        }
-        if packet["layers"][name]["data"].is_null() {
-            continue;
-        }
-        drop_layer_for_budget(&mut packet, name);
+fn trim_memory(memory: &mut Value) -> bool {
+    let Some(entries) = memory["data"]["engrams"].as_array_mut() else {
+        return false;
+    };
+    if entries.len() <= 1 {
+        return false;
     }
+    entries.pop();
+    let returned = entries.len();
+    let stale = entries
+        .iter()
+        .filter(|entry| entry["needs_reverify"] == true)
+        .count();
+    memory["data"]["counts"]["returned"] = json!(returned);
+    memory["data"]["counts"]["needs_reverify"] = json!(stale);
+    memory["budget_omitted"] = json!(memory["budget_omitted"].as_u64().unwrap_or_default() + 1);
+    true
+}
+
+fn bound_packet(mut packet: Value, budget: u32) -> Result<Value, ContextError> {
+    // Omission metadata can add bytes. Measure the complete packet after each cut.
     recompute_omitted(&mut packet)?;
     stabilize_budget(&mut packet)?;
-    // Omission metadata can add bytes at the boundary. Repeat admission on the
-    // complete packet, retaining only fixed-size metadata when necessary.
     for name in [
         "documentation",
         "memory",
@@ -654,16 +671,16 @@ fn bound_packet(mut packet: Value, budget: u32) -> Result<Value, ContextError> {
         "code",
         "work",
     ] {
-        if packet["budget"]["estimated_tokens"]
+        while packet["budget"]["estimated_tokens"]
             .as_u64()
             .unwrap_or(u64::MAX)
-            <= u64::from(budget)
+            > u64::from(budget)
+            && !packet["layers"][name]["data"].is_null()
         {
-            break;
-        }
-        if !packet["layers"][name]["data"].is_null() {
-            drop_layer_for_budget(&mut packet, name);
-            recompute_omitted(&mut packet)?;
+            if name != "memory" || !trim_memory(&mut packet["layers"][name]) {
+                drop_layer_for_budget(&mut packet, name);
+                recompute_omitted(&mut packet)?;
+            }
             stabilize_budget(&mut packet)?;
         }
     }
@@ -865,6 +882,82 @@ mod tests {
     }
 
     #[test]
+    fn memory_keeps_explicit_scope_and_revalidates_the_complete_selection_after_trimming() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let database = home.path().join("index.db");
+        let lessons = root.path().join(crate::engram::PROJECT_LESSONS_PATH);
+        std::fs::create_dir_all(lessons.parent().unwrap()).unwrap();
+        std::fs::write(root.path().join("service.py"), "pass\n").unwrap();
+        let lesson = |id: &str, hash: String| {
+            format!("\n## {id}\n\n- **Status:** active\n- **Kind:** `gotcha`\n- **Anchors:** `service.py#L1@{hash}`\n- **Reusable lesson:** Check the service before retrying.\n")
+        };
+        let current = lesson("lesson-current", crate::engram::hash_lines(&["pass"]));
+        let stale = lesson("lesson-stale", crate::engram::hash_lines(&["return"]));
+        let body = format!("# Project lessons\n{current}{stale}");
+        std::fs::write(&lessons, &body).unwrap();
+        git(root.path(), &["init", "-q"]);
+        git(root.path(), &["add", "-f", "."]);
+        git(root.path(), &["commit", "-qm", "base"]);
+        let mut store = Store::open(&database).unwrap();
+        crate::indexer::Indexer::new(root.path())
+            .index_all(&mut store, true)
+            .unwrap();
+        crate::engram::accept_all_for_tests(&body, home.path());
+        crate::engram::set_test_home(Some(home.path()));
+        let mut options = ContextOptions {
+            since: "HEAD".into(),
+            paths: Vec::new(),
+            role: BriefRole::Executor,
+            workflow: None,
+            query: None,
+            budget_tokens: DEFAULT_BUDGET,
+        };
+        let preview =
+            |options: &ContextOptions| build(root.path(), Some(&store), options, None).unwrap();
+        let empty = preview(&options);
+        assert_eq!(
+            empty["layers"]["memory"]["omitted_reason"],
+            "no_work_selectors"
+        );
+        let unavailable = memory_layer(&store, &["bad#path".into()], None).unwrap();
+        assert_eq!(unavailable["change_scope"], "unavailable");
+        assert_eq!(unavailable["selector_omissions"]["invalid"], 1);
+        assert!(unavailable["data"].is_null());
+
+        options.paths = (0..10).map(|i| format!("a{i}.py")).collect();
+        options.paths.push("service.py".into());
+        let full = preview(&options);
+        let memory = &full["layers"]["memory"];
+        assert_eq!(memory["data"]["counts"]["returned"], 2, "{memory}");
+        assert_eq!(memory["data"]["counts"]["needs_reverify"], 1);
+        options.paths.reverse();
+        assert_eq!(preview(&options)["layers"]["memory"], *memory);
+
+        options.budget_tokens = full["budget"]["estimated_tokens"].as_u64().unwrap() as u32 - 20;
+        let trimmed = preview(&options);
+        let kept = &trimmed["layers"]["memory"];
+        assert_eq!(kept["budget_omitted"], 1);
+        assert_eq!(kept["data"]["counts"]["returned"], 1);
+        assert_eq!(kept["data"]["counts"]["needs_reverify"], 0);
+        assert_eq!(
+            kept["data"]["engrams"],
+            json!([memory["data"]["engrams"][0]])
+        );
+        assert_eq!(kept["revision"], memory["revision"]);
+        assert!(serde_json::to_vec(&trimmed).unwrap().len() <= options.budget_tokens as usize * 4);
+        validate_delivery(root.path(), &database, &options, None, &trimmed).unwrap();
+        let other_home = tempfile::tempdir().unwrap();
+        crate::engram::accept_all_for_tests(&current, other_home.path());
+        crate::engram::set_test_home(Some(other_home.path()));
+        assert_eq!(
+            validate_delivery(root.path(), &database, &options, None, &trimmed),
+            Err("invocation_context_sources_changed")
+        );
+        crate::engram::set_test_home(None);
+    }
+
+    #[test]
     fn memory_layer_serves_fenced_accepted_lessons_for_changed_files_read_live() {
         let root = tempfile::tempdir().unwrap();
         let tasks = root.path().join(".mastermind/tasks");
@@ -930,12 +1023,41 @@ mod tests {
         assert_eq!(fenced.matches("</engram-lesson").count(), 1, "{fenced}");
         assert!(!memory.to_string().contains(hostile));
 
-        // The lessons file changed after indexing. The layer reads it live, so
-        // the deleted lesson is gone without a reindex.
+        let explicit = ContextOptions {
+            paths: (0..33).map(|i| format!("z{i}.rs")).collect(),
+            ..options.clone()
+        };
+        let scoped = build(root.path(), Some(&store), &explicit, None).unwrap();
+        let memory = &scoped["layers"]["memory"];
+        assert_eq!(memory["selector_omissions"]["requested_paths"], 1);
+        assert!(
+            memory["selector_omissions"]["changed_paths"]
+                .as_u64()
+                .unwrap()
+                >= 1
+        );
+        assert_eq!(
+            memory["data"]["selection"]["paths"]
+                .as_array()
+                .unwrap()
+                .len(),
+            32
+        );
+        assert_eq!(memory["data"]["engrams"], json!([]));
+
         std::fs::write(tasks.join("_lessons.md"), "# Project lessons\n").unwrap();
-        let packet = build(root.path(), Some(&store), &options, None).unwrap();
+        let stale = build(root.path(), Some(&store), &options, None).unwrap();
+        let memory = &stale["layers"]["memory"];
+        assert_eq!(memory["change_scope"], "unavailable");
+        assert_eq!(memory["omitted_reason"], "no_work_selectors");
+        let requested = ContextOptions {
+            paths: vec!["src/a.rs".into()],
+            ..options
+        };
+        let packet = build(root.path(), Some(&store), &requested, None).unwrap();
         let memory = &packet["layers"]["memory"];
         assert_eq!(memory["status"], "ok", "{memory}");
+        assert_eq!(memory["data"]["selection"]["paths"], json!(["src/a.rs"]));
         assert_eq!(memory["data"]["engrams"], json!([]));
         crate::engram::set_test_home(None);
     }

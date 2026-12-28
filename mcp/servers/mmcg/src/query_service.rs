@@ -438,22 +438,29 @@ fn brief_attempt(
     sizer: &queries::BriefEnvelopeSizer<'_>,
 ) -> Result<queries::BriefPacket, Error> {
     let status = admission(store, false, crate::indexer::IndexLimits::AUTO_REFRESH)?;
-    queries::brief_detailed(store, root, since, role, budget_tokens, sizer).map_err(|error| {
-        match error {
-            queries::BriefFailure::HistoryStale => Error::Stale(Box::new(StaleIndex {
+    queries::brief_detailed(
+        store,
+        root,
+        since,
+        role,
+        budget_tokens,
+        sizer,
+        queries::BriefTarget::Standalone,
+    )
+    .map_err(|error| match error {
+        queries::BriefFailure::HistoryStale => Error::Stale(Box::new(StaleIndex {
+            status,
+            reason: StaleReason::History,
+            refresh_attempted: false,
+        })),
+        queries::BriefFailure::Query(queries::BriefError::IndexStale) => {
+            Error::Stale(Box::new(StaleIndex {
                 status,
-                reason: StaleReason::History,
+                reason: StaleReason::Structural,
                 refresh_attempted: false,
-            })),
-            queries::BriefFailure::Query(queries::BriefError::IndexStale) => {
-                Error::Stale(Box::new(StaleIndex {
-                    status,
-                    reason: StaleReason::Structural,
-                    refresh_attempted: false,
-                }))
-            }
-            queries::BriefFailure::Query(error) => Error::Brief(error),
+            }))
         }
+        queries::BriefFailure::Query(error) => Error::Brief(error),
     })
 }
 

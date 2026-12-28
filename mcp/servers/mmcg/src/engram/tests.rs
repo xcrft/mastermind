@@ -31,7 +31,14 @@ fn rank_accepted(
             }
         }
     }
-    rank(sources, selection, checker, &acceptances, today)
+    rank(
+        sources,
+        selection,
+        checker,
+        &acceptances,
+        today,
+        Delivery::Lessons,
+    )
 }
 
 fn selection(paths: &[&str], symbols: &[&str], triggers: &[&str]) -> Selection {
@@ -562,6 +569,7 @@ fn an_edited_lesson_is_not_served_until_it_is_accepted_again() {
             &mut checker,
             &acceptances,
             today(),
+            Delivery::Lessons,
         );
         (views.len(), counts.unaccepted)
     };
@@ -711,6 +719,8 @@ fn with_task(text: String, task: &str) -> String {
 
 #[test]
 fn one_task_or_one_broad_selector_cannot_take_every_slot() {
+    let root = repository(&[("other.rs", "fn other() {}\n")]);
+    let unrelated = lines_anchor(root.path(), "other.rs", 1, 1);
     let mut body = String::new();
     // Strong lessons that match anything through `**`, each from its own task.
     for index in 0..6 {
@@ -718,7 +728,7 @@ fn one_task_or_one_broad_selector_cannot_take_every_slot() {
             entry(
                 &format!("lesson-flood-{index}"),
                 "active",
-                "- **Anchors:** `**`\n- **Strength:** 100\n",
+                &format!("- **Anchors:** `**`, `{unrelated}`\n- **Strength:** 100\n"),
             ),
             &format!("flood-{index}"),
         ));
@@ -742,7 +752,7 @@ fn one_task_or_one_broad_selector_cannot_take_every_slot() {
         ),
         "other-task",
     ));
-    let mut checker = AnchorChecker::new(None, None);
+    let mut checker = AnchorChecker::new(Some(root.path()), None);
     let (views, counts) = rank_accepted(
         vec![source(&body, Scope::Project)],
         &selection(
@@ -774,6 +784,83 @@ fn one_task_or_one_broad_selector_cannot_take_every_slot() {
     // `lesson-flood-0` matched all five paths, so `src/a.rs` is full after
     // it and every other `**` lesson shares that path.
     assert_eq!(counts.capped, 7, "5 `**` lessons and 2 from the same task");
+}
+
+#[test]
+fn repeated_stale_anchors_cannot_spend_the_budget_or_fill_a_group() {
+    let root = repository(&[("src/a.rs", "current\n")]);
+    let stale = (1..=16)
+        .map(|line| format!("`src/a.rs#L{line}@0123456789abcdef`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut body: String = (0..5)
+        .map(|index| {
+            entry(
+                &format!("lesson-old-{index}"),
+                "active",
+                &format!("- **Anchors:** {stale}\n- **Strength:** 100\n"),
+            )
+        })
+        .collect();
+    let fresh = lines_anchor(root.path(), "src/a.rs", 1, 1);
+    body.push_str(&entry(
+        "lesson-current",
+        "active",
+        &format!("- **Anchors:** `{fresh}`\n"),
+    ));
+    let mut checker = AnchorChecker::new(Some(root.path()), None);
+    let (views, counts) = rank_accepted(
+        vec![source(&body, Scope::Project)],
+        &selection(&["src/a.rs"], &[], &[]),
+        &mut checker,
+        today(),
+    );
+    assert_eq!((counts.matched, counts.returned, counts.capped), (6, 2, 4));
+    assert_eq!(
+        (counts.needs_reverify, counts.anchor_checks_skipped),
+        (1, 0)
+    );
+    assert_eq!(views[0].id, "lesson-current");
+    assert_eq!(views[0].anchors[0].status, AnchorStatus::Verified);
+    assert!(views[1].needs_reverify);
+}
+
+#[test]
+fn brief_requires_a_matching_hash_and_checks_the_whole_lesson() {
+    let root = repository(&[
+        ("src/a.rs", "a\n"),
+        ("src/b.rs", "b\n"),
+        (PROJECT_LESSONS_PATH, ""),
+    ]);
+    let store = index(root.path());
+    let a = lines_anchor(root.path(), "src/a.rs", 1, 1);
+    let b = lines_anchor(root.path(), "src/b.rs", 1, 1);
+    let mut body = String::new();
+    for (id, anchors) in [
+        ("lesson-selector", format!("`src/a.rs`, `{b}`")),
+        (
+            "lesson-mixed",
+            format!("`{a}`, `src/b.rs#L1@0123456789abcdef`"),
+        ),
+        ("lesson-current", format!("`{a}`")),
+    ] {
+        body.push_str(&entry(id, "active", &format!("- **Anchors:** {anchors}\n")));
+    }
+    let home = tempfile::tempdir().unwrap();
+    accept_all_for_tests(&body, home.path());
+    fs::write(root.path().join(PROJECT_LESSONS_PATH), body).unwrap();
+    set_test_home(Some(home.path()));
+    let request = selection(&["src/a.rs"], &[], &[]);
+    let packet = select_for_brief(&store, &request);
+    let empty = select_for_brief(&store, &selection(&[], &[], &[]));
+    set_test_home(None);
+    assert_eq!(packet.selection.scope, ScopeFilter::Project);
+    assert_eq!(packet.personal.status, "not_requested");
+    assert_eq!((packet.counts.matched, packet.counts.returned), (2, 1));
+    assert_eq!(packet.counts.needs_reverify, 1);
+    assert_eq!(packet.engrams[0].id, "lesson-current");
+    assert!(empty.engrams.is_empty());
+    assert_eq!(empty.project.status, "not_requested");
 }
 
 #[test]

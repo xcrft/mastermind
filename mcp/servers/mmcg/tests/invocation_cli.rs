@@ -903,6 +903,77 @@ fn successful_invocation_binds_exact_stdin_context_and_keeps_private_payloads_ou
 }
 
 #[test]
+fn reviewed_fixed_check_reaches_the_next_executor_through_its_declared_file() {
+    use mmcg::engram::review::{self, Action, Reviewer};
+
+    let fixture = Fixture::new("success");
+    let earlier = ".mastermind/tasks/002-earlier/spec.md";
+    fixture.write(
+        earlier,
+        &fs::read_to_string(fixture.root.join(SPEC)).unwrap(),
+    );
+    assert_success(&fixture.run(&["run-task", earlier, "--pre-only"]));
+    let verify = || fixture.run(&["verification", "run", earlier, "--id", "unit", "--json"]);
+    let failed = verify();
+    assert!(!failed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&failed.stdout).unwrap()["exit_code"],
+        9
+    );
+    fixture.write("service.py", "def keep():\n    return 2\n");
+    fixture.index();
+    assert_success(&verify());
+
+    let body = fs::read_to_string(fixture.root.join(".mastermind/tasks/_lessons.md")).unwrap();
+    let id = body
+        .lines()
+        .find_map(|line| line.strip_prefix("## "))
+        .unwrap();
+    let lesson = "Check the return value of keep against the service contract.";
+    assert_success(&fixture.run(&["engram", "lesson", id, lesson]));
+    let packet = fixture.run(&["engram", "review-packet", id]);
+    assert_success(&packet);
+    let packet: Value = serde_json::from_slice(&packet.stdout).unwrap();
+    assert_eq!(packet["gate_failures"], json!(["no_hashed_anchor"]));
+    assert!(packet["token"].is_null());
+    assert_eq!(
+        fixture.context_preview()["layers"]["memory"]["data"]["engrams"],
+        json!([])
+    );
+
+    let expected = review::describe(&fixture.root, id).unwrap();
+    review::review(
+        &fixture.root,
+        None,
+        Some(&fixture.home),
+        id,
+        Action::Accept,
+        &Reviewer {
+            name: "Synthetic lesson reviewer",
+            today: "2026-11-28",
+            expected: Some(&expected),
+        },
+    )
+    .unwrap();
+    fixture.write("service.py", "def keep():\n    return 1\n");
+    fixture.index();
+    assert_success(&fixture.execute(&[]));
+    let (_, context) = fixture.packet();
+    let entries = context["layers"]["memory"]["data"]["engrams"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], id);
+    assert_eq!(entries[0]["matched"], json!(["selector:service.py"]));
+    assert!(entries[0]["fenced"].as_str().unwrap().contains(lesson));
+    assert_eq!(fixture.attempt_input(1).matches(lesson).count(), 1);
+    assert_eq!(
+        fixture.receipt()["context_delivery"]["model_use"],
+        "unknown"
+    );
+}
+
+#[test]
 fn native_context_retrieves_documents_from_literal_task_title_terms() {
     let fixture = Fixture::new("success");
     let spec = fs::read_to_string(fixture.root.join(SPEC)).unwrap();

@@ -2537,6 +2537,8 @@ pub struct BriefPacket {
     pub tests: BriefCollection<BriefTest>,
     pub history: BriefHistory,
     pub citations: BriefCollection<BriefHistoryCitation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engrams: Option<BriefCollection<BriefEngram>>,
     pub omitted: BriefOmitted,
     pub limits: BriefLimits,
     pub precision_notes: Vec<String>,
@@ -2726,6 +2728,14 @@ pub struct BriefHistoryCitation {
     pub rank: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BriefEngram {
+    pub id: String,
+    pub path: &'static str,
+    pub line: u32,
+    pub status: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct BriefOmissionCount {
     /// Exact count when `source_limit_exact` is true, otherwise a lower bound.
@@ -2743,6 +2753,8 @@ pub struct BriefOmitted {
     pub api_crossings: BriefOmissionCount,
     pub tests: BriefOmissionCount,
     pub history_citations: BriefOmissionCount,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engrams: Option<BriefOmissionCount>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -4177,6 +4189,67 @@ fn brief_history_query(terms: &[String]) -> String {
         .join(" OR ")
 }
 
+fn brief_engrams(
+    store: &Store,
+    changes: &ImpactChanges,
+    notes: &mut Vec<String>,
+) -> Option<(BriefCollection<BriefEngram>, BriefOmissionCount)> {
+    let (selection, omitted) = crate::engram::Selection::for_context(
+        &[],
+        changes.files.items.iter().map(|file| file.path.clone()),
+        changes
+            .symbols
+            .items
+            .iter()
+            .map(|symbol| symbol.name.clone()),
+        crate::engram::DEFAULT_TOP,
+    );
+    let selectors_omitted = omitted.changed_paths + omitted.changed_symbols + omitted.invalid;
+    let incomplete = selectors_omitted != 0 || brief_history_terms_scope_incomplete(changes);
+    if selection.is_empty() && !incomplete {
+        return None;
+    }
+    let packet = crate::engram::select_for_brief(store, &selection);
+    match packet.project.status {
+        "absent" => return None,
+        "ok" | "not_requested" => {}
+        status => notes.push(format!("engram_source_unavailable:{status}")),
+    }
+    let counts = packet.counts;
+    if incomplete {
+        notes.push("engram_selection_scope_incomplete".into());
+    }
+    for (reason, count) in [
+        ("selectors_omitted", brief_u32(selectors_omitted)),
+        ("needs_reverify", counts.needs_reverify),
+        ("anchor_checks_skipped", counts.anchor_checks_skipped),
+        ("capped", counts.capped),
+    ] {
+        if count > 0 {
+            notes.push(format!("engram_{reason}:{count}"));
+        }
+    }
+    let exact = !incomplete && !counts.truncated && packet.project.status == "ok";
+    if counts.matched == 0 && exact {
+        return None;
+    }
+    Some(safe_brief_collection(
+        packet.engrams.into_iter().map(|view| {
+            Some(BriefEngram {
+                id: safe_brief_string(&view.id)?,
+                path: crate::engram::PROJECT_LESSONS_PATH,
+                line: view.source.line,
+                status: "verified",
+            })
+        }),
+        BriefSourceLimit {
+            total: exact.then_some(counts.matched),
+            omitted: counts.matched.saturating_sub(counts.returned),
+            exact,
+        },
+    ))
+}
+
 fn sync_brief_counts(packet: &mut BriefPacket) {
     packet.changes.files.returned = brief_u32(packet.changes.files.items.len());
     packet.changes.symbols.returned = brief_u32(packet.changes.symbols.items.len());
@@ -4184,6 +4257,9 @@ fn sync_brief_counts(packet: &mut BriefPacket) {
     packet.api_crossings.returned = brief_u32(packet.api_crossings.items.len());
     packet.tests.returned = brief_u32(packet.tests.items.len());
     packet.citations.returned = brief_u32(packet.citations.items.len());
+    if let Some(engrams) = packet.engrams.as_mut() {
+        engrams.returned = brief_u32(engrams.items.len());
+    }
     packet.history.total = packet.citations.total;
     packet.history.returned = packet.citations.returned;
 }
@@ -4191,29 +4267,31 @@ fn sync_brief_counts(packet: &mut BriefPacket) {
 #[derive(Clone, Copy)]
 enum BriefSection {
     Changes,
+    Engrams,
     ApiCrossings,
     Callers,
     Tests,
     History,
 }
 
-fn brief_priority(role: BriefRole) -> [BriefSection; 5] {
+fn brief_priority(role: BriefRole) -> &'static [BriefSection] {
     match role {
-        BriefRole::Planner => [
+        BriefRole::Planner => &[
             BriefSection::Changes,
+            BriefSection::Engrams,
             BriefSection::ApiCrossings,
             BriefSection::Callers,
             BriefSection::History,
             BriefSection::Tests,
         ],
-        BriefRole::Executor => [
+        BriefRole::Executor => &[
             BriefSection::Changes,
             BriefSection::ApiCrossings,
             BriefSection::Tests,
             BriefSection::Callers,
             BriefSection::History,
         ],
-        BriefRole::Auditor => [
+        BriefRole::Auditor => &[
             BriefSection::Tests,
             BriefSection::ApiCrossings,
             BriefSection::Callers,
@@ -4224,8 +4302,21 @@ fn brief_priority(role: BriefRole) -> [BriefSection; 5] {
 }
 
 fn remove_brief_candidate(packet: &mut BriefPacket) -> bool {
-    for section in brief_priority(packet.role).into_iter().rev() {
+    for section in brief_priority(packet.role).iter().rev() {
         let removed = match section {
+            BriefSection::Engrams => {
+                let Some((engrams, omitted)) =
+                    packet.engrams.as_mut().zip(packet.omitted.engrams.as_mut())
+                else {
+                    continue;
+                };
+                if engrams.items.pop().is_some() {
+                    omitted.budget += 1;
+                    true
+                } else {
+                    false
+                }
+            }
             BriefSection::Changes => {
                 if packet.changes.symbols.items.pop().is_some() {
                     packet.omitted.changed_symbols.budget =
@@ -4313,6 +4404,10 @@ fn clear_brief_candidates(packet: &mut BriefPacket) {
         .history_citations
         .budget
         .saturating_add(brief_u32(packet.citations.items.len()));
+    if let Some((engrams, omitted)) = packet.engrams.as_mut().zip(packet.omitted.engrams.as_mut()) {
+        omitted.budget += brief_u32(engrams.items.len());
+        engrams.items.clear();
+    }
     packet.changes.files.items.clear();
     packet.changes.symbols.items.clear();
     packet.callers.items.clear();
@@ -4453,11 +4548,17 @@ pub fn brief(
         role,
         budget_tokens,
         envelope_sizer,
+        BriefTarget::Context,
     )
     .map_err(|error| match error {
         BriefFailure::HistoryStale => BriefError::IndexStale,
         BriefFailure::Query(error) => error,
     })
+}
+
+pub(crate) enum BriefTarget {
+    Context,
+    Standalone,
 }
 
 pub(crate) fn brief_detailed(
@@ -4467,6 +4568,7 @@ pub(crate) fn brief_detailed(
     role: BriefRole,
     budget_tokens: u32,
     envelope_sizer: &BriefEnvelopeSizer<'_>,
+    target: BriefTarget,
 ) -> Result<BriefPacket, BriefFailure> {
     validate_brief_request(since, budget_tokens)?;
     let requested_root = requested_root
@@ -4517,6 +4619,14 @@ pub(crate) fn brief_detailed(
             exact: true,
         };
     }
+
+    let mut precision_notes = impact.precision_notes.clone();
+    let (engrams, omitted_engrams) = match (role, target) {
+        (BriefRole::Planner, BriefTarget::Standalone) => {
+            brief_engrams(store, &impact.changes, &mut precision_notes).unzip()
+        }
+        _ => (None, None),
+    };
 
     #[cfg(test)]
     run_brief_test_hook();
@@ -4677,7 +4787,6 @@ pub(crate) fn brief_detailed(
     let history_token =
         safe_brief_string(&checked.history_inventory_token).ok_or(BriefError::SnapshotChanged)?;
     let disciplines = brief_disciplines(&impact.disciplines, impact.changes.files.returned);
-    let mut precision_notes = impact.precision_notes.clone();
     if history_terms_scope_incomplete {
         precision_notes.push("history_query_scope_incomplete".to_string());
     }
@@ -4740,6 +4849,7 @@ pub(crate) fn brief_detailed(
             returned: citations_returned,
         },
         citations,
+        engrams,
         omitted: BriefOmitted {
             changed_files: omitted_files,
             changed_symbols: omitted_symbols,
@@ -4747,6 +4857,7 @@ pub(crate) fn brief_detailed(
             api_crossings: omitted_api_crossings,
             tests: omitted_tests,
             history_citations: omitted_history,
+            engrams: omitted_engrams,
         },
         limits: BriefLimits {
             changed_files: BRIEF_CHANGED_FILE_LIMIT as u32,
@@ -10129,9 +10240,10 @@ mod tests {
     fn brief_role_priority_is_fixed() {
         let names = |role| {
             brief_priority(role)
-                .into_iter()
+                .iter()
                 .map(|section| match section {
                     BriefSection::Changes => "changes",
+                    BriefSection::Engrams => "engrams",
                     BriefSection::ApiCrossings => "api_crossings",
                     BriefSection::Callers => "callers",
                     BriefSection::Tests => "tests",
@@ -10141,7 +10253,14 @@ mod tests {
         };
         assert_eq!(
             names(BriefRole::Planner),
-            ["changes", "api_crossings", "callers", "history", "tests"]
+            [
+                "changes",
+                "engrams",
+                "api_crossings",
+                "callers",
+                "history",
+                "tests"
+            ]
         );
         assert_eq!(
             names(BriefRole::Executor),

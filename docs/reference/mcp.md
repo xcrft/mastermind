@@ -240,6 +240,19 @@ Test attributes such as Rust `test`, `tokio::test` and `async_std::test` mark a
 test whatever the file name. The classes rank candidates. They do not show that
 a test ran or reaches the change, so keep the repository's full test gate.
 
+For Rust, change impact starts from the changed declaration when it is still
+indexed. The graph checks each call or reference before following its callers.
+It can distinguish local functions, associated functions, imports and explicit
+`crate::` paths in a conventional `src/` tree. For example, a call to
+`crate::storage::tests::reset()` does not link to a change in
+`queries::tests` when the index identifies the owning module. A call in
+another language alone does not link to an ordinary Rust function.
+
+Check the seed and call site for unresolved aliases, re-exports, conditional
+compilation and custom module paths. Those can still produce ambiguous or
+missing links. A test that loses its only graph link can still appear as a
+same-component heuristic.
+
 #### Status fields
 
 | Field | Meaning |

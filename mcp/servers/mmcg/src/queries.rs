@@ -4,8 +4,8 @@
 //! and JSON serialization for the MCP layer.
 
 use crate::store::{
-    FileEntry, InterruptSource, MapBoundaryMatch, MapBoundaryScope, ProjectHistoryHit, Store,
-    Symbol, TaskSpecHit,
+    FileEntry, ImpactTarget, InterruptSource, MapBoundaryMatch, MapBoundaryScope,
+    ProjectHistoryHit, Store, Symbol, TaskSpecHit,
 };
 use serde::Serialize;
 #[cfg(test)]
@@ -3480,7 +3480,13 @@ pub fn change_impact(
         if seed_names.is_empty() || graph_seed_overflow {
             (0, Vec::new(), false)
         } else {
-            match store.impact_of_many_bounded(&seed_names, max_depth, IMPACT_ROW_LIMIT, None) {
+            let seeds =
+                seed_evidence.iter().map(|seed| ImpactTarget {
+                    name: &seed.name,
+                    definition: (seed.change != "removed" && seed.file.ends_with(".rs"))
+                        .then_some((seed.file.as_str(), seed.line, seed.kind.as_str())),
+                });
+            match store.impact_from_seeds(seeds, max_depth, IMPACT_ROW_LIMIT, None) {
                 Ok((total, rows)) => (total, rows, false),
                 Err(rusqlite::Error::SqliteFailure(error, _))
                     if error.code == rusqlite::ErrorCode::OperationInterrupted
@@ -3504,44 +3510,94 @@ pub fn change_impact(
         precision_notes.push("graph_work_limit".to_string());
     }
 
-    let evidence_by_name: BTreeMap<String, Vec<SeedEvidence>> = {
-        let mut grouped: BTreeMap<String, Vec<SeedEvidence>> = BTreeMap::new();
-        for seed in &seed_evidence {
-            grouped
-                .entry(seed.name.clone())
-                .or_default()
-                .push(seed.clone());
-        }
-        grouped
-    };
     let mut impact_grouped: BTreeMap<ImpactGroupKey, ImpactGroupValue> = BTreeMap::new();
     if !graph_overflow {
-        for row in &graph_rows {
+        for hit in graph_rows {
+            let symbol = hit.symbol;
             let key = (
-                row.symbol.file_path.clone(),
-                row.symbol.line_start,
-                row.symbol.name.clone(),
-                row.symbol.kind.clone(),
-                row.symbol.id,
+                symbol.file_path.clone(),
+                symbol.line_start,
+                symbol.name.clone(),
+                symbol.kind.clone(),
+                symbol.id,
             );
             let entry = impact_grouped
                 .entry(key)
-                .or_insert_with(|| (row.symbol.clone(), row.depth, BTreeSet::new()));
-            entry.1 = entry.1.min(row.depth);
-            if let Some(evidence) = evidence_by_name.get(&row.seed) {
-                entry.2.extend(evidence.iter().cloned());
-            }
+                .or_insert_with(|| (symbol, hit.depth, BTreeSet::new()));
+            entry.1 = entry.1.min(hit.depth);
+            entry.2.extend(
+                hit.seed_indices
+                    .iter()
+                    .map(|&index| seed_evidence[index].clone()),
+            );
         }
     }
+    let mut tests_by_symbol: BTreeMap<SymbolEvidence, TestCandidate> = BTreeMap::new();
+    for changed in &seed_evidence {
+        if changed.change == "removed" {
+            continue;
+        }
+        let indexed = store
+            .symbols_in_file(&changed.file)
+            .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        if let Some(symbol) = indexed.into_iter().find(|symbol| {
+            symbol.name == changed.name
+                && symbol.kind == changed.kind
+                && symbol.line_start == changed.line
+                && test_symbol(symbol)
+        }) {
+            let symbol = symbol_evidence(&symbol);
+            tests_by_symbol.insert(
+                symbol.clone(),
+                TestCandidate {
+                    symbol,
+                    classification: "direct".to_string(),
+                    minimum_depth: Some(0),
+                    confidence: "high".to_string(),
+                    evidence: vec![TestEvidence {
+                        kind: "changed_test_symbol".to_string(),
+                        seed: Some(changed.clone()),
+                        component: None,
+                    }],
+                },
+            );
+        }
+    }
+
     let mut impacts = Vec::new();
     for (_, (symbol, minimum_depth, seeds)) in impact_grouped {
         let name_collision_count = store
             .definition_count(&symbol.name)
             .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        let evidence = symbol_evidence(&symbol);
+        if test_symbol(&symbol) {
+            let candidate =
+                tests_by_symbol
+                    .entry(evidence.clone())
+                    .or_insert_with(|| TestCandidate {
+                        symbol: evidence.clone(),
+                        classification: if minimum_depth == 1 {
+                            "direct"
+                        } else {
+                            "transitive"
+                        }
+                        .to_string(),
+                        minimum_depth: Some(minimum_depth),
+                        confidence: lang_precision(&symbol.file_path).confidence.to_string(),
+                        evidence: Vec::new(),
+                    });
+            candidate
+                .evidence
+                .extend(seeds.iter().cloned().map(|seed| TestEvidence {
+                    kind: "graph_seed".to_string(),
+                    seed: Some(seed),
+                    component: None,
+                }));
+        }
         impacts.push(ImpactedSymbol {
             name_collision_count,
             edge_precision: visible_precision(&symbol.file_path),
-            symbol: symbol_evidence(&symbol),
+            symbol: evidence,
             minimum_depth,
             seeds: seeds.into_iter().collect(),
         });
@@ -3595,86 +3651,6 @@ pub fn change_impact(
                 b.minimum_depth,
             ))
     });
-
-    let mut tests_by_symbol: BTreeMap<SymbolEvidence, TestCandidate> = BTreeMap::new();
-    for changed in &changed_symbols {
-        if changed.change == "removed" {
-            continue;
-        }
-        let indexed = store
-            .symbols_in_file(&changed.file)
-            .map_err(|_| ChangeImpactError::SnapshotChanged)?;
-        if let Some(symbol) = indexed.into_iter().find(|symbol| {
-            symbol.name == changed.name
-                && symbol.kind == changed.kind
-                && symbol.line_start == changed.line
-                && test_symbol(symbol)
-        }) {
-            let evidence = SeedEvidence {
-                file: changed.file.clone(),
-                name: changed.name.clone(),
-                kind: changed.kind.clone(),
-                line: changed.line,
-                change: changed.change.clone(),
-                name_resolution_count: seed_name_resolution_counts.get(&changed.name).copied(),
-            };
-            let symbol = symbol_evidence(&symbol);
-            tests_by_symbol.insert(
-                symbol.clone(),
-                TestCandidate {
-                    symbol,
-                    classification: "direct".to_string(),
-                    minimum_depth: Some(0),
-                    confidence: "high".to_string(),
-                    evidence: vec![TestEvidence {
-                        kind: "changed_test_symbol".to_string(),
-                        seed: Some(evidence),
-                        component: None,
-                    }],
-                },
-            );
-        }
-    }
-    if !graph_overflow {
-        for row in &graph_rows {
-            if !test_symbol(&row.symbol) {
-                continue;
-            }
-            let symbol = symbol_evidence(&row.symbol);
-            let candidate = tests_by_symbol
-                .entry(symbol.clone())
-                .or_insert(TestCandidate {
-                    symbol,
-                    classification: if row.depth == 1 {
-                        "direct"
-                    } else {
-                        "transitive"
-                    }
-                    .to_string(),
-                    minimum_depth: Some(row.depth),
-                    confidence: lang_precision(&row.symbol.file_path).confidence.to_string(),
-                    evidence: Vec::new(),
-                });
-            if candidate.minimum_depth != Some(0) {
-                candidate.minimum_depth =
-                    Some(candidate.minimum_depth.unwrap_or(row.depth).min(row.depth));
-                if candidate.minimum_depth == Some(1) {
-                    candidate.classification = "direct".to_string();
-                    candidate.confidence =
-                        lang_precision(&row.symbol.file_path).confidence.to_string();
-                }
-            }
-            if let Some(seeds) = evidence_by_name.get(&row.seed) {
-                candidate
-                    .evidence
-                    .extend(seeds.iter().cloned().map(|seed| TestEvidence {
-                        kind: "graph_seed".to_string(),
-                        seed: Some(seed),
-                        component: None,
-                    }));
-            }
-        }
-    }
 
     let affected_component_names: Vec<String> = changed_symbols
         .iter()
@@ -10419,6 +10395,206 @@ mod tests {
     }
 
     #[test]
+    fn change_impact_scopes_rust_module_seeds_before_following_callers() {
+        let module = "pub mod helpers {\n    pub fn other() {}\n}\n";
+        let root = impact_repo(
+            "module_seeds",
+            &[
+                ("src/left.rs", module),
+                ("src/right/mod.rs", module),
+                (
+                    "src/lib.rs",
+                    r#"mod left;
+mod right;
+#[test]
+fn genuine() { crate::left::helpers::other(); }
+fn unrelated() { crate::right::helpers::other(); }
+#[test]
+fn indirect() { unrelated(); }
+#[test]
+fn both() { unrelated(); crate::left::helpers::other(); }
+mod nested {
+    pub mod helpers { pub fn other() {} }
+}
+#[test]
+fn nested_call() { crate::nested::helpers::other(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(
+            &root,
+            "src/left.rs",
+            &module.replace(
+                "mod helpers {",
+                "mod helpers {\n    pub use self::other as added;",
+            ),
+        );
+        let store = index_impact(&root, "module_seeds");
+        let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
+        let test = |name| {
+            response
+                .tests
+                .items
+                .iter()
+                .find(|t| t.symbol.name == name)
+                .unwrap()
+        };
+        for name in ["genuine", "both"] {
+            assert_eq!(test(name).minimum_depth, Some(1));
+            assert!(test(name)
+                .evidence
+                .iter()
+                .any(|entry| entry.seed.as_ref().is_some_and(|s| {
+                    s.file == "src/left.rs"
+                        && s.name == "helpers"
+                        && s.name_resolution_count == Some(3)
+                })));
+        }
+        assert_eq!(test("indirect").classification, "heuristic");
+        assert_eq!(test("nested_call").classification, "heuristic");
+        assert!(!response
+            .impact
+            .items
+            .iter()
+            .any(|item| item.symbol.name == "unrelated"));
+        drop(store);
+        write_impact_file(
+            &root,
+            "src/right/mod.rs",
+            &module.replace(
+                "mod helpers {",
+                "mod helpers {\n    pub use self::other as exported;",
+            ),
+        );
+        let both = index_impact(&root, "both_module_seeds");
+        let response = change_impact(&both, &root, "HEAD", 3, 100).unwrap();
+        let sources = |name| {
+            response
+                .tests
+                .items
+                .iter()
+                .find(|t| t.symbol.name == name)
+                .unwrap()
+                .evidence
+                .iter()
+                .filter_map(|e| e.seed.as_ref().map(|seed| seed.file.as_str()))
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(sources("genuine"), BTreeSet::from(["src/left.rs"]));
+        assert_eq!(sources("indirect"), BTreeSet::from(["src/right/mod.rs"]));
+        assert_eq!(
+            sources("both"),
+            BTreeSet::from(["src/left.rs", "src/right/mod.rs"])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_keeps_rust_callers_in_scope_across_hops() {
+        let source = "fn changed() -> u8 { 1 }\npub fn run() -> u8 { changed() }\n";
+        let root = impact_repo(
+            "scoped_callers",
+            &[
+                ("src/active.rs", source),
+                ("src/other.rs", "pub fn run() -> u8 { 3 }\n"),
+                (
+                    "src/lib.rs",
+                    r#"mod active;
+mod other;
+use crate::active as alias;
+#[test]
+fn qualified() { assert_eq!(crate::active::run(), 2); }
+#[test]
+fn aliased() { alias::run(); }
+#[test]
+fn wrong_path() { crate::other::run(); }
+struct Worker;
+impl Worker { fn run() {} }
+mod local {
+    use super::*;
+    fn run() {}
+    #[test]
+    fn shadowed() { run(); }
+    #[test]
+    fn associated() { Worker::run(); }
+    #[test]
+    fn local_override() {
+        use crate::active::run;
+        run();
+    }
+    #[test]
+    fn still_linked() { run(); crate::active::run(); }
+}
+mod imported {
+    use crate::other::run;
+    #[test]
+    fn via_import() { run(); }
+}
+mod real {
+    use crate::active::run;
+    #[test]
+    fn via_active() { run(); }
+}
+"#,
+                ),
+                (
+                    "tests/test_tool.py",
+                    "import subprocess\ndef test_tool():\n    subprocess.run(['true'])\n",
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/active.rs", &source.replace('1', "2"));
+        let store = index_impact(&root, "scoped_callers");
+        let response = change_impact(&store, &root, "HEAD", 2, 100).unwrap();
+        let linked: BTreeSet<_> = response
+            .tests
+            .items
+            .iter()
+            .filter(|test| test.minimum_depth == Some(2))
+            .map(|test| test.symbol.name.as_str())
+            .collect();
+        assert_eq!(
+            linked,
+            BTreeSet::from([
+                "qualified",
+                "aliased",
+                "still_linked",
+                "via_active",
+                "local_override"
+            ])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_keeps_the_changed_platform_variant_in_the_local_scope() {
+        let baseline = r#"#[cfg(unix)]
+fn dispatch() -> u32 { 1 }
+#[cfg(not(unix))]
+fn dispatch() -> u32 { 2 }
+#[test]
+fn uses_native_dispatch() { assert!(dispatch() > 0); }
+"#;
+        let root = impact_repo("cfg_dispatch", &[("src/lib.rs", baseline)]);
+        write_impact_file(&root, "src/lib.rs", &baseline.replace('1', "3"));
+        let store = index_impact(&root, "cfg_dispatch");
+        let response = change_impact(&store, &root, "HEAD", 1, 100).unwrap();
+        let [test] = response.tests.items.as_slice() else {
+            panic!("expected one test")
+        };
+        assert_eq!(test.symbol.name, "uses_native_dispatch");
+        assert_eq!(test.minimum_depth, Some(1));
+        assert!(test.evidence.iter().any(|e| e
+            .seed
+            .as_ref()
+            .is_some_and(|s| s.name == "dispatch"
+                && s.line == 2
+                && s.name_resolution_count == Some(2))));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn change_impact_classifies_inline_rust_tests() {
         let baseline = r#"fn target() -> u8 {
     1
@@ -11148,7 +11324,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             .flat_map(|impact| impact.seeds.iter())
             .filter(|seed| seed.name == "shared")
             .collect::<Vec<_>>();
-        assert!(!shared_seeds.is_empty());
+        assert_eq!(shared_seeds.len(), 4);
         assert!(shared_seeds
             .iter()
             .all(|seed| seed.name_resolution_count == Some(2)));

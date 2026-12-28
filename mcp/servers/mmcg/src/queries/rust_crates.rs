@@ -1,0 +1,175 @@
+use super::ChangeImpactError;
+use crate::bounded_fs::{read_repository_file, BoundedReadError, ReadControl};
+use crate::store::{RustCrateBinding, Store};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+const ENTRYPOINT_LIMIT: usize = 64;
+const MANIFEST_BYTES: u64 = 64 * 1024;
+const BINDING_LIMIT: usize = 256;
+
+#[derive(Deserialize)]
+struct Manifest {
+    package: Package,
+    lib: Option<Library>,
+    #[serde(default)]
+    dependencies: toml::Table,
+    #[serde(default, rename = "dev-dependencies")]
+    dev_dependencies: toml::Table,
+}
+
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    autolib: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Library {
+    name: Option<String>,
+    path: Option<String>,
+}
+
+impl Manifest {
+    fn library_name(&self) -> Option<String> {
+        if let Some(lib) = &self.lib {
+            if lib
+                .path
+                .as_deref()
+                .is_some_and(|p| Path::new(p) != Path::new("src/lib.rs"))
+            {
+                return None;
+            }
+            if let Some(name) = &lib.name {
+                return Some(name.clone());
+            }
+        } else if self.package.autolib == Some(false) {
+            return None;
+        }
+        Some(self.package.name.replace('-', "_"))
+    }
+}
+
+fn dependency_dir(consumer: &str, path: &str) -> Option<String> {
+    if path.is_empty() || path.starts_with('/') || path.contains(['\\', ':']) {
+        return None;
+    }
+    let mut parts: Vec<_> = consumer.split_terminator('/').collect();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            name => parts.push(name),
+        }
+    }
+    Some(parts.into_iter().map(|name| format!("{name}/")).collect())
+}
+
+fn read_manifest(
+    root: &Path,
+    dir: &str,
+    control: ReadControl<'_>,
+) -> Result<Option<Manifest>, ChangeImpactError> {
+    let path = format!("{dir}Cargo.toml");
+    match read_repository_file(
+        root,
+        Path::new(&path),
+        MANIFEST_BYTES,
+        MANIFEST_BYTES,
+        control,
+    ) {
+        Ok(file) => Ok(toml::from_slice(&file.bytes).ok()),
+        Err(BoundedReadError::Interrupted | BoundedReadError::DeadlineExceeded) => {
+            Err(ChangeImpactError::GitTimeout)
+        }
+        Err(BoundedReadError::SnapshotChanged) => Err(ChangeImpactError::SnapshotChanged),
+        Err(_) => Ok(None),
+    }
+}
+
+pub(super) fn bindings(
+    store: &Store,
+    root: &Path,
+) -> Result<Option<Vec<RustCrateBinding>>, ChangeImpactError> {
+    let entries = store
+        .rust_entrypoints(ENTRYPOINT_LIMIT + 1)
+        .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+    if entries.len() > ENTRYPOINT_LIMIT {
+        return Ok(None);
+    }
+    let control = ReadControl {
+        deadline: store.request_deadline(),
+        interrupted: Some(&|| store.work_interrupted()),
+    };
+    let mut directories = BTreeMap::new();
+    for entry in &entries {
+        if let Some(dir) = entry.strip_suffix("src/lib.rs") {
+            directories.insert(dir, true);
+        } else if let Some(dir) = entry.strip_suffix("src/main.rs") {
+            directories.entry(dir).or_insert(false);
+        }
+    }
+    let mut packages = BTreeMap::new();
+    for (dir, has_lib) in directories {
+        if let Some(manifest) = read_manifest(root, dir, control)? {
+            let library = manifest.library_name().filter(|_| has_lib);
+            packages.insert(dir, (manifest, library));
+        }
+    }
+
+    let mut bindings = Vec::new();
+    for (consumer, (manifest, library)) in &packages {
+        let mut names = BTreeMap::new();
+        if let Some(name) = library {
+            names.insert(name.clone(), Some(consumer.to_string()));
+        }
+        for (alias, dep) in manifest
+            .dependencies
+            .iter()
+            .chain(&manifest.dev_dependencies)
+        {
+            let Some(path) = dep.get("path").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let Some(dir) = dependency_dir(consumer, path) else {
+                continue;
+            };
+            let Some((provider, Some(lib))) = packages.get(dir.as_str()) else {
+                continue;
+            };
+            let package = dep.get("package").and_then(toml::Value::as_str);
+            if package.unwrap_or(alias) != provider.package.name {
+                continue;
+            }
+            let name = if package.is_some() {
+                alias.replace('-', "_")
+            } else {
+                lib.clone()
+            };
+            names
+                .entry(name)
+                .and_modify(|previous| {
+                    if previous.as_ref() != Some(&dir) {
+                        *previous = None;
+                    }
+                })
+                .or_insert(Some(dir));
+        }
+        for (name, dir) in names {
+            if let Some(dir) = dir {
+                if bindings.len() == BINDING_LIMIT {
+                    return Ok(None);
+                }
+                bindings.push(RustCrateBinding {
+                    consumer: consumer.to_string(),
+                    name,
+                    root: format!("{dir}src/"),
+                });
+            }
+        }
+    }
+    Ok(Some(bindings))
+}

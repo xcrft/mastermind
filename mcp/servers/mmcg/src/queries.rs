@@ -3,6 +3,8 @@
 //! Wraps raw store methods with name-based lookup, structured response types,
 //! and JSON serialization for the MCP layer.
 
+mod rust_crates;
+
 use crate::store::{
     FileEntry, ImpactTarget, InterruptSource, MapBoundaryMatch, MapBoundaryScope,
     ProjectHistoryHit, Store, Symbol, TaskSpecHit,
@@ -2777,6 +2779,7 @@ pub(crate) struct CheckedSnapshotToken {
     structural_worktree_token: String,
     history_inventory_token: String,
     history_freshness: crate::indexer::ProjectHistoryFreshness,
+    rust_crates: Option<Vec<crate::store::RustCrateBinding>>,
 }
 
 struct StoreReadSnapshot<'a> {
@@ -2838,6 +2841,7 @@ pub(crate) fn checked_snapshot_token(
         structural_worktree_token: structural_worktree_token.to_string(),
         history_inventory_token,
         history_freshness,
+        rust_crates: None,
     })
 }
 
@@ -2863,6 +2867,11 @@ fn validate_checked_snapshot(
         || freshness != expected.history_freshness
     {
         return Err(ChangeImpactError::SnapshotChanged);
+    }
+    if let Some(bindings) = &expected.rust_crates {
+        if rust_crates::bindings(store, repository_root)?.as_ref() != Some(bindings) {
+            return Err(ChangeImpactError::SnapshotChanged);
+        }
     }
     Ok(())
 }
@@ -3446,7 +3455,7 @@ pub fn change_impact(
         .into_iter()
         .collect();
 
-    let checked_snapshot =
+    let mut checked_snapshot =
         checked_snapshot_token(store, &repository_root, &working.snapshot_token)?;
 
     let mut seed_name_resolution_counts = BTreeMap::new();
@@ -3480,13 +3489,25 @@ pub fn change_impact(
         if seed_names.is_empty() || graph_seed_overflow {
             (0, Vec::new(), false)
         } else {
+            if seed_evidence.iter().any(|seed| seed.file.ends_with(".rs")) {
+                checked_snapshot.rust_crates = rust_crates::bindings(store, &repository_root)?;
+                if checked_snapshot.rust_crates.is_none() {
+                    precision_notes.push("rust_crate_binding_limit".into());
+                }
+            }
             let seeds =
                 seed_evidence.iter().map(|seed| ImpactTarget {
                     name: &seed.name,
                     definition: (seed.change != "removed" && seed.file.ends_with(".rs"))
                         .then_some((seed.file.as_str(), seed.line, seed.kind.as_str())),
                 });
-            match store.impact_from_seeds(seeds, max_depth, IMPACT_ROW_LIMIT, None) {
+            match store.impact_from_seeds(
+                seeds,
+                max_depth,
+                IMPACT_ROW_LIMIT,
+                None,
+                checked_snapshot.rust_crates.as_deref().unwrap_or_default(),
+            ) {
                 Ok((total, rows)) => (total, rows, false),
                 Err(rusqlite::Error::SqliteFailure(error, _))
                     if error.code == rusqlite::ErrorCode::OperationInterrupted
@@ -10392,6 +10413,192 @@ mod tests {
             .iter()
             .any(|evidence| evidence.kind == "changed_test_symbol"));
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn change_impact_binds_rust_library_calls_across_packages_and_hops() {
+        let source = "fn value() -> u8 { 1 }\npub fn run() -> u8 { value() }\n";
+        let root = impact_repo(
+            "rust_library",
+            &[
+                (
+                    "core/Cargo.toml",
+                    "[package]\nname='task-core'\n[lib]\nname='api'\n",
+                ),
+                ("core/src/lib.rs", "pub mod task;\npub mod spec;\n"),
+                ("core/src/task.rs", source),
+                ("core/src/spec.rs", "pub fn run() -> u8 { 3 }\n"),
+                (
+                    "core/src/main.rs",
+                    r#"fn main() {}
+#[test]
+fn binary() { api::task::run(); }
+#[test]
+fn unrelated_binary() { api::spec::run(); }
+"#,
+                ),
+                (
+                    "core/tests/suite.rs",
+                    r#"use api::{task, spec as check};
+#[cfg(unix)]
+use api::task as selected;
+#[cfg(not(unix))]
+use api::spec as selected;
+#[test]
+fn conditional() { selected::run(); }
+#[test]
+fn imported() { task::run(); }
+#[test]
+fn unrelated_alias() { assert_eq!(check::run(), 3); }
+#[test]
+fn local_import() {
+    use api::spec;
+    spec::run();
+}
+#[test]
+fn both() { check::run(); api::task::run(); }
+"#,
+                ),
+                (
+                    "app/Cargo.toml",
+                    r#"[package]
+name = "app"
+[dependencies]
+client = { package = "task-core", path = "../core" }
+"#,
+                ),
+                ("app/src/main.rs", "fn main() {}\n"),
+                (
+                    "app/tests/consumer.rs",
+                    r#"use client::task as job;
+use client as service;
+use client::spec::run;
+#[test]
+fn dependency() { job::run(); }
+#[test]
+fn unrelated_dependency() { client::spec::run(); }
+#[test]
+fn unrelated_crate_alias() { service::spec::run(); }
+#[test]
+fn unrelated_function() { run(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "core/src/task.rs", &source.replace('1', "2"));
+        let store = index_impact(&root, "rust_library");
+        let response = change_impact(&store, &root, "HEAD", 2, 100).unwrap();
+        let linked: BTreeSet<_> = response
+            .tests
+            .items
+            .iter()
+            .filter_map(|test| {
+                test.minimum_depth
+                    .map(|depth| (test.symbol.name.as_str(), depth))
+            })
+            .collect();
+        assert_eq!(
+            linked,
+            BTreeSet::from([
+                ("binary", 2),
+                ("conditional", 2),
+                ("imported", 2),
+                ("both", 2),
+                ("dependency", 2)
+            ])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_preserves_a_module_shadowing_the_library_name() {
+        let suite = r#"mod api {
+    pub mod task {
+        pub fn run() -> u8 { 1 }
+    }
+}
+#[test]
+fn local() { assert_eq!(api::task::run(), 2); }
+"#;
+        let root = impact_repo(
+            "shadowed_crate",
+            &[
+                ("Cargo.toml", "[package]\nname='api'\n"),
+                ("src/lib.rs", "pub mod task { pub fn run() {} }\n"),
+                ("tests/local.rs", suite),
+                (
+                    "tests/external.rs",
+                    "#[test]\nfn external() { api::task::run(); }\n",
+                ),
+            ],
+        );
+        write_impact_file(&root, "tests/local.rs", &suite.replace('1', "2"));
+        let store = index_impact(&root, "shadowed_crate");
+        let response = change_impact(&store, &root, "HEAD", 1, 100).unwrap();
+        let direct: Vec<_> = response
+            .tests
+            .items
+            .iter()
+            .filter(|test| test.minimum_depth == Some(1))
+            .map(|test| test.symbol.name.as_str())
+            .collect();
+        assert_eq!(direct, ["local"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_rechecks_rust_bindings_outside_the_git_snapshot() {
+        let root = impact_repo(
+            "rust_manifest",
+            &[
+                (".gitignore", "Cargo.toml\n"),
+                ("src/lib.rs", "pub mod task;\npub mod spec;\n"),
+                ("src/task.rs", "pub fn run() -> u8 { 1 }\n"),
+                ("src/spec.rs", "pub fn run() -> u8 { 3 }\n"),
+                (
+                    "tests/suite.rs",
+                    r#"#[test]
+fn task_call() { task_core::task::run(); }
+#[test]
+fn spec_call() { task_core::spec::run(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/task.rs", "pub fn run() -> u8 { 2 }\n");
+        let store = index_impact(&root, "rust_manifest");
+        let linked = || {
+            change_impact(&store, &root, "HEAD", 1, 100)
+                .unwrap()
+                .tests
+                .items
+                .into_iter()
+                .filter(|test| test.minimum_depth == Some(1))
+                .map(|test| test.symbol.name)
+                .collect::<BTreeSet<_>>()
+        };
+        let both = BTreeSet::from(["task_call".to_string(), "spec_call".to_string()]);
+        assert_eq!(linked(), both);
+        write_impact_file(
+            &root,
+            "Cargo.toml",
+            &format!("[package]\nname='task-core'\n#{}", "x".repeat(65536)),
+        );
+        assert_eq!(linked(), both);
+        write_impact_file(&root, "Cargo.toml", "[package]\nname='task-core'\n");
+        let manifest = root.join("Cargo.toml");
+        let _hook =
+            install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
+                std::fs::write(manifest, "[package]\nname='other'\n").unwrap();
+            });
+        assert_eq!(
+            change_impact(&store, &root, "HEAD", 1, 100).unwrap_err(),
+            ChangeImpactError::SnapshotChanged
+        );
+        assert_eq!(linked(), both);
+        write_impact_file(&root, "Cargo.toml", "[package]\nname='task-core'\n");
+        assert_eq!(linked(), BTreeSet::from(["task_call".to_string()]));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

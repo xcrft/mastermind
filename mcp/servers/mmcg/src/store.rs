@@ -1005,6 +1005,13 @@ pub(crate) struct ImpactTarget<'a> {
     pub definition: Option<(&'a str, u32, &'a str)>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RustCrateBinding {
+    pub consumer: String,
+    pub name: String,
+    pub root: String,
+}
+
 pub(crate) struct ImpactHit {
     pub seed_indices: Rc<[usize]>,
     pub symbol: Symbol,
@@ -1105,13 +1112,23 @@ const RUST_IMPACT_BINDINGS_SQL: &str = "
           AND instr('/' || f.file_path, '/src/') > 0
     ),
     rust_paths AS NOT MATERIALIZED (
-        SELECT id, name, parent_id, modules, root,
+        SELECT id, name, parent_id, modules, root, relative,
             'crate::' || CASE
                 WHEN relative IN ('lib.rs', 'main.rs') THEN ''
                 WHEN substr(relative, -7) = '/mod.rs' THEN replace(substr(relative, 1, length(relative)-7), '/', '::') || '::'
                 ELSE replace(substr(relative, 1, length(relative)-3), '/', '::') || '::' END
             || modules || name AS path
         FROM rust_functions
+    ),
+    rust_external_paths AS NOT MATERIALIZED (
+        SELECT r.id, r.name, c.consumer, c.name AS crate_name, c.name || substr(r.path, 6) AS path
+        FROM rust_crates c CROSS JOIN rust_paths r ON r.root = c.root
+        WHERE r.relative = 'lib.rs' OR (r.relative != 'main.rs' AND EXISTS (
+            SELECT 1 FROM symbols m JOIN symbols parent ON parent.id = m.parent_id
+            WHERE m.file_path = r.root || 'lib.rs' AND m.kind = 'mod' AND parent.kind = 'module'
+              AND (r.relative = m.name || '.rs'
+                   OR substr(r.relative, 1, length(m.name)+1) = m.name || '/')
+        ))
     ),
     rust_locals AS NOT MATERIALIZED (
         SELECT f.id, f.name, f.file_path,
@@ -1153,7 +1170,7 @@ const RUST_IMPACT_NAME_SQL: &str = "
             HAVING count(*) = 1 AND min(r.id) != target.id
         )
         WHEN e.target_kind IN ('function', 'scoped') THEN
-          EXISTS (SELECT 1 FROM rust_imports i WHERE i.scope_id = s.id
+          (EXISTS (SELECT 1 FROM rust_imports i WHERE i.scope_id = s.id
                   AND i.name IN (e.to_name, e.to_type))
           OR (NOT EXISTS (
             SELECT count(*) FROM rust_locals local
@@ -1172,7 +1189,25 @@ const RUST_IMPACT_NAME_SQL: &str = "
             WHERE e.to_path = e.to_name AND i.scope_id = s.parent_id AND i.name = e.to_name
               AND substr(s.file_path, 1, length(r.root)) = r.root
             HAVING count(*) = 1 AND min(r.id) != target.id
-          ))
+          ))) AND NOT EXISTS (
+            SELECT count(*) FROM rust_external_paths r
+            WHERE r.name = e.to_name
+              AND substr(s.file_path, 1, length(r.consumer)) = r.consumer
+              AND (substr(s.file_path, length(r.consumer)+1) GLOB 'src/*'
+                   OR substr(s.file_path, length(r.consumer)+1) GLOB 'tests/*')
+              AND NOT EXISTS (SELECT 1 FROM symbols m
+                              WHERE m.file_path = s.file_path AND m.kind = 'mod'
+                                AND m.name = r.crate_name)
+              AND r.path = (
+                  SELECT CASE count(DISTINCT i.path)
+                      WHEN 0 THEN e.to_path
+                      WHEN 1 THEN min(i.path) || substr(e.to_path, length(i.name)+1)
+                  END
+                  FROM rust_imports i WHERE i.scope_id IN (s.id, s.parent_id)
+                    AND (i.name = e.to_path OR substr(e.to_path, 1, length(i.name)+2) = i.name || '::')
+              )
+            HAVING count(DISTINCT r.id) = 1 AND min(r.id) != target.id
+          )
         ELSE 1
     END";
 
@@ -7423,6 +7458,17 @@ impl Store {
         rows.collect()
     }
 
+    pub(crate) fn rust_entrypoints(&self, limit: usize) -> SqlResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM files
+             WHERE path IN ('src/lib.rs', 'src/main.rs')
+                OR path GLOB '*/src/lib.rs' OR path GLOB '*/src/main.rs'
+             ORDER BY path LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| row.get(0))?;
+        rows.collect()
+    }
+
     pub(crate) fn indexed_paths_bounded(&self, limit: usize) -> SqlResult<(Vec<String>, bool)> {
         let requested = limit.saturating_add(1).min(1_000_001);
         let mut stmt = self
@@ -7913,7 +7959,7 @@ impl Store {
             name,
             definition: None,
         });
-        let (total, rows) = self.impact_from_seeds(seeds, max_depth, row_limit, language)?;
+        let (total, rows) = self.impact_from_seeds(seeds, max_depth, row_limit, language, &[])?;
         Ok((
             total,
             rows.into_iter()
@@ -7932,6 +7978,7 @@ impl Store {
         max_depth: u32,
         row_limit: usize,
         language: Option<&str>,
+        crates: &[RustCrateBinding],
     ) -> SqlResult<(u32, Vec<ImpactHit>)> {
         if !(1..=200).contains(&seeds.len()) {
             return Err(rusqlite::Error::InvalidParameterName(
@@ -7972,6 +8019,16 @@ impl Store {
             })
             .collect::<Vec<_>>()
             .join(",");
+        let bindings = if crates.is_empty() {
+            "(NULL, NULL, NULL)".to_owned()
+        } else {
+            for binding in crates {
+                values.push(SqlValue::Text(binding.consumer.clone()));
+                values.push(SqlValue::Text(binding.name.clone()));
+                values.push(SqlValue::Text(binding.root.clone()));
+            }
+            vec!["(?, ?, ?)"; crates.len()].join(",")
+        };
         let depth_param = values.len() + 1;
         let limit_param = values.len() + 2;
         let lang_param = values.len() + 3;
@@ -7979,6 +8036,7 @@ impl Store {
         let type_match = format!("({EDGE_TYPE_MATCH_SQL}) AND ({RUST_IMPACT_TYPE_SQL})");
         let sql = format!(
             "WITH RECURSIVE seed(idx, name, file, line, kind) AS (VALUES {placeholders}),
+             rust_crates(consumer, name, root) AS (VALUES {bindings}),
              seed_targets AS MATERIALIZED (
                  SELECT seed.idx, target.id
                  FROM seed JOIN symbols target ON target.name = seed.name

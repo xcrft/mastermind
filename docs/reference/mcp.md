@@ -248,6 +248,19 @@ It can distinguish local functions, associated functions, imports and explicit
 `queries::tests` when the index identifies the owning module. A call in
 another language alone does not link to an ordinary Rust function.
 
+For calls from Rust binaries and integration tests, change impact reads
+`Cargo.toml` in packages with an indexed `src/lib.rs` or `src/main.rs`. It uses
+`[lib].name` or the package name with hyphens replaced by underscores. It also
+follows explicit in-repository path dependencies and their Cargo aliases.
+For example, after `use api::verify as check`, a call to `check::run()` can
+exclude `api::task::run` when the index identifies a unique `api::verify::run`.
+The query rechecks the bindings before returning. It runs no Cargo commands.
+
+The lookup reads up to 64 KiB per manifest. Above 64 entry points or 256
+bindings it skips crate filtering and reports `rust_crate_binding_limit`.
+Missing or ambiguous bindings leave existing candidates in place. Registry
+sources, workspace inheritance and custom library roots stay unresolved.
+
 Check the seed and call site for unresolved aliases, re-exports, conditional
 compilation and custom module paths. Those can still produce ambiguous or
 missing links. A test that loses its only graph link can still appear as a

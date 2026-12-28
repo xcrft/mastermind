@@ -305,6 +305,14 @@ nodes and 2,048 test links per query. On `rust_cli_work_limit`, the response
 keeps ordinary candidates, drops partial launch evidence and omits the
 cursor. Test and component totals are unknown.
 
+On the same index connection, later pages and repeated queries can reuse the
+last complete set of Rust CLI links. Each request still checks the index,
+worktree, Cargo targets, graph inputs and contents of every scanned file,
+including files with no matches. The server keeps up to 2 MiB of link data
+and paths in memory. It retains no source text, syntax trees or argument lists.
+After a restart, a change to the inputs or an oversized result, the next
+request scans again. Cursor validation is unchanged.
+
 Check the seed and call site for unresolved aliases, re-exports, conditional
 compilation and custom module paths. Those can still produce ambiguous or
 missing links. A test that loses its only graph link can still appear as a

@@ -6,6 +6,8 @@
 mod rust_cli;
 mod rust_crates;
 
+pub(crate) use rust_cli::Cache as RustCliCache;
+
 use crate::store::{
     FileEntry, ImpactTarget, InterruptSource, MapBoundaryMatch, MapBoundaryScope,
     ProjectHistoryHit, Store, Symbol, TaskSpecHit,
@@ -3850,25 +3852,22 @@ pub(crate) fn change_impact_page(
             ))
     });
 
+    let mut cli_analysis = None;
     let mut cli_overflow = false;
     if !graph_overflow && seed_evidence.iter().any(|seed| seed.file.ends_with(".rs")) {
-        let links = match &checked_snapshot.rust_crates {
-            Some(bindings) => rust_cli::links(
-                store,
-                &root_capability,
-                &bindings.binaries,
-                &seed_evidence,
-                &impacts,
-                &mut checked_snapshot.cli_files,
-            )?,
-            None => None,
-        };
-        if let Some(links) = links {
-            for link in links {
+        cli_analysis = rust_cli::links(
+            store,
+            &root_capability,
+            &mut checked_snapshot,
+            &seed_evidence,
+            &impacts,
+        )?;
+        if let Some(analysis) = &cli_analysis {
+            for link in &analysis.links {
                 let evidence = TestEvidence {
                     kind: "rust_cli_dispatch".into(),
-                    dispatch: Some(link.dispatch),
-                    seed: Some(link.seed),
+                    dispatch: Some(link.dispatch.clone()),
+                    seed: Some(link.seed.clone()),
                     component: None,
                 };
                 add_graph_test(&mut tests_by_symbol, &link.test, link.depth, [evidence]);
@@ -4141,6 +4140,11 @@ pub(crate) fn change_impact_page(
         },
         precision_notes,
     };
+    if !tests_incomplete && !files_partial {
+        if let Some(analysis) = cli_analysis {
+            store.rust_cli_cache.publish(analysis);
+        }
+    }
     Ok((response, next_cursor))
 }
 
@@ -11062,14 +11066,7 @@ fn no_flag() { Runner.start(&[]); }
         change_impact_page(store, root, "HEAD", depth, 100, Some(cursor))
     }
 
-    #[test]
-    fn change_impact_discloses_incomplete_cli_scan_without_a_cursor() {
-        let mut files = vec![
-            ("Cargo.toml", "[package]\nname='depot'\n"),
-            ("src/lib.rs", "pub fn save() -> u8 { 1 }\n"),
-            (
-                "src/main.rs",
-                r#"use clap::{Parser, Subcommand};
+    const SAVE_CLI: &str = r#"use clap::{Parser, Subcommand};
 #[derive(Parser)]
 struct Cli { #[command(subcommand)] cmd: Cmd }
 #[derive(Subcommand)]
@@ -11078,8 +11075,126 @@ fn main() {
     let cli = Cli::parse();
     match cli.cmd { Cmd::Save => { depot::save(); } }
 }
-"#,
-            ),
+"#;
+
+    #[test]
+    fn change_impact_reuses_cli_links_across_pages_only_on_matching_inputs() {
+        let suite = (0..501)
+            .map(|n| format!("#[test]\nfn smoke_{n}() {{ launch(); }}\n"))
+            .collect::<String>();
+        let suite = format!(
+            r#"fn launch() {{
+    std::process::Command::new(env!("CARGO_BIN_EXE_depot")).arg("save").status().unwrap();
+}}
+{suite}"#
+        );
+        let root = impact_repo(
+            "cli_paging",
+            &[
+                (".gitignore", "Cargo.toml\n"),
+                ("src/lib.rs", "pub fn save() -> u8 { 1 }\n"),
+                ("src/main.rs", SAVE_CLI),
+                ("tests/suite.rs", &suite),
+                ("tests/other.rs", "#[test]\nfn unrelated() {}\n"),
+            ],
+        );
+        write_impact_file(&root, "Cargo.toml", "[package]\nname='depot'\n");
+        write_impact_file(&root, "src/lib.rs", "pub fn save() -> u8 { 2 }\n");
+        let store = index_impact(&root, "cli_paging");
+        let page = |cursor| paged_test_impact(&store, &root, 1, cursor);
+        let before = rust_cli::PARSES.get();
+        let (first, cursor) = page(TestCursor::default()).unwrap();
+        assert_eq!(first.tests.total, Some(501));
+        let cursor = cursor.unwrap();
+        let cold = rust_cli::PARSES.get();
+        assert!(cold > before);
+        let (last, next) = page(TestCursor::parse(&cursor).unwrap()).unwrap();
+        assert_eq!(rust_cli::PARSES.get(), cold);
+        assert!(next.is_none());
+        assert_eq!(last.tests.returned, 1);
+        assert_eq!(last.tests.items[0].symbol.name, "smoke_500");
+        assert_eq!(
+            last.tests.items[0].evidence[0]
+                .dispatch
+                .as_ref()
+                .unwrap()
+                .command,
+            "save"
+        );
+        write_impact_file(&root, "Cargo.toml", "[package]\nname='different'\n");
+        assert_eq!(
+            page(TestCursor::parse(&cursor).unwrap()).unwrap_err(),
+            ChangeImpactError::SnapshotChanged
+        );
+        assert_eq!(page(TestCursor::default()).unwrap().0.tests.total, Some(0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_revalidates_cli_sources_and_both_index_writers() {
+        let launch = r#"#[test]
+fn invokes() {
+    std::process::Command::new(env!("CARGO_BIN_EXE_depot")).arg("save").status().unwrap();
+}
+"#;
+        let root = impact_repo(
+            "cli_writes",
+            &[
+                ("Cargo.toml", "[package]\nname='depot'\n"),
+                ("src/lib.rs", "pub fn save() -> u8 { 1 }\n"),
+                ("src/main.rs", SAVE_CLI),
+                ("tests/other.rs", "#[test]\nfn unrelated() {}\n"),
+            ],
+        );
+        write_impact_file(&root, "src/lib.rs", "pub fn save() -> u8 { 2 }\n");
+        let mut store = index_impact(&root, "cli_writes");
+        let query = |store: &Store| change_impact(store, &root, "HEAD", 1, 100);
+        assert_eq!(query(&store).unwrap().tests.total, Some(0));
+        let cold = rust_cli::PARSES.get();
+        let version = store.data_version().unwrap();
+        store.set_meta("cli_write", "1").unwrap();
+        assert_eq!(store.data_version().unwrap(), version);
+        assert_eq!(query(&store).unwrap().tests.total, Some(0));
+        assert!(rust_cli::PARSES.get() > cold);
+
+        let warm = rust_cli::PARSES.get();
+        let other = root.join("tests/other.rs");
+        {
+            let _hook =
+                install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
+                    std::fs::write(other, launch).unwrap();
+                });
+            assert_eq!(
+                query(&store).unwrap_err(),
+                ChangeImpactError::SnapshotChanged
+            );
+            assert_eq!(rust_cli::PARSES.get(), warm);
+        }
+        assert_eq!(query(&store).unwrap_err(), ChangeImpactError::IndexStale);
+        crate::indexer::Indexer::new(&root)
+            .index_all(&mut store, true)
+            .unwrap();
+        let response = query(&store).unwrap();
+        assert_eq!(response.tests.total, Some(1));
+        assert_eq!(response.tests.items[0].symbol.name, "invokes");
+        let writer = rusqlite::Connection::open(store.db_path()).unwrap();
+        assert_eq!(
+            writer.execute(
+                "UPDATE symbols SET decorators=NULL WHERE file_path='tests/other.rs' AND name='invokes'",
+                [],
+            ).unwrap(),
+            1
+        );
+        assert_eq!(query(&store).unwrap().tests.total, Some(0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_discloses_incomplete_cli_scan_without_a_cursor() {
+        let mut files = vec![
+            ("Cargo.toml", "[package]\nname='depot'\n"),
+            ("src/lib.rs", "pub fn save() -> u8 { 1 }\n"),
+            ("src/main.rs", SAVE_CLI),
         ];
         let suites: Vec<_> = (0..128).map(|i| format!("tests/suite{i}.rs")).collect();
         files.extend(
@@ -11099,6 +11214,11 @@ fn main() {
             .any(|n| n == "rust_cli_work_limit"));
         assert_eq!(response.affected_components.total, None);
         assert!(response.impact.total.is_some());
+        assert!(cursor.is_none());
+        let cold = rust_cli::PARSES.get();
+        let (again, cursor) = paged_test_impact(&store, &root, 1, TestCursor::default()).unwrap();
+        assert!(rust_cli::PARSES.get() > cold);
+        assert_eq!(again.tests.total, None);
         assert!(cursor.is_none());
         std::fs::remove_dir_all(root).unwrap();
     }

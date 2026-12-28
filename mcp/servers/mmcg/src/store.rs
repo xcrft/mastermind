@@ -3314,6 +3314,7 @@ pub struct Store {
     not_a_repository: bool,
     serve_refusal: Option<ServeRefusal>,
     source_read_receipts: crate::source_read::Receipts,
+    pub(crate) rust_cli_cache: crate::queries::RustCliCache,
     /// Files re-indexed by the current request because the index came from an
     /// older extractor contract. The MCP layer reports it with the answer.
     extractor_rebuild: Cell<Option<u32>>,
@@ -5274,11 +5275,16 @@ impl Store {
             not_a_repository: false,
             serve_refusal: None,
             source_read_receipts: crate::source_read::Receipts::default(),
+            rust_cli_cache: Default::default(),
             extractor_rebuild: Cell::new(None),
         };
         let handler = store.work_budget_handler();
         store.conn.progress_handler(1_000, Some(handler))?;
         Ok(store)
+    }
+
+    pub(crate) fn connection_changes(&self) -> u64 {
+        self.conn.total_changes()
     }
 
     pub(crate) fn note_extractor_rebuild(&self, files_indexed: u32) {

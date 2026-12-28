@@ -97,7 +97,6 @@ impl Fixture {
 
     fn hold(self) -> Self {
         let fixture = self;
-        fixture.git(&["update-index", "--assume-unchanged", "dependency.txt"]);
         assert_success(&fixture.run(&["run-task", SPEC, "--pre-only"]));
         fixture.write("service.py", "def keep():\n    return 2\n");
         fixture.index();
@@ -582,7 +581,11 @@ fn target_changes_revoke_review_including_git_assume_unchanged_content() {
         "executable",
         "executor_report",
     ] {
-        let fixture = Fixture::held();
+        let fixture = Fixture::new();
+        if change == "hidden_dependency" {
+            fixture.git(&["update-index", "--assume-unchanged", "dependency.txt"]);
+        }
+        let fixture = fixture.hold();
         fixture.submit_positive();
         fixture.finish_markdown();
         let reviewed_record = fs::read(fixture.path(REVIEW)).unwrap();

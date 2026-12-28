@@ -58,6 +58,12 @@ if MODE == 'exit_failure':
 """
 
 
+def write_executable(path, body):
+    path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
+    path.chmod(0o755)
+    return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "version": "fake-v1", "origin": "deterministic test fixture"}
+
 
 class BenchmarkFixture:
     def __init__(self):
@@ -105,11 +111,7 @@ class BenchmarkFixture:
 
 
     def executable(self, name, body):
-        path = self.root / name
-        path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body))
-        path.chmod(0o755)
-        return {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                "version": "fake-v1", "origin": "deterministic test fixture"}
+        return write_executable(self.root / name, body)
 
 
     def adapter(self, body="init()\nfinal()\n"):

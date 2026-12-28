@@ -6,7 +6,11 @@ import sys
 
 from .benchmark import BenchmarkFixture
 from evals.benchmark import artifacts as artifact_io
-from evals.benchmark import corpus
+from evals.benchmark import corpus, trials
+
+
+def trial_directories(batch):
+    return [batch / item["directory"] for item in artifact_io.load_json(batch / "batch.json")["trials"]]
 
 
 class CorpusFixture:
@@ -53,6 +57,16 @@ class CorpusFixture:
         self.path.write_bytes(artifact_io.canonical(self.registry))
         self.key = artifact_io.load_json(self.root / self.entry["rubric"])
 
+
+    def batch(self, repetitions=1, run=True, corpus_case=None):
+        batch = trials.prepare_batch(task=self.task, rubric=self.key, config=self.fixture.config,
+            source_repo=self.fixture.repo, tool_repo=self.fixture.repo, output=self.fixture.root / "batches",
+            repetitions=repetitions, corpus_case=corpus_case)
+        directories = trial_directories(batch)
+        if run:
+            for directory in directories:
+                trials.run_trial(directory)
+        return batch, directories
 
     def check(self):
         return corpus.check_corpus(self.path, self.fixture.repo)

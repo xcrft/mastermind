@@ -17,29 +17,28 @@ from evals.benchmark import review
 from evals.benchmark import review_io
 from evals.benchmark import trials as trial_runner
 from evals.benchmark.review_io import Root
-from tests.evals.support.corpus import CorpusFixture
+from tests.evals.support.corpus import CorpusFixture, trial_directories
 from tests.evals.support.review import completed_assessment
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "requires POSIX and Git")
 class ReviewTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = CorpusFixture()
+        cls.addClassCleanup(source.close)
+        cls.batch_template, _ = source.batch()
+
     def setUp(self):
         self.case = CorpusFixture()
         self.addCleanup(self.case.close)
         self.fixture = self.case.fixture
         self.root = self.fixture.root
         self.output = self.root / "review-export"
-        self.fixture.config["model"] = "PRIVATE_MODEL_METADATA_CANARY"
 
-    def batch(self, repetitions=1, run=True, corpus_case=None):
-        batch = trial_runner.prepare_batch(task=self.case.task, rubric=self.case.key,
-            config=self.fixture.config, source_repo=self.fixture.repo, tool_repo=self.fixture.repo,
-            output=self.root / "batches", repetitions=repetitions, corpus_case=corpus_case)
-        trials = [batch / item["directory"] for item in artifact_io.load_json(batch / "batch.json")["trials"]]
-        if run:
-            for trial in trials:
-                trial_runner.run_trial(trial)
-        return batch, trials
+    def completed_batch(self):
+        batch = shutil.copytree(self.batch_template, self.root / self.batch_template.name)
+        return batch, trial_directories(batch)
 
     def cli(self, *arguments):
         return subprocess.run([sys.executable, "-m", "evals.benchmark.review", *map(str, arguments)],
@@ -66,7 +65,8 @@ final(model_error=mode == 'partial')
         return review.import_assessment(self.output, path)
 
     def test_real_cli_exports_and_imports_without_runtime_or_batch_access(self):
-        batch, trials = self.batch()
+        self.fixture.config["model"] = "PRIVATE_MODEL_METADATA_CANARY"
+        batch, trials = self.case.batch()
         originals = {trial.name: (trial / "result.json").read_bytes() for trial in trials}
         moved = batch.with_name("relocated-batch")
         batch.rename(moved)
@@ -118,7 +118,7 @@ final(model_error=mode == 'partial')
             with self.subTest(conditions=count):
                 self.fixture.config["conditions"] = matrix[:count]
                 self.output = self.root / ("review-export-" + str(count))
-                batch, _ = self.batch()
+                batch, _ = self.case.batch()
                 self.assertEqual(self.cli("export", batch, "--output", self.output).returncode, 0)
                 for path in (self.output / "reviewer").rglob("*"):
                     if path.is_file():
@@ -158,7 +158,7 @@ marker = root.parent / 'test-mode'
 final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.',
       model_error=marker.exists(), cost_usd=None if marker.exists() else 0.2)
 ''')
-        batch, trials = self.batch(repetitions=3, run=False)
+        batch, trials = self.case.batch(repetitions=3, run=False)
         (trials[2] / "test-mode").touch()
         for trial in trials[:5]:
             trial_runner.run_trial(trial)
@@ -203,7 +203,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
             self.assertEqual(raised.exception.code, "review_contrast")
 
     def test_old_coordinators_remain_readable_without_inventing_costs_or_runtime_checks(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         original = artifact_io.load_json(self.output / "coordinator.json")
         seal = artifact_io.load_json(self.output / "seal.json")
@@ -234,7 +234,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
 
     def test_legacy_completed_budget_violation_cannot_count_as_task_success(self):
         self.fixture.adapter("init()\nfinal(turns=100)\n")
-        batch, trials = self.batch()
+        batch, trials = self.case.batch()
         path = trials[-1] / "result.json"
         legacy = artifact_io.load_json(path)
         legacy["run_status"] = {"state": "completed", "reason": None}
@@ -246,7 +246,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertEqual(comparison["by_reviewer"][0]["success_delta"], {"lower": 0.0, "upper": 0.0, "point": 0.0})
 
     def test_task_success_cannot_contradict_its_rubric_or_claim_evidence(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         for mutation in ("known", "unknown", "claim", "unfinished"):
             with self.subTest(mutation=mutation):
@@ -270,7 +270,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
     def test_accounts_for_failed_missing_unfinished_and_not_run_attempts(self):
         self.stateful_adapter()
         self.fixture.config["mmcg"]["path"] = str(self.root / "absent-native-runtime")
-        batch, trials = self.batch(repetitions=3, run=False)
+        batch, trials = self.case.batch(repetitions=3, run=False)
         trial_runner.run_trial(trials[0])
         (trials[1] / "test-mode").write_text("partial")
         trial_runner.run_trial(trials[1])
@@ -293,7 +293,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
 
     def test_early_setup_failures_are_counted_without_inventing_source_or_answers(self):
         self.fixture.config["adapter"]["path"] = str(self.root / "missing-adapter")
-        batch, _ = self.batch(run=False)
+        batch, _ = self.case.batch(run=False)
         review.export_review(batch, self.output)
         status = review.review_status(self.output)
         self.assertEqual(status["attempts"]["failed"], 3)
@@ -304,7 +304,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
 
     def test_partial_answer_uses_intact_pinned_source_from_another_trial(self):
         self.stateful_adapter()
-        batch, trials = self.batch(run=False)
+        batch, trials = self.case.batch(run=False)
         (trials[0] / "test-mode").write_text("mutate")
         for trial in trials:
             trial_runner.run_trial(trial)
@@ -317,7 +317,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertEqual(status["attempts_without_verified_source"], 1)
 
     def test_cannot_review_answers_if_every_source_snapshot_is_damaged(self):
-        batch, trials = self.batch()
+        batch, trials = self.completed_batch()
         for trial in trials:
             path = trial / "source/src/service.py"
             path.chmod(0o644)
@@ -328,7 +328,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertFalse(self.output.exists())
 
     def test_rejects_tampered_answer_manifest_key_and_request(self):
-        batch, trials = self.batch()
+        batch, trials = self.completed_batch()
         for name, replacement in (("answer.md", b"Substituted answer"), ("manifest.json", None),
                                   ("rubric.json", None), ("request.json", None)):
             with self.subTest(name=name):
@@ -349,7 +349,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
                     path.write_bytes(original)
 
     def test_rejects_a_tampered_batch_execution_chain(self):
-        batch, trials = self.batch()
+        batch, trials = self.completed_batch()
         path = trials[1] / "result.json"
         value = artifact_io.load_json(path)
         value["batch_execution"]["previous_result_sha256"] = "0" * 64
@@ -360,7 +360,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertFalse(self.output.exists())
 
     def test_result_without_its_attempt_lock_is_rejected(self):
-        batch, trials = self.batch()
+        batch, trials = self.completed_batch()
         (trials[0] / "run.lock").unlink()
         with self.assertRaises(artifact_io.BenchmarkError) as raised:
             review.export_review(batch, self.output)
@@ -368,7 +368,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertFalse(self.output.exists())
 
     def test_bound_batch_without_its_execution_lock_is_rejected(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         (batch / "execution.lock").unlink()
         with self.assertRaises(artifact_io.BenchmarkError) as raised:
             review.export_review(batch, self.output)
@@ -376,7 +376,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertFalse(self.output.exists())
 
     def test_refuses_incomplete_duplicate_or_reordered_condition_matrix(self):
-        batch, _ = self.batch(repetitions=3, run=False)
+        batch, _ = self.case.batch(repetitions=3, run=False)
         path = batch / "batch.json"
         original = artifact_io.load_json(path)
         for mutation in ("drop", "duplicate", "reorder", "hide_repetition"):
@@ -398,7 +398,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
                 self.assertFalse(self.output.exists())
 
     def test_version_one_generic_requests_remain_reviewable(self):
-        batch, trials = self.batch(run=False)
+        batch, trials = self.case.batch(run=False)
         for trial in trials:
             manifest = artifact_io.load_json(trial / "manifest.json")
             request = artifact_io.load_json(trial / "request.json")
@@ -414,7 +414,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertEqual(review.review_status(self.output)["attempts"]["completed"], 3)
 
     def test_legacy_unbound_batches_remain_reviewable_without_an_order_claim(self):
-        batch, trials = self.batch(run=False)
+        batch, trials = self.case.batch(run=False)
         batch_value = artifact_io.load_json(batch / "batch.json")
         batch_value["schema_version"] = 1
         batch_value.pop("batch_id")
@@ -432,7 +432,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
 
     def test_corpus_file_order_and_line_metadata_match_without_changing_source_identity(self):
         case = corpus.select_case(self.case.path, self.case.task["id"], self.fixture.repo)
-        batch, _ = self.batch(corpus_case=case["summary"])
+        batch, _ = self.case.batch(corpus_case=case["summary"])
         review.export_review(batch, self.output)
         self.assertEqual(review.review_status(self.output)["attempts"]["completed"], 3)
         value = artifact_io.load_json(batch / "batch.json")
@@ -445,7 +445,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
     def test_corpus_role_must_match_the_retained_key_status(self):
         self.case.qualify()
         case = corpus.select_case(self.case.path, self.case.task["id"], self.fixture.repo)
-        batch, _ = self.batch(corpus_case=case["summary"])
+        batch, _ = self.case.batch(corpus_case=case["summary"])
         review.export_review(batch, self.output)
         value = artifact_io.load_json(batch / "batch.json")
         value["corpus_case"]["role"] = "calibration"
@@ -455,7 +455,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertEqual(raised.exception.code, "review_identity")
 
     def test_duplicate_reviewer_cannot_replace_evidence_and_disagreement_is_retained(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         alice = self.assessment()
         receipt = self.submit(alice)
@@ -481,7 +481,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertIsNone(status["quality_uplift"])
 
     def test_rejects_stale_incomplete_fabricated_and_invalid_claim_reviews(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         original = self.assessment()
         for mutation in ("export", "packet", "answer", "rubric", "missing", "duplicate", "quote", "anchor", "unfilled", "missing_known", "missing_unknown", "material"):
@@ -513,7 +513,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
                 self.assertFalse((self.output / "reviews/alice.json").exists())
 
     def test_rejects_symlinked_control_and_intermediate_directories(self):
-        batch, trials = self.batch()
+        batch, trials = self.completed_batch()
         for original in (batch / "batch.json", trials[0] / "manifest.json", trials[0]):
             with self.subTest(path=original.name):
                 target = self.root / "moved-input"
@@ -541,7 +541,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
                     target.rename(original)
 
     def test_import_cannot_follow_a_reviews_directory_symlink(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         outside = self.root / "outside"
         outside.mkdir()
@@ -551,7 +551,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_review_export_tampering_and_output_replacement_are_rejected(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         with self.assertRaises(artifact_io.BenchmarkError) as raised:
             review.export_review(batch, self.output)
@@ -576,7 +576,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         size = artifact_io.CONTROL_BYTE_LIMIT + 32
         self.fixture.adapter(f"init()\nfinal('x' * {size})\n")
         self.fixture.config["limits"].update(answer_bytes=size, trace_bytes=2 * size)
-        batch, _ = self.batch()
+        batch, _ = self.case.batch()
         review.export_review(batch, self.output)
         packet = artifact_io.load_json(self.output / "reviewer/packet.json")
         self.assertEqual([item["answer"]["bytes"] for item in packet["items"]], [size] * 3)
@@ -587,7 +587,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertFalse((self.root / "too-large").exists())
 
     def test_cli_errors_are_bounded_and_do_not_print_tracebacks(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         path = batch / "batch.json"
         value = artifact_io.load_json(path)
         value["trials"].pop()
@@ -598,7 +598,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertNotIn("Traceback", result.stderr)
 
     def test_import_limit_cannot_create_an_export_its_status_cannot_read(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         for index in range(64):
             self.submit(self.assessment("reviewer-" + str(index)))
@@ -609,7 +609,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertFalse((self.output / "reviews/overflow.json").exists())
 
     def test_reviewer_folder_cannot_acquire_unsealed_condition_metadata(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         assessment = self.assessment()
         for name in ("coordinator.json", "source/trace.jsonl", "assessment-template.json"):
@@ -631,7 +631,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
                         path.write_bytes(original)
 
     def test_concurrent_import_returns_busy_until_lock_is_released(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         assessment = self.root / "assessment.json"
         assessment.write_bytes(artifact_io.canonical(self.assessment()))
@@ -643,7 +643,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertEqual(self.cli("import", self.output, "--assessment", assessment).returncode, 0)
 
     def test_unpublished_staging_file_is_not_an_assessment(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         reviews = self.output / "reviews"
         reviews.mkdir()
@@ -653,7 +653,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertEqual(review.review_status(self.output)["reviewers"], [{"reviewer": "alice", "reviewed": 3}])
 
     def test_snapshot_recheck_detects_a_result_finishing_during_export(self):
-        batch, trials = self.batch(run=False)
+        batch, trials = self.case.batch(run=False)
         original_recheck = Root.recheck
         def finish_during_recheck(root):
             if root.path == batch and not (trials[0] / "result.json").exists():
@@ -714,7 +714,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertEqual(list(detached.iterdir()), [])
 
     def test_review_status_rejects_a_detached_parent_during_its_final_recheck(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         review.export_review(batch, self.output)
         packet = artifact_io.load_json(self.output / "reviewer/packet.json")
         answer_path = packet["items"][-1]["answer"]["path"]
@@ -741,7 +741,7 @@ final('Observed src/service.py:2. value() returns 7. Caller reliance is unknown.
         self.assertEqual(opens, 2)
 
     def test_export_rechecks_earlier_artifacts_after_seal_publication(self):
-        batch, _ = self.batch()
+        batch, _ = self.completed_batch()
         original_write = Root.write_new
 
         def replace_packet_after_seal(root, path, body):

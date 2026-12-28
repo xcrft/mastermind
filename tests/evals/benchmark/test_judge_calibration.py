@@ -6,13 +6,14 @@ import json
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from evals.benchmark import artifacts as artifact_io
 from evals.benchmark import judge, judge_calibration, review
 from evals.benchmark.review_io import Root, encoded, sha
-from tests.evals.support.judge import CANARIES, JudgeFixture
+from tests.evals.support.judge import CANARIES, JudgeFixture, judge_export
 
 
 ANSWER = "Observed src/service.py:2: value() returns the fixed value 7. Whether callers rely on the value is unknown."
@@ -79,9 +80,13 @@ def counts(table):
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "requires POSIX and Git")
 class JudgeCalibrationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.source = cls.enterClassContext(judge_export(ANSWER))
+
     def setUp(self):
-        self.judge = JudgeFixture(ANSWER, attempts=2)
-        self.addCleanup(self.judge.close)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.judge = JudgeFixture(root, self.source, attempts=2)
         self.root, self.export, self.config = self.judge.root, self.judge.export, self.judge.config
         self.originals = [item["review_id"] for item in self.judge.template["reviews"]]
         self.label("reference", {self.originals[0]: True, self.originals[1]: True, self.originals[2]: False})

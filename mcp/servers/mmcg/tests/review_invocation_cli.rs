@@ -25,6 +25,7 @@ const INPUT: &str = ".mastermind/tasks/001-native-review/review-input.json";
 const HISTORY: &str = ".mastermind/tasks/001-native-review/history-review.md";
 const CONTEXT: &str = "CONTEXT.md";
 const LESSONS: &str = ".mastermind/tasks/_lessons.md";
+const ORIGINAL_DEPENDENCY: &str = "stable dependency\n";
 const MODEL: &str = "synthetic-review-model";
 const PROBE: &str = "#!/bin/sh\nprintf 'run\\n' >> .mastermind/check-runs\n/usr/bin/grep -q 'return 2' service.py || exit 9\nprintf 'PRIVATE_REVIEW_CHECK_OUTPUT\\n'\n";
 const FAKE: &str = r##"#!/bin/sh
@@ -125,7 +126,7 @@ impl Fixture {
         fixture.mode("positive");
         fixture.write(".gitignore", ".mastermind/\n");
         fixture.write("service.py", "def keep():\n    return 1\n");
-        fixture.write("dependency.txt", "stable dependency\n");
+        fixture.write("dependency.txt", ORIGINAL_DEPENDENCY);
         if present {
             fixture.write(
                 CONTEXT,
@@ -144,9 +145,6 @@ impl Fixture {
             vec!["config", "core.hooksPath", ""],
             vec!["add", "."],
             vec!["commit", "-qm", "Synthetic native review baseline"],
-            // Set before preflight, so later hidden-byte changes do not change
-            // the Git index and cannot be detected from a new flag alone.
-            vec!["update-index", "--assume-unchanged", "dependency.txt"],
         ] {
             fixture.git(&args);
         }
@@ -183,6 +181,26 @@ impl Fixture {
 
     fn held() -> Self {
         Self::new().hold()
+    }
+
+    fn hide_dependency(&self) {
+        // Set the flag before preflight so only the file contents change during review.
+        self.git(&["update-index", "--assume-unchanged", "dependency.txt"]);
+    }
+
+    fn assert_hidden_dependency_changed(&self) {
+        assert_ne!(
+            fs::read_to_string(self.root.join("dependency.txt")).unwrap(),
+            ORIGINAL_DEPENDENCY
+        );
+        let status = self
+            .command("/usr/bin/git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["status", "--porcelain", "--", "dependency.txt"])
+            .output()
+            .unwrap();
+        assert_success(&status);
+        assert!(status.stdout.is_empty(), "{status:?}");
     }
 
     fn hold(self) -> Self {
@@ -1062,7 +1080,11 @@ fn review_cannot_approve_inputs_or_executable_changed_during_the_native_run() {
             mode,
             "changed_context" | "deleted_context" | "changed_lessons" | "deleted_lessons"
         );
-        let fixture = Fixture::new_with_history_sources(with_sources).hold();
+        let fixture = Fixture::new_with_history_sources(with_sources);
+        if mode == "changed_hidden_dependency" {
+            fixture.hide_dependency();
+        }
+        let fixture = fixture.hold();
         fixture.manual_positive();
         let index = fs::read(fixture.root.join(".git/index")).unwrap();
         let executor = fs::read(fixture.root.join(EXECUTOR_RECEIPT)).unwrap();
@@ -1081,14 +1103,7 @@ fn review_cannot_approve_inputs_or_executable_changed_during_the_native_run() {
         );
         assert_eq!(fixture.calls("reviewer"), 1, "{mode}");
         if mode == "changed_hidden_dependency" {
-            let status = fixture
-                .command("/usr/bin/git")
-                .env("GIT_OPTIONAL_LOCKS", "0")
-                .args(["status", "--porcelain", "--", "dependency.txt"])
-                .output()
-                .unwrap();
-            assert_success(&status);
-            assert!(status.stdout.is_empty(), "{status:?}");
+            fixture.assert_hidden_dependency_changed();
             assert_eq!(
                 fs::read(fixture.root.join(".git/index")).unwrap(),
                 index,
@@ -1446,6 +1461,9 @@ fn auto_follow_up_revalidates_review_and_hidden_sources_after_iteration_advance(
         "follow_up_stale_check",
     ] {
         let fixture = Fixture::new();
+        if mode == "follow_up_stale_dependency" {
+            fixture.hide_dependency();
+        }
         fixture.mode(mode);
         let output = fixture.run(&[
             "run-task",
@@ -1455,6 +1473,9 @@ fn auto_follow_up_revalidates_review_and_hidden_sources_after_iteration_advance(
             "--auto-follow-up",
         ]);
         assert!(!output.status.success(), "{mode}: {output:?}");
+        if mode == "follow_up_stale_dependency" {
+            fixture.assert_hidden_dependency_changed();
+        }
         assert_eq!(
             fixture.calls("executor"),
             1,
@@ -1813,7 +1834,11 @@ fn review_resume_rejects_nonpending_states_and_conflicting_flags_without_mutatio
 #[test]
 fn review_resume_revokes_stale_pending_approval_before_any_native_or_check_launch() {
     for changed in ["missing_receipt", "hidden_dependency", "audit"] {
-        let fixture = Fixture::new().hold_external();
+        let fixture = Fixture::new();
+        if changed == "hidden_dependency" {
+            fixture.hide_dependency();
+        }
+        let fixture = fixture.hold_external();
         fixture.manual_positive();
         let before = fixture.state();
         let old_review = fs::read(fixture.root.join(REVIEW)).unwrap();
@@ -1823,7 +1848,10 @@ fn review_resume_revokes_stale_pending_approval_before_any_native_or_check_launc
                 fs::remove_file(fixture.root.join(format!("{TASK}/verification/unit.json")))
                     .unwrap()
             }
-            "hidden_dependency" => fixture.write("dependency.txt", "changed hidden dependency\n"),
+            "hidden_dependency" => {
+                fixture.write("dependency.txt", "changed hidden dependency\n");
+                fixture.assert_hidden_dependency_changed();
+            }
             "audit" => writeln!(
                 fs::OpenOptions::new()
                     .append(true)

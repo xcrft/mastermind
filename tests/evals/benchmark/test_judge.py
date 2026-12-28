@@ -7,26 +7,28 @@ import json
 import os
 from pathlib import Path
 import shutil
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from evals.benchmark import artifacts as artifact_io
 from evals.benchmark import judge, review
-from tests.evals.support.judge import CANARIES, JudgeFixture
+from tests.evals.support.corpus import CorpusFixture
+from tests.evals.support.judge import CANARIES, JudgeFixture, judge_export
 from tests.evals.support.review import completed_assessment
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("git"), "requires POSIX and Git")
 class JudgeTests(unittest.TestCase):
-    def setUp(self):
-        self.judge = JudgeFixture("Observed src/service.py:2. It\u2019s fixed. It\u2018s set.")
-        self.addCleanup(self.judge.close)
-        for name in ("case", "fixture", "root", "export", "template", "state", "instruction", "config"):
-            setattr(self, name, getattr(self.judge, name))
-        self.output = self.root / "judge-run"
+    @classmethod
+    def setUpClass(cls):
+        cls.source = cls.enterClassContext(judge_export("Observed src/service.py:2. It\u2019s fixed. It\u2018s set."))
 
-    def make_export(self, name, rubric, corpus_case=None):
-        return self.judge.export_batch(name, rubric, corpus_case)
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.judge = JudgeFixture(root, self.source)
+        self.root, self.export, self.config = root, self.judge.export, self.judge.config
+        self.output = self.root / "judge-run"
 
     def respond(self, call, text, **options):
         self.judge.respond(call, text, **options)
@@ -81,7 +83,7 @@ class JudgeTests(unittest.TestCase):
         code, out, err = self.main()
         self.assertEqual(code, 0, err)
         summary = json.loads(out)
-        items = self.template["reviews"]
+        items = self.judge.template["reviews"]
         self.assertEqual([(row["review_id"], row["status"]) for row in summary["attempts"]],
                          [(items[0]["review_id"], "invalid")] + [(item["review_id"], "valid") for item in items])
         self.assertEqual(summary["attempts"][0]["error"]["code"], "review_quote")
@@ -91,7 +93,7 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(audit["summary"]["claims"], {"valid": 0, "invalid": 0, "unverifiable": 3})
         self.assertEqual(review.review_status(self.export)["reviewers"], [{"reviewer": "judge", "reviewed": 3}])
         recorded = artifact_io.load_json(self.output / "judge.json")
-        self.assertEqual(recorded["instruction_sha256"], hashlib.sha256(self.instruction.read_bytes()).hexdigest())
+        self.assertEqual(recorded["instruction_sha256"], hashlib.sha256(self.judge.instruction.read_bytes()).hexdigest())
         self.assertEqual(recorded["prompt_sha256"], hashlib.sha256(judge.PROMPT).hexdigest())
         reviewer = self.export / "reviewer"
         verified = {str(path.relative_to(reviewer)): hashlib.sha256(path.read_bytes()).hexdigest()
@@ -107,7 +109,7 @@ class JudgeTests(unittest.TestCase):
             self.assertEqual(files.pop(answer), hashlib.sha256((reviewer / answer).read_bytes()).hexdigest())
             files.pop("assessment-template.json")
             self.assertEqual(files, verified)
-            self.assertEqual(call["template"], dict(self.template, reviews=[item]))
+            self.assertEqual(call["template"], dict(self.judge.template, reviews=[item]))
             argv = call["argv"]
             self.assertEqual(call["stdin"], judge.PROMPT.decode())
             self.assertEqual(Path(call["home"]).parent, Path(call["cwd"]).parent)
@@ -284,9 +286,10 @@ class JudgeTests(unittest.TestCase):
     def test_refuses_before_any_model_call(self):
         existing = self.root / "existing.json"
         existing.write_bytes(artifact_io.canonical(completed_assessment(self.export, "judge")))
-        calibration = dict(self.case.key, status="calibration_key_source_reviewed")
-        calibration.pop("acceptance_criteria")
-        legacy = self.make_export("legacy-export", calibration)
+        case = CorpusFixture()
+        self.addCleanup(case.close)
+        batch, _ = case.batch()
+        legacy = review.export_review(batch, self.root / "legacy-export")
         cases = [("missing_key", {"key": None}, "anthropic_api_key_missing"),
                  ("output_in_export", {"output": self.export / "judge-run"}, "review_path"),
                  ("no_acceptance_criteria", {"export": legacy}, "judge_schema"),

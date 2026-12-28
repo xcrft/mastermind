@@ -1,11 +1,13 @@
 """A sealed export with a stub Claude CLI that records every call and replays queued results."""
 
+from contextlib import closing, contextmanager
 import json
 import os
+import shutil
 
 from evals.benchmark import artifacts as artifact_io
 from evals.benchmark import corpus, review
-from evals.benchmark import trials as trial_runner
+from .benchmark import write_executable
 from .corpus import CorpusFixture
 
 
@@ -60,41 +62,35 @@ def calls(state):
     return [json.loads(path.read_text()) for path in paths]
 
 
-class JudgeFixture:
-    """One qualification case run once per condition, exported for review, with a fake judge CLI."""
-
-    def __init__(self, answer, attempts=3):
-        self.case = CorpusFixture()
-        self.fixture = self.case.fixture
-        self.root = self.fixture.root
-        self.case.qualify()
+@contextmanager
+def judge_export(answer):
+    with closing(CorpusFixture()) as case:
+        case.qualify()
         # Each attempt's answer ends with its trial name, so answers of one export are distinct texts.
-        self.fixture.adapter(f"init()\nfinal(answer={answer!r} + ' Trial ' + pathlib.Path(request['source_root']).parent.name + '.')\n")
-        selected = corpus.select_case(self.case.path, self.case.task["id"], self.fixture.repo)
-        self.export = self.export_batch("review-export", selected["rubric"], selected["summary"])
+        case.fixture.adapter(f"init()\nfinal(answer={answer!r} + ' Trial ' + pathlib.Path(request['source_root']).parent.name + '.')\n")
+        selected = corpus.select_case(case.path, case.task["id"], case.fixture.repo)
+        batch, _ = case.batch(corpus_case=selected["summary"])
+        yield review.export_review(batch, case.fixture.root / "review-export")
+
+
+class JudgeFixture:
+    """A private copy of the sealed export, with a fresh judge CLI and reply queue."""
+
+    def __init__(self, root, source, attempts=3):
+        self.root = root
+        self.export = shutil.copytree(source, root / "review-export")
         self.template = artifact_io.load_json(self.export / "reviewer/assessment-template.json")
         self.state = self.root / "judge-state"
         self.state.mkdir()
         os.mkfifo(self.state / "never")
         self.instruction = self.root / "judge.md"
         self.instruction.write_text("Assess the answers.\n")
-        self.config = {"cli": self.fixture.executable("fake-claude", f"STATE = {str(self.state)!r}\n" + STUB),
+        self.config = {"cli": write_executable(root / "fake-claude", f"STATE = {str(self.state)!r}\n" + STUB),
                        "model": "judge-model", "instruction": str(self.instruction), "reviewer": "judge",
                        "attempts": attempts, "timeout_seconds": 30}
-
-    def export_batch(self, name, rubric, corpus_case=None):
-        batch = trial_runner.prepare_batch(task=self.case.task, rubric=rubric, config=self.fixture.config,
-            source_repo=self.fixture.repo, tool_repo=self.fixture.repo, output=self.root / ("batches-" + name),
-            repetitions=1, corpus_case=corpus_case)
-        for item in artifact_io.load_json(batch / "batch.json")["trials"]:
-            trial_runner.run_trial(batch / item["directory"])
-        return review.export_review(batch, self.root / name)
 
     def respond(self, call, text, **options):
         respond(self.state, call, text, **options)
 
     def calls(self):
         return calls(self.state)
-
-    def close(self):
-        self.case.close()

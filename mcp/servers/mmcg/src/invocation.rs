@@ -1209,7 +1209,7 @@ pub(crate) fn execute_with_feedback(
             query: crate::context::task_query(fm.and_then(|fm| fm.title.as_deref())),
             budget_tokens: crate::context::DEFAULT_BUDGET,
         };
-        let context = crate::context::from_paths(
+        let context = crate::context::for_executor(
             task.root.canonical_root(),
             index_path,
             &selection,

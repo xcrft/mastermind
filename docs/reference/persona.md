@@ -85,6 +85,15 @@ mastermind miner access revoke . --client claude
 | `omitted`, `omitted_counts` | Lists with no delivered entry, and how many entries each list withheld |
 | `doctor` budget advice | A byte-based estimate of the budget that fits all verified feedback and habits, not measured model tokens |
 
+When a matching context packet arrives, check `layers.person.status` first.
+For `ok` with `omitted_reason: context_budget`, or budget cuts to `feedback`
+or `habits` in `data.omitted` or `data.omitted_counts`, a planner or executor
+with access to `mmcg_profile` can read the same paths, role and workflow once
+at the project budget. Use that result alone and report remaining omissions.
+A difference between `feedback_total` and the delivered count can also come
+from source checks. Denied access, a changed source or insufficient evidence
+cannot be repaired by increasing the budget.
+
 ## Context packets
 
 An agent can get one bounded packet that keeps personal advice apart from
@@ -142,8 +151,11 @@ inspect accepted lessons without a work filter.
 | `budget_omitted` | Number of whole lessons removed to fit the packet, when a cut was necessary. If none fit, `omitted_reason` is `context_budget` and `data` is null |
 | `data.counts` | `returned` and `needs_reverify` describe the remaining lessons. Selection and anchor check counts describe the lookup before budget cuts |
 
-The memory revision still covers the full selected data. Native delivery
-rechecks that revision even when only the first lesson fit in the packet.
+The memory revision covers the full selected data. Native delivery rechecks
+that revision even when only the first lesson fit. The executor receives
+metadata alone for entries needing revalidation, as described in
+[Engram delivery](engram.md). The packet size and `context_revision` cover
+the exact bytes offered after withholding that text.
 
 ### Who gets which slice
 

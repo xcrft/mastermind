@@ -49,46 +49,44 @@ the spec. Do not silently choose an answer to an open product question.
 
 Use [[mastermind-codegraph-research]] for structural claims:
 
-1. Call `mmcg_brief` once at entry with `role: planner`, the intended baseline
-   and `budget_tokens: 2000`. Route frontend, QA and migration evidence by
-   `disciplines`. These classify paths only. Check omissions and scope
-   before inferring coverage.
-2. For a relevant lesson reference, query `mmcg_engrams` with `scope: project`
-   and the matching changed path or symbol. Match the ID and recheck the code.
-3. Use `mmcg_search` for every contract symbol missing from the brief and
-   `mmcg_callers` / `mmcg_impact` for missing symbols or unclear relationships.
-4. Use `mmcg_change_impact` and [[mastermind-test-impact]] only for claims
-   the brief cannot support.
-5. Use `mmcg_history` for relevant decisions, failures, audits or lessons,
-   and `mmcg_tasks` for specs alone. Check sources and superseding records.
-   Approval grants authority but cannot prove correctness.
+1. Call `mmcg_brief` once with `role: planner`, baseline and `budget_tokens: 2000`.
+   Route frontend, QA and migration by `disciplines` (paths only). Check scope
+   and omissions. Narrow the lookup for `work_limit`.
+2. Resolve a relevant lesson with `mmcg_engrams`, `scope: project` and the
+   changed path or symbol. Check ID, matching hash and code. For a missing ID,
+   unverified hash or `needs_reverify`, pass only the ID and gap. Otherwise
+   cite the match and supporting evidence.
+3. Use `mmcg_search` for missing contract symbols (batch up to eight `names`
+   when supported), `mmcg_callers` / `mmcg_impact` for unclear relationships.
+4. Use `mmcg_change_impact` and [[mastermind-test-impact]] for remaining gaps.
+5. Check decisions, failures, audits and lessons via `mmcg_history`, specs via
+   `mmcg_tasks`. Read sources and superseding records. Approval grants authority
+   without proving correctness.
 
-The graph is syntactic evidence. Preserve collision, precision, stale-index and
-truncation notes. Work inline for one or two lookups. Use
-[[mastermind-agent-handoff]] before every new agent: researcher for bounded facts,
-investigator for unknown-cause bugs.
+Keep the syntactic graph's collision, precision, freshness and truncation
+caveats. Work inline for one or two lookups. Use [[mastermind-agent-handoff]]
+before every agent (researcher for bounded facts, investigator for diagnosis).
 
-Reuse a hook profile only for matching planner paths and mode. Otherwise call
-`mmcg_profile` with those paths, `role: planner` and the selected `workflow`.
-Use only returned reviewed preferences and
-observed habits that apply; the task, repository code, tooling and approved
-contract take precedence. Preserve claim IDs, review
-revisions, store/view revisions, source verification and omissions in the
-handoff. Missing or denied access means no personal context; do not substitute
-`style.md`, a local snapshot whose source checks may be older, or unreviewed notes.
-Git code-shape observations are diagnostic evidence, and Range records exposure.
-Neither establishes a personal habit. Commit voice is fallback-only when
-repository policy is silent.
+Respect a delivery opt-out, denied access, changed sources or insufficient
+evidence. Proceed without personal advice in those cases. Never substitute
+`style.md` or unreviewed notes.
 
-Compose four separate components: the code brief, relevant
-`mmcg_project_profile` and `mmcg_docs` results (task query, `top: 2`), and
-`mmcg_profile` (the project's budget). Keep each component's freshness,
-revisions, citations and caveats. Before handoff, cap the serialized JSON,
-including role/mode/paths and metadata, at an estimated 32,000 UTF-8
-bytes. If oversized, narrow queries, lower `top` or
-reduce brief/profile budgets and retrieve again. Omit a whole optional component only with its tool, verification status
-and reason; never cut a claim's exceptions, citations or JSON. Resolve missing
-task-critical evidence explicitly. Each receiving role retrieves its own slice.
+Reuse a verified planner profile for matching paths and mode. For missing or
+mismatched hooks, or `ok` packets with `context_budget` or budget cuts to
+`feedback` or `habits`, call `mmcg_profile` once with those paths,
+`role: planner` and `workflow` at the project budget. Replace the old slice.
+Use only applicable reviewed preferences and observed habits. Task,
+contract, code and tools take precedence. Keep claim IDs, review and store/view
+revisions, source verification and omissions. Git code shape and Range alone
+cannot establish habits. Use commit voice only when repository policy is silent.
+
+Keep the brief, `mmcg_project_profile`, `mmcg_docs` (task query, `top: 2`)
+and `mmcg_profile` separate with freshness, revisions, citations and caveats.
+Cap handoff JSON including role/mode/paths and metadata at 32,000 UTF-8 bytes.
+If oversized, narrow queries or reduce `top` and budgets, then fetch again.
+Omit optional components whole with tool, verification status and reason.
+Preserve exceptions, citations and valid JSON. Resolve critical gaps explicitly.
+Each receiving role retrieves its own slice.
 
 ## Design review
 

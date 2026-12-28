@@ -252,6 +252,24 @@ impl Fixture {
     fn receipt(&self) -> Value {
         self.json(RECEIPT)
     }
+    fn accept_lesson(&self, id: &str) {
+        use mmcg::engram::review::{self, Action, Reviewer};
+
+        let expected = review::describe(&self.root, id).unwrap();
+        review::review(
+            &self.root,
+            None,
+            Some(&self.home),
+            id,
+            Action::Accept,
+            &Reviewer {
+                name: "Synthetic lesson reviewer",
+                today: "2026-11-28",
+                expected: Some(&expected),
+            },
+        )
+        .unwrap();
+    }
     fn context_preview(&self) -> Value {
         let output = self.run(&[
             "context",
@@ -904,8 +922,6 @@ fn successful_invocation_binds_exact_stdin_context_and_keeps_private_payloads_ou
 
 #[test]
 fn reviewed_fixed_check_reaches_the_next_executor_through_its_declared_file() {
-    use mmcg::engram::review::{self, Action, Reviewer};
-
     let fixture = Fixture::new("success");
     let earlier = ".mastermind/tasks/002-earlier/spec.md";
     fixture.write(
@@ -941,20 +957,7 @@ fn reviewed_fixed_check_reaches_the_next_executor_through_its_declared_file() {
         json!([])
     );
 
-    let expected = review::describe(&fixture.root, id).unwrap();
-    review::review(
-        &fixture.root,
-        None,
-        Some(&fixture.home),
-        id,
-        Action::Accept,
-        &Reviewer {
-            name: "Synthetic lesson reviewer",
-            today: "2026-11-28",
-            expected: Some(&expected),
-        },
-    )
-    .unwrap();
+    fixture.accept_lesson(id);
     fixture.write("service.py", "def keep():\n    return 1\n");
     fixture.index();
     assert_success(&fixture.execute(&[]));
@@ -970,6 +973,57 @@ fn reviewed_fixed_check_reaches_the_next_executor_through_its_declared_file() {
     assert_eq!(
         fixture.receipt()["context_delivery"]["model_use"],
         "unknown"
+    );
+}
+
+#[test]
+fn native_executor_withholds_stale_lesson_text_and_keeps_current_advice() {
+    let fixture = Fixture::new("success");
+    let stale = "Earlier service guidance that must stay out of the prompt.";
+    let current = "Current return value guidance for the executor.";
+    let lesson = |id: &str, text: &str| {
+        format!(
+            "## {id}\n\n- **Status:** candidate\n- **Kind:** `gotcha`\n\
+             - **Task:** `{id}`\n- **Strength:** 1\n- **Reusable lesson:** {text}\n\n"
+        )
+    };
+    fixture.write(
+        ".mastermind/tasks/_lessons.md",
+        &(lesson("lesson-old", stale) + &lesson("lesson-current", current)),
+    );
+    for (id, value) in [("lesson-old", 0), ("lesson-current", 1)] {
+        fixture.write("service.py", &format!("def keep():\n    return {value}\n"));
+        assert_success(&fixture.run(&["engram", "anchor", id, "service.py#L1-L2"]));
+        fixture.accept_lesson(id);
+    }
+    fixture.index();
+    let preview = fixture.context_preview();
+    let selected = &preview["layers"]["memory"];
+    assert_eq!(selected["data"]["counts"]["needs_reverify"], 1);
+    assert!(selected["data"]["engrams"].to_string().contains(stale));
+
+    assert_success(&fixture.execute(&[]));
+    let input = fixture.attempt_input(1);
+    assert!(!input.contains(stale));
+    assert_eq!(input.matches(current).count(), 1);
+    let (wire, packet) = fixture.packet();
+    let memory = &packet["layers"]["memory"];
+    assert_eq!(memory["revision"], selected["revision"]);
+    let old = memory["data"]["engrams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "lesson-old")
+        .unwrap();
+    assert_eq!(old["needs_reverify"], true);
+    assert_eq!(packet["budget"]["serialized_bytes"], wire.len());
+    let revision = packet["context_revision"].as_str().unwrap();
+    let raw = std::str::from_utf8(&wire).unwrap();
+    let unsigned = raw.replacen(&format!(r#""context_revision":"{revision}","#), "", 1);
+    assert_eq!(sha(unsigned.as_bytes()), revision);
+    assert_eq!(
+        fixture.receipt()["context_delivery"]["context_wire_sha256"],
+        sha(&wire)
     );
 }
 

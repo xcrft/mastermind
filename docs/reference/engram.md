@@ -246,9 +246,12 @@ selection leaves memory out. When the packet is too large, it drops whole
 lessons starting at the end of the ranking. The nested code brief skips
 this lookup. Personal lessons stay out of both delivery paths.
 
-Direct queries include a fenced copy of the lesson. Context keeps only the
-fenced copy of the free text so a native executor or reviewer receives it
-once.
+Direct queries and context previews retain the fenced text for inspection.
+For `run-task --exec`, entries with `needs_reverify: true` keep their ID,
+source and anchor checks but lose the entire `fenced` field before delivery.
+Read the diagnostic entry and check the changed, missing or unchecked anchor
+before relying on it. Other entries carry the text once. This includes
+manually accepted selectors, which do not prove a hash match.
 
 ```text
 <engram-lesson id="lesson-3f2a9c01d4e5b6a7" fence="9b1e0c7d2a4f6e83">

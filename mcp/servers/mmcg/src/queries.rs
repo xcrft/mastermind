@@ -4318,13 +4318,14 @@ fn remove_brief_candidate(packet: &mut BriefPacket) -> bool {
                 }
             }
             BriefSection::Changes => {
-                if packet.changes.symbols.items.pop().is_some() {
-                    packet.omitted.changed_symbols.budget =
-                        packet.omitted.changed_symbols.budget.saturating_add(1);
-                    true
-                } else if packet.changes.files.items.pop().is_some() {
+                if packet.changes.files.items.len() > packet.changes.symbols.items.len() {
+                    packet.changes.files.items.pop();
                     packet.omitted.changed_files.budget =
                         packet.omitted.changed_files.budget.saturating_add(1);
+                    true
+                } else if packet.changes.symbols.items.pop().is_some() {
+                    packet.omitted.changed_symbols.budget =
+                        packet.omitted.changed_symbols.budget.saturating_add(1);
                     true
                 } else {
                     false
@@ -9855,6 +9856,34 @@ mod tests {
         assert!(!encoded.contains("excerpt"));
         assert!(!encoded.contains("signature"));
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn brief_keeps_both_change_prefixes_when_one_row_of_each_fits() {
+        let (root, store) = brief_repo("brief-change-prefixes");
+        let size = |packet: &BriefPacket| {
+            let rows = packet.changes.files.items.len() + packet.changes.symbols.items.len();
+            Ok(4 * (1_000 + rows))
+        };
+        let full = brief(&store, &root, "HEAD", BriefRole::Planner, 8_000, &size).unwrap();
+        assert_eq!(full.changes.files.returned, 2);
+        assert_eq!(full.changes.symbols.returned, 2);
+        for (budget, files, symbols) in [(1_002, 1, 1), (1_001, 1, 0), (1_000, 0, 0)] {
+            let result = brief(&store, &root, "HEAD", BriefRole::Planner, budget, &size).unwrap();
+            assert_eq!(
+                result.changes.files.items,
+                full.changes.files.items[..files]
+            );
+            assert_eq!(
+                result.changes.symbols.items,
+                full.changes.symbols.items[..symbols]
+            );
+            assert_eq!(result.omitted.changed_files.budget, 2 - files as u32);
+            assert_eq!(result.omitted.changed_symbols.budget, 2 - symbols as u32);
+            assert_eq!(result.budget.estimated_tokens, budget);
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

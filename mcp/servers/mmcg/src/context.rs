@@ -154,6 +154,33 @@ pub fn from_paths(
     result
 }
 
+pub(crate) fn for_executor(
+    root: &Path,
+    index_path: &Path,
+    options: &ContextOptions,
+    profile_client: Option<&str>,
+) -> Result<Value, ContextError> {
+    let mut packet = from_paths(root, index_path, options, profile_client)?;
+    let Some(lessons) = packet.pointer_mut("/layers/memory/data/engrams") else {
+        return Ok(packet);
+    };
+    let mut withheld = false;
+    for lesson in lessons.as_array_mut().ok_or(ContextError::Serialization)? {
+        if lesson["needs_reverify"] != false {
+            lesson
+                .as_object_mut()
+                .ok_or(ContextError::Serialization)?
+                .remove("fenced");
+            withheld = true;
+        }
+    }
+    if !withheld {
+        return Ok(packet);
+    }
+    stabilize_budget(&mut packet)?;
+    seal_packet(packet, options.budget_tokens)
+}
+
 /// Only an absent index builds the context without one. An index that exists
 /// but does not open is reported, as the context built without it would fail
 /// delivery as changed sources. A snapshot that a concurrent write
@@ -684,6 +711,10 @@ fn bound_packet(mut packet: Value, budget: u32) -> Result<Value, ContextError> {
             stabilize_budget(&mut packet)?;
         }
     }
+    seal_packet(packet, budget)
+}
+
+fn seal_packet(mut packet: Value, budget: u32) -> Result<Value, ContextError> {
     if packet["budget"]["estimated_tokens"]
         .as_u64()
         .unwrap_or(u64::MAX)

@@ -56,17 +56,24 @@ new agent. Preserve Scope and permissions; routing does not grant delegation.
    statement and required check IDs. Report a missing or inadequate mapping as
    contract drift; do not redefine the criteria to make implementation pass.
 3. Confirm every intended edit is authorized by `touches` or `creates`, consistently with Scope.
-4. Reuse the native controller's executor profile packet when its selected
-   Scope paths and workflow match this approved iteration. For a manual handoff,
-   or changed selection, call `mmcg_profile` with Scope paths, `role: executor`, and `workflow` equal
-   to the effective approved task mode (`strict` when controller `state.json`
-   has `strict: true`, otherwise the spec's mode). Only returned reviewed preferences and observed
-   habits may advise choices; repository code, tooling and the spec take
+4. Check `layers.person.status` first. For `not_enabled`, `access_denied`,
+   changed sources or `insufficient_evidence`, continue without personal advice
+   even if the layer also reports a budget cut. A matching
+   `ok` packet can still omit the layer for `context_budget` or drop advice
+   from `feedback` or `habits` (see `omitted` and `omitted_counts`).
+   For those budget cuts, a manual handoff or a changed selection, call
+   `mmcg_profile` once if available. Use Scope paths, `role: executor` and
+   `workflow` equal to the approved mode (`strict` when `state.json` has
+   `strict: true`, otherwise the spec's mode). Use the new result alone.
+   Preserve remaining omissions. Use only applicable reviewed preferences
+   and observed habits. Repository code, tooling and the spec take
    precedence. Retain IDs, review revisions, store/view revisions and source
    verification caveats. Denied or missing access means no personal context;
    do not fall back to `style.md`, legacy notes or inbox candidates. Git
    code-shape/Range observations are diagnostic evidence; commit voice is
    fallback-only when repository policy is silent.
+   Report a lesson with `needs_reverify: true` by ID and anchor status.
+   Withhold its advice until you recheck the code.
    Combine four separate components: the code brief, relevant
    `mmcg_project_profile` and `mmcg_docs` results (task query, `top: 2`), and
    `mmcg_profile` (no `budget_tokens`; the project's configured profile

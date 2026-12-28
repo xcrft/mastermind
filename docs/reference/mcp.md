@@ -339,6 +339,11 @@ source bodies, signatures, literals and history excerpts are left out.
 | `executor` | changes, API crossings, tests, callers, history |
 | `auditor` | tests, API crossings, callers, changes, history |
 
+Within changes, files and symbols each keep a prefix of their original order.
+The builder trims the longer list first. On a tie it trims symbols, so the
+last file survives when only one row fits. The role order still applies
+between sections. A larger response budget cannot recover a source limit.
+
 The budget estimate is `ceil(serialized MCP tool-result bytes / 4)`, counting
 the JSON text and the structured copy. An incomplete change-file scope sets
 `scope_incomplete_reason`.

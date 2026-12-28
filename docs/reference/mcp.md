@@ -277,9 +277,16 @@ another language alone does not link to an ordinary Rust function.
 
 In conventional Rust `src/` and `tests/` trees the graph uses module privacy
 to exclude unrelated callers of private functions and inherent methods.
-Child modules can still call them. For `Type::method()`, a local definition,
-import or explicit `crate::` path can identify a different inherent method.
-Unresolved aliases, `Self` and trait implementations can still match by name.
+Child modules can still call them. For `Type::method()`, the graph checks
+whether another type defines that inherent method. It follows `crate::`
+paths, named imports and `use super::*` across inline and file modules.
+For example, after `use super::cache`, a call to `cache::Reader::load()`
+can exclude `Writer::load()`. A nearer binding or a competing wildcard
+stops the lookup through `super::*`.
+
+This lookup uses indexed declarations. It cannot see a `type` alias that
+shadows a wildcard import. Unresolved names, `Self` and trait implementations
+can still match by name.
 
 For calls from Rust binaries and integration tests, change impact reads
 `Cargo.toml` in packages with an indexed `src/lib.rs` or `src/main.rs`. It uses
@@ -300,13 +307,16 @@ change. The `dispatch` object gives the Cargo `binary`, the space-separated
 `command` (for example `bundle write-file`) and the `handler` symbol with its
 file and line. The result omits the argument list.
 
-The handler must be a changed function or a caller within `depth`. A launch
-adds one terminal step to the test path. At depth 3, a test can therefore
+The handler must itself have changed or call a changed symbol within
+`depth`. A launch adds one terminal step to the test path. At depth 3, a test can
 appear at depth 4. This does not extend the caller walk. A test with a
 shorter path keeps its rank and both kinds of evidence.
 
 The query matches a conventional Cargo `src/main.rs` target to clap
-subcommand match arms. It follows literal arguments through local helpers
+subcommand match arms. A direct call such as `Reader::load()` in an arm
+can identify an inherent method when `main.rs` explicitly imports the type
+from the package library. Calls inside additional branches and ambiguous
+owners can be missed. The scan follows literal arguments through local helpers
 in `tests/` and looks for `std::process::Command` launches using
 `env!("CARGO_BIN_EXE_…")` with `output`, `status` or `spawn`. It checks simple
 forwarded boolean flags on an unambiguous path. Copied executables, dynamic

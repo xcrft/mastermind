@@ -10930,6 +10930,98 @@ fn ordinary_and_cli() {
     }
 
     #[test]
+    fn change_impact_binds_a_cli_method_to_its_imported_library_type() {
+        let source = r#"pub struct Reader;
+impl Reader {
+    pub fn load() -> u8 { 1 }
+}
+pub struct Cache;
+impl Cache { pub fn load() -> u8 { 3 } }
+"#;
+        let root = impact_repo(
+            "cli_method_owner",
+            &[
+                ("Cargo.toml", "[package]\nname='tool'\n"),
+                ("src/lib.rs", source),
+                (
+                    "src/main.rs",
+                    r#"use clap::{Parser, Subcommand};
+use tool::Reader;
+use tool::Reader as Alias;
+use tool::Cache;
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand)]
+enum Action { Read, Alias, Cached, Shadow, Conditional }
+fn main() {
+    let cli = Cli::parse();
+    match cli.action {
+        Action::Read => { Reader::load(); }
+        Action::Alias => { Alias::load(); }
+        Action::Cached => { Cache::load(); }
+        Action::Shadow => {
+            use tool::Cache as Reader;
+            Reader::load();
+        }
+        Action::Conditional => {
+            if std::env::var_os("ENABLED").is_some() { Reader::load(); }
+        }
+    }
+}
+"#,
+                ),
+                (
+                    "tests/launch.rs",
+                    r#"use std::process::Command;
+fn launch(cmd: &str) { Command::new(env!("CARGO_BIN_EXE_tool")).arg(cmd).output().unwrap(); }
+#[test]
+fn read() { launch("read"); }
+#[test]
+fn alias() { launch("alias"); }
+#[test]
+fn cached() { launch("cached"); }
+#[test]
+fn shadow() { launch("shadow"); }
+#[test]
+fn conditional() { launch("conditional"); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/lib.rs", &source.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "cli_method_owner");
+        let tests = change_impact(&store, &root, "HEAD", 1, 100).unwrap().tests;
+        let calls: Vec<_> = tests
+            .items
+            .iter()
+            .flat_map(|test| {
+                test.evidence.iter().filter_map(|edge| {
+                    let call = edge.dispatch.as_ref()?;
+                    Some((
+                        test.symbol.name.as_str(),
+                        call.command.as_str(),
+                        call.handler.kind.as_str(),
+                        call.handler.name.as_str(),
+                        call.handler.line,
+                        test.minimum_depth,
+                    ))
+                })
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("read", "read", "method", "load", 3, Some(1)),
+                ("alias", "alias", "method", "load", 3, Some(1)),
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn change_impact_limits_a_forwarded_cli_edge_to_the_guarded_seed() {
         let baseline = r#"pub struct Config { pub publish: bool, pub dry_run: bool }
 pub fn submit() -> u8 { 1 }
@@ -11498,6 +11590,100 @@ fn via_trait() {
         assert!(seeds("wrong_owner").is_empty());
         assert!(seeds("wrong_import").is_empty());
         assert!(seeds("wrong_path").is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_follows_rust_method_owners_through_parent_imports() {
+        let reader = "pub struct Reader;\nimpl Reader {\n    pub fn load() -> u8 { 1 }\n}\n";
+        let root = impact_repo(
+            "parent_imports",
+            &[
+                ("src/lib.rs", "mod reader;\nmod codec;\nmod worker;\n"),
+                ("src/reader.rs", reader),
+                ("src/codec/mod.rs", "pub mod cache;\nmod client;\n"),
+                (
+                    "src/codec/cache.rs",
+                    r#"pub struct Cache;
+impl Cache { pub fn load() -> u8 { 3 } }
+mod tests {
+    use super::*;
+    #[test]
+    fn local_glob() { Cache::load(); }
+}
+"#,
+                ),
+                (
+                    "src/codec/client.rs",
+                    r#"use super::cache::{self, Cache};
+fn cached() -> u8 { cache::Cache::load() }
+mod tests {
+    use super::*;
+    #[test]
+    fn parent_import() { Cache::load(); }
+    #[test]
+    fn module_import() { cached(); }
+    #[test]
+    fn local_alias() {
+        use crate::reader::Reader as Cache;
+        Cache::load();
+    }
+}
+"#,
+                ),
+                (
+                    "src/worker.rs",
+                    "use crate::codec::cache::Cache;\nmod child;\n",
+                ),
+                (
+                    "src/worker/child.rs",
+                    r#"use super::*;
+mod tests {
+    use super::*;
+    #[test]
+    fn inherited_twice() { Cache::load(); }
+}
+mod shadow {
+    use super::*;
+    use crate::reader::Reader as Cache;
+    #[test]
+    fn named_alias() { Cache::load(); }
+}
+mod uncertain {
+    use super::*;
+    use crate::reader::*;
+    #[test]
+    fn competing_globs() { Cache::load(); }
+    #[test]
+    fn real_owner() { Reader::load(); }
+}
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/reader.rs", &reader.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "parent_imports");
+        let (page, next) = paged_test_impact(&store, &root, 3, TestCursor::default()).unwrap();
+        assert!(next.is_none());
+        let depths: BTreeMap<_, _> = page
+            .tests
+            .items
+            .iter()
+            .map(|case| (case.symbol.name.as_str(), case.minimum_depth))
+            .collect();
+        assert_eq!(
+            depths,
+            BTreeMap::from([
+                ("competing_globs", Some(1)),
+                ("inherited_twice", None),
+                ("local_alias", Some(1)),
+                ("local_glob", None),
+                ("module_import", None),
+                ("named_alias", Some(1)),
+                ("parent_import", None),
+                ("real_owner", Some(1)),
+            ])
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

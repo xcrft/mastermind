@@ -101,6 +101,7 @@ fn command(
     Some(words.join(" "))
 }
 
+#[derive(Clone)]
 struct Target<'a> {
     symbol: SymbolEvidence,
     depth: u32,
@@ -146,26 +147,34 @@ fn resolve(bin: &Binary, caller: &str, call: &str) -> String {
 type Targets<'a> = BTreeMap<String, Target<'a>>;
 
 fn targets<'a>(
+    scan: &Scan<'_>,
     bin: &Binary,
+    main: &str,
     seeds: &'a [SeedEvidence],
     impacts: &'a [ImpactedSymbol],
-) -> Targets<'a> {
+) -> Result<Targets<'a>> {
     let mut targets = Targets::new();
     let mut ambiguous = BTreeSet::new();
-    let mut add = |item: Target<'a>| {
-        let Some(path) = module(bin, &item.symbol.file) else {
-            return;
-        };
-        if item.symbol.kind != "function" {
-            return;
-        }
-        let key = qualify(path, &item.symbol.name);
+    let mut methods = BTreeMap::new();
+    let mut register = |key: String, item: Target<'a>| {
         if let Some(prev) = targets.get(&key) {
             if prev.symbol != item.symbol {
                 ambiguous.insert(key);
             }
         } else {
             targets.insert(key, item);
+        }
+    };
+    let mut add = |item: Target<'a>| {
+        let Some(path) = module(bin, &item.symbol.file) else {
+            return;
+        };
+        match item.symbol.kind.as_str() {
+            "function" => register(qualify(path, &item.symbol.name), item),
+            "method" => {
+                methods.entry(item.symbol.clone()).or_insert(item);
+            }
+            _ => (),
         }
     };
     for seed in seeds.iter().filter(|s| s.change != "removed") {
@@ -188,8 +197,21 @@ fn targets<'a>(
             seeds: &hit.seeds,
         });
     }
+    if let Some(library) = bin.library.as_deref().filter(|_| !methods.is_empty()) {
+        let calls = scan
+            .store
+            .rust_imported_method_calls(main, library, super::LINK_LIMIT + 1)?;
+        if calls.len() > super::LINK_LIMIT {
+            return Err(Failure::Limit);
+        }
+        for (path, method) in calls {
+            if let Some(target) = methods.get(&super::super::symbol_evidence(&method)) {
+                register(path, target.clone());
+            }
+        }
+    }
     targets.retain(|name, _| !ambiguous.contains(name));
-    targets
+    Ok(targets)
 }
 
 fn aliases(
@@ -299,6 +321,39 @@ fn required_flags<'a>(
     Ok(Vec::new())
 }
 
+fn direct_method_call(source: &Source, call: Node<'_>, arm: Node<'_>) -> bool {
+    let Some((owner, _)) = source.field(call, "function").split_once("::") else {
+        return false;
+    };
+    let mut in_arm = true;
+    for parent in std::iter::successors(call.parent(), |n| n.parent()) {
+        if parent == arm {
+            in_arm = false;
+        }
+        match parent.kind() {
+            "block" => {
+                if children(parent).any(|n| match n.kind() {
+                    "use_declaration" => {
+                        nodes(n, "use_wildcard").next().is_some()
+                            || nodes(n, "identifier").any(|id| source.text(id) == owner)
+                    }
+                    "type_item" | "struct_item" | "enum_item" | "mod_item" => {
+                        source.field(n, "name") == owner
+                    }
+                    _ => false,
+                }) {
+                    return false;
+                }
+            }
+            "try_expression" | "let_declaration" | "expression_statement" => (),
+            _ if in_arm => return false,
+            "function_item" => break,
+            _ => (),
+        }
+    }
+    !in_arm
+}
+
 pub(super) fn affected(
     scan: &mut Scan<'_>,
     bin: &Binary,
@@ -306,11 +361,11 @@ pub(super) fn affected(
     impacts: &[ImpactedSymbol],
 ) -> Result<Routes> {
     let mut routes = Routes::default();
-    let targets = targets(bin, seeds, impacts);
+    let main = format!("{}src/main.rs", bin.dir);
+    let targets = targets(scan, bin, &main, seeds, impacts)?;
     if targets.is_empty() {
         return Ok(routes);
     }
-    let main = format!("{}src/main.rs", bin.dir);
     let Some(source) = scan.module(&main)? else {
         return Ok(routes);
     };
@@ -387,6 +442,12 @@ pub(super) fn affected(
                 let Some(handler) = targets.get(aliases.get(&name).unwrap_or(&name)) else {
                     continue;
                 };
+                if handler.symbol.kind == "method"
+                    && (source.field(call, "function") != name
+                        || !direct_method_call(&source, call, arm))
+                {
+                    continue;
+                }
                 let bools = nodes(call, "shorthand_field_initializer")
                     .map(|n| source.text(n))
                     .filter(|n| flags.contains(n))

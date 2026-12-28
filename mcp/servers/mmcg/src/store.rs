@@ -1109,7 +1109,7 @@ const RUST_IMPACT_BINDINGS_SQL: &str = "
                SELECT owners.path FROM owners JOIN symbols m ON m.id = owners.id
                WHERE m.kind = 'module') AS modules
         FROM symbols f INDEXED BY idx_symbols_name
-        WHERE f.language = 'rust' AND f.kind IN ('function', 'impl')
+        WHERE f.language = 'rust' AND f.kind IN ('function', 'impl', 'mod')
           AND instr('/' || f.file_path, '/src/') > 0
     ),
     rust_item_paths AS NOT MATERIALIZED (
@@ -1123,6 +1123,20 @@ const RUST_IMPACT_BINDINGS_SQL: &str = "
     ),
     rust_paths AS NOT MATERIALIZED (
         SELECT * FROM rust_item_paths WHERE kind = 'function'
+    ),
+    rust_modules AS MATERIALIZED (
+        SELECT id, parent_id, substr(path, 1, length(path)-length(name)-2) AS parent_path,
+               root || replace(substr(path, 8), '::', '/') AS stem
+        FROM rust_item_paths WHERE kind = 'mod' AND modules IS NOT NULL
+    ),
+    rust_parents AS MATERIALIZED (
+        SELECT id, parent_id, parent_path FROM rust_modules
+        UNION ALL
+        SELECT file.id, min(m.parent_id), min(m.parent_path)
+        FROM rust_modules m CROSS JOIN symbols file INDEXED BY idx_symbols_file
+          ON file.file_path IN (m.stem || '.rs', m.stem || '/mod.rs')
+        WHERE file.kind = 'module'
+        GROUP BY file.id HAVING count(*) = 1
     ),
     rust_external_paths AS NOT MATERIALIZED (
         SELECT r.id, r.name, c.consumer, c.name AS crate_name, c.name || substr(r.path, 6) AS path
@@ -1154,7 +1168,7 @@ const RUST_IMPACT_BINDINGS_SQL: &str = "
     file_imports AS MATERIALIZED (
         SELECT file.file_path, i.line, i.to_name, i.to_path
         FROM edges i INDEXED BY idx_edges_kind JOIN symbols file ON file.id = i.from_id
-        WHERE i.kind = 'imports' AND file.kind = 'module'
+        WHERE i.kind = 'imports' AND file.kind = 'module' AND file.language = 'rust'
     ),
     rust_imports AS NOT MATERIALIZED (
         SELECT scope.id AS scope_id, i.to_name AS name, i.to_path AS path
@@ -1201,14 +1215,34 @@ const RUST_IMPACT_METHOD_SQL: &str = "
                   AND method.kind = 'method' AND method.name = e.to_name
                   AND ((e.to_path = other.path || '::' || e.to_name
                         AND substr(s.file_path, 1, length(other.root)) = other.root)
-                    OR (e.to_path = other.name || '::' || e.to_name AND (
-                        SELECT CASE count(*)
-                            WHEN 0 THEN other.parent_id IN (s.parent_id, enclosing.parent_id)
-                            ELSE min(i.path = other.path AND substr(s.file_path, 1, length(other.root)) = other.root)
-                        END
-                        FROM rust_imports i
-                        WHERE i.scope_id IN (s.id, s.parent_id, enclosing.parent_id) AND i.name = e.to_type
-                    )))
+                    OR EXISTS (
+                        WITH RECURSIVE visible(id, binding) AS (
+                            SELECT coalesce(enclosing.parent_id, s.parent_id),
+                                   substr(e.to_path, 1, instr(e.to_path, '::')-1)
+                            UNION
+                            SELECT p.parent_id, v.binding
+                            FROM visible v JOIN rust_parents p ON p.id = v.id
+                            WHERE (SELECT count(*) = 1 AND min(i.scope_id) = v.id AND min(i.path) = 'super::*'
+                                   FROM rust_imports i WHERE i.scope_id IN (s.id, v.id)
+                                     AND i.name IN (v.binding, '*'))
+                              AND NOT EXISTS (SELECT 1 FROM symbols local INDEXED BY idx_symbols_parent
+                                              WHERE local.parent_id = v.id AND local.name = v.binding
+                                                AND local.kind IN ('struct', 'enum', 'trait', 'mod'))
+                        )
+                        SELECT 1 FROM visible v LEFT JOIN rust_parents p ON p.id = v.id
+                        WHERE (
+                            SELECT CASE count(*)
+                                WHEN 0 THEN other.parent_id = v.id
+                                    AND e.to_path = other.name || '::' || e.to_name
+                                ELSE min(substr(s.file_path, 1, length(other.root)) = other.root
+                                    AND CASE WHEN i.path GLOB 'super::*' THEN p.parent_path || substr(i.path, 6)
+                                             ELSE i.path END || substr(e.to_path, length(i.name)+1)
+                                        = other.path || '::' || e.to_name)
+                            END
+                            FROM rust_imports i
+                            WHERE i.scope_id IN (s.id, v.id) AND i.name = v.binding
+                        )
+                    ))
             )
         ELSE 1
     END";
@@ -1259,7 +1293,7 @@ const RUST_IMPACT_NAME_SQL: &str = "
                       WHEN 1 THEN min(i.path) || substr(e.to_path, length(i.name)+1)
                   END
                   FROM rust_imports i WHERE i.scope_id IN (s.id, s.parent_id)
-                    AND (i.name = e.to_path OR substr(e.to_path, 1, length(i.name)+2) = i.name || '::')
+                    AND i.name = substr(e.to_path, 1, instr(e.to_path || '::', '::')-1)
             )
             SELECT count(*) FROM called CROSS JOIN rust_external_paths r
             WHERE r.name = e.to_name
@@ -8228,6 +8262,44 @@ impl Store {
             }
             Ok((total.clamp(0, i64::from(u32::MAX)) as u32, impact))
         })
+    }
+
+    pub(crate) fn rust_imported_method_calls(
+        &self,
+        main: &str,
+        library: &str,
+        limit: usize,
+    ) -> SqlResult<Vec<(String, Symbol)>> {
+        let sql = format!(
+            "WITH RECURSIVE {RUST_IMPACT_BINDINGS_SQL},
+             imports AS MATERIALIZED (
+                 SELECT i.name, min(i.path) AS path
+                 FROM symbols file JOIN rust_imports i ON i.scope_id = file.id
+                 WHERE file.file_path = ?1 AND file.kind = 'module'
+                   AND NOT EXISTS (SELECT 1 FROM symbols local WHERE local.parent_id = file.id
+                                   AND local.kind = 'mod' AND local.name = ?2)
+                 GROUP BY i.name HAVING count(DISTINCT i.path) = 1
+             )
+             SELECT {SYMBOL_COLS_S}, e.to_path
+             FROM imports i
+             CROSS JOIN rust_inherent owner ON i.path = ?2 || substr(owner.path, 6)
+             CROSS JOIN symbols s INDEXED BY idx_symbols_parent ON s.parent_id = owner.id
+             CROSS JOIN edges e INDEXED BY idx_edges_calls_to_name ON e.to_name = s.name
+             CROSS JOIN symbols caller ON caller.id = e.from_id
+             WHERE owner.root || 'main.rs' = ?1 AND s.file_path != ?1 AND s.kind = 'method'
+               AND caller.file_path = ?1 AND e.kind = 'calls' AND e.target_kind = 'scoped'
+               AND e.to_path = i.name || '::' || s.name
+               AND EXISTS (SELECT 1 FROM symbols ty INDEXED BY idx_symbols_name
+                           WHERE ty.name = owner.name AND ty.parent_id = owner.parent_id
+                             AND ty.kind IN ('struct', 'enum'))
+             GROUP BY e.to_path HAVING count(DISTINCT s.id) = 1
+             LIMIT ?3"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![main, library, limit as i64], |row| {
+            Ok((row.get(9)?, Self::row_to_symbol(row)?))
+        })?;
+        rows.collect()
     }
 
     pub fn scoped_paths_in_components(

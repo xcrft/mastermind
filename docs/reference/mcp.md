@@ -260,6 +260,13 @@ The heuristic scan stops at 50,000 component paths, 50,000 candidate rows
 or 16 MiB of test names, paths and kinds. Exceeding any bound produces
 `heuristic_work_limit`. Graph results remain available within their own limits.
 
+The graph shares caller links across changed symbols and keeps the shortest
+distance for each pair of seed and caller. Repeated calls and multiple paths
+to the same caller count once per seed. Above 5,000 pairs, or if the walk
+exhausts its budget (2 seconds or 250,000 SQLite progress ticks), the result
+reports `graph_work_limit` and omits the incomplete graph. Use a smaller diff
+or a lower `depth` for a narrower analysis. Changing `top` only limits output.
+
 For Rust, change impact starts from the changed declaration when it is still
 indexed. The graph checks each call or reference before following its callers.
 It can distinguish local functions, associated functions, imports and explicit
@@ -267,6 +274,12 @@ It can distinguish local functions, associated functions, imports and explicit
 `crate::storage::tests::reset()` does not link to a change in
 `queries::tests` when the index identifies the owning module. A call in
 another language alone does not link to an ordinary Rust function.
+
+In conventional Rust `src/` and `tests/` trees the graph uses module privacy
+to exclude unrelated callers of private functions and inherent methods.
+Child modules can still call them. For `Type::method()`, a local definition,
+import or explicit `crate::` path can identify a different inherent method.
+Unresolved aliases, `Self` and trait implementations can still match by name.
 
 For calls from Rust binaries and integration tests, change impact reads
 `Cargo.toml` in packages with an indexed `src/lib.rs` or `src/main.rs`. It uses

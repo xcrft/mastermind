@@ -5467,11 +5467,9 @@ pub fn explain(
     })
 }
 
-/// Served by the same guarded, visited-set walk as `change_impact`'s
-/// many-seed call (`Store::impact_of_many`) — single-seed here. Terminates on
-/// cyclic call graphs (the visited set prevents revisiting a symbol id within
-/// a path) and is bounded by `IMPACT_ROW_LIMIT` rows — part of the tool's
-/// documented contract, surfaced with exact `total` coverage.
+/// Uses the same bounded walk as `change_impact` for one seed. Each depth
+/// keeps distinct hits, so cycles can revisit a symbol at a later depth.
+/// The result reports the shortest distance and the total before the row cap.
 pub fn impact(
     store: &Store,
     name: &str,
@@ -11371,6 +11369,135 @@ fn nested_call() { crate::nested::helpers::other(); }
             sources("both"),
             BTreeSet::from(["src/left.rs", "src/right/mod.rs"])
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_limits_private_rust_methods_to_their_module_tree() {
+        let local = r#"struct Scan<'a>(&'a str);
+impl Scan<'_> {
+    fn read(&self) -> u8 { 1 }
+    fn value(&self) -> u8 { self.read() }
+}
+#[test]
+fn in_module() { Scan("").value(); }
+mod child;
+"#;
+        let root = impact_repo(
+            "private_tree",
+            &[
+                ("src/lib.rs", "mod local;\nmod remote;\n"),
+                ("src/local.rs", local),
+                (
+                    "src/local/child.rs",
+                    "#[test]\nfn in_child() { super::Scan(\"\").read(); }\n",
+                ),
+                (
+                    "src/remote.rs",
+                    r#"struct Scan;
+impl Scan {
+    fn new() -> Self { Scan }
+    fn read(&self) { std::fs::read("file").unwrap(); }
+}
+fn unrelated() { Scan::new().read(); }
+#[test]
+fn across_modules() { unrelated(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/local.rs", &local.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "private_tree");
+        let (page, next) = paged_test_impact(&store, &root, 3, TestCursor::default()).unwrap();
+        assert_eq!(page.tests.total, Some(3));
+        assert!(next.is_none());
+        let depths: BTreeMap<_, _> = page
+            .tests
+            .items
+            .iter()
+            .map(|case| (case.symbol.name.as_str(), case.minimum_depth))
+            .collect();
+        assert_eq!(depths["in_child"], Some(1));
+        assert_eq!(depths["in_module"], Some(2));
+        assert_eq!(depths["across_modules"], None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_respects_rust_owners_without_losing_aliases_or_trait_methods() {
+        let source = r#"pub struct Reader;
+impl Reader {
+    pub fn open() -> u8 { 1 }
+    pub fn current() -> u8 { Self::open() }
+}
+pub trait Inspect { fn inspect(&self) -> u8; }
+impl Inspect
+    for Reader {
+    fn inspect(&self) -> u8 { 1 }
+}
+"#;
+        let root = impact_repo(
+            "rust_owners",
+            &[
+                ("src/reader.rs", source),
+                (
+                    "src/lib.rs",
+                    r#"mod reader;
+struct Other;
+impl Other { fn open() -> u8 { 3 } }
+#[test]
+fn wrong_owner() { Other::open(); }
+mod local_owner {
+    use crate::Other;
+    #[test]
+    fn wrong_import() { Other::open(); }
+    #[test]
+    fn wrong_path() { crate::Other::open(); }
+}
+mod nested {
+    use crate::reader::Reader as Other;
+    #[test]
+    fn imported() { Other::open(); }
+}
+mod by_type {
+    type Other = crate::reader::Reader;
+    #[test]
+    fn type_alias() { Other::open(); }
+}
+#[test]
+fn via_self() { reader::Reader::current(); }
+#[test]
+fn via_trait() {
+    use reader::Inspect;
+    let r = reader::Reader;
+    r.inspect();
+}
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/reader.rs", &source.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "rust_owners");
+        let response = change_impact(&store, &root, "HEAD", 2, 100).unwrap();
+        let seeds = |name| {
+            response
+                .tests
+                .items
+                .iter()
+                .find(|t| t.symbol.name == name)
+                .unwrap()
+                .evidence
+                .iter()
+                .filter_map(|e| e.seed.as_ref().map(|seed| seed.name.as_str()))
+                .collect::<BTreeSet<_>>()
+        };
+        assert!(seeds("imported").contains("open"));
+        assert!(seeds("type_alias").contains("open"));
+        assert!(seeds("via_self").contains("open"));
+        assert!(seeds("via_trait").contains("inspect"));
+        assert!(seeds("wrong_owner").is_empty());
+        assert!(seeds("wrong_import").is_empty());
+        assert!(seeds("wrong_path").is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

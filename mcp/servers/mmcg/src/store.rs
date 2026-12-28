@@ -1095,8 +1095,8 @@ const EDGE_TYPE_MATCH_SQL: &str = "e.target_kind IS NULL OR target.kind IN
     ('struct', 'enum', 'trait', 'impl', 'type', 'type_alias', 'mod')";
 
 const RUST_IMPACT_BINDINGS_SQL: &str = "
-    rust_functions AS NOT MATERIALIZED (
-        SELECT f.id, f.name, f.parent_id,
+    rust_items AS NOT MATERIALIZED (
+        SELECT f.id, f.name, f.kind, f.parent_id,
                substr(f.file_path, 1, instr('/' || f.file_path, '/src/') + 3) AS root,
                substr(f.file_path, instr('/' || f.file_path, '/src/') + 4) AS relative,
                (WITH RECURSIVE owners(id, path) AS (
@@ -1109,17 +1109,20 @@ const RUST_IMPACT_BINDINGS_SQL: &str = "
                SELECT owners.path FROM owners JOIN symbols m ON m.id = owners.id
                WHERE m.kind = 'module') AS modules
         FROM symbols f INDEXED BY idx_symbols_name
-        WHERE f.language = 'rust' AND f.kind = 'function'
+        WHERE f.language = 'rust' AND f.kind IN ('function', 'impl')
           AND instr('/' || f.file_path, '/src/') > 0
     ),
-    rust_paths AS NOT MATERIALIZED (
-        SELECT id, name, parent_id, modules, root, relative,
+    rust_item_paths AS NOT MATERIALIZED (
+        SELECT id, name, kind, parent_id, modules, root, relative,
             'crate::' || CASE
                 WHEN relative IN ('lib.rs', 'main.rs') THEN ''
                 WHEN substr(relative, -7) = '/mod.rs' THEN replace(substr(relative, 1, length(relative)-7), '/', '::') || '::'
                 ELSE replace(substr(relative, 1, length(relative)-3), '/', '::') || '::' END
             || modules || name AS path
-        FROM rust_functions
+        FROM rust_items
+    ),
+    rust_paths AS NOT MATERIALIZED (
+        SELECT * FROM rust_item_paths WHERE kind = 'function'
     ),
     rust_external_paths AS NOT MATERIALIZED (
         SELECT r.id, r.name, c.consumer, c.name AS crate_name, c.name || substr(r.path, 6) AS path
@@ -1140,16 +1143,75 @@ const RUST_IMPACT_BINDINGS_SQL: &str = "
         JOIN symbols p ON p.id = f.parent_id
         WHERE f.kind = 'function' OR (f.kind = 'method' AND p.kind = 'impl')
     ),
+    rust_inherent AS MATERIALIZED (
+        SELECT m.id, m.name, m.parent_id, t.path, t.root
+        FROM symbols m LEFT JOIN rust_item_paths t ON t.id = m.id AND t.name = m.name
+        WHERE m.kind = 'impl' AND m.language = 'rust'
+          AND (substr(m.signature, -length(m.name)-5) = 'impl ' || m.name OR
+               (m.signature GLOB 'impl ' || m.name || '<*>'
+                AND substr(m.signature, length(m.name)+6) NOT GLOB '*[^a-zA-Z0-9_<>,'']*'))
+    ),
+    file_imports AS MATERIALIZED (
+        SELECT file.file_path, i.line, i.to_name, i.to_path
+        FROM edges i INDEXED BY idx_edges_kind JOIN symbols file ON file.id = i.from_id
+        WHERE i.kind = 'imports' AND file.kind = 'module'
+    ),
     rust_imports AS NOT MATERIALIZED (
         SELECT scope.id AS scope_id, i.to_name AS name, i.to_path AS path
-        FROM symbols scope
-        JOIN symbols file ON file.file_path = scope.file_path AND file.kind = 'module'
-        JOIN edges i INDEXED BY idx_edges_from ON i.from_id = file.id AND i.kind = 'imports'
+        FROM symbols scope CROSS JOIN file_imports i ON i.file_path = scope.file_path
         WHERE i.line BETWEEN scope.line_start AND scope.line_end
           AND NOT EXISTS (SELECT 1 FROM symbols inner_scope INDEXED BY idx_symbols_parent
                           WHERE inner_scope.parent_id = scope.id
                             AND i.line BETWEEN inner_scope.line_start AND inner_scope.line_end)
     )";
+
+const RUST_IMPACT_VISIBLE_SQL: &str = "
+    target.language IS NOT 'rust' OR s.language IS NOT 'rust'
+    OR s.file_path = target.file_path
+    OR (instr('/' || target.file_path, '/src/') = 0 AND instr('/' || target.file_path, '/tests/') = 0)
+    OR target.file_path GLOB '*/lib.rs' OR target.file_path GLOB '*/main.rs'
+    OR target.file_path GLOB '*/mod.rs'
+    OR substr(s.file_path, 1, length(target.file_path)-2)
+        = substr(target.file_path, 1, length(target.file_path)-3) || '/'
+    OR CASE
+        WHEN target.kind = 'method' AND target.signature GLOB 'fn *' THEN
+            NOT EXISTS (SELECT 1 FROM rust_inherent owner WHERE owner.id = target.parent_id)
+        WHEN target.kind = 'impl' THEN NOT EXISTS (
+            SELECT 1 FROM rust_inherent owner JOIN symbols t INDEXED BY idx_symbols_name
+              ON t.name = owner.name AND t.parent_id = owner.parent_id
+            WHERE owner.id = target.id AND t.kind IN ('struct', 'enum')
+              AND t.signature GLOB t.kind || ' *'
+        )
+        WHEN target.kind = 'function' AND target.signature GLOB 'fn *' THEN 0
+        ELSE 1
+    END";
+
+const RUST_IMPACT_METHOD_SQL: &str = "
+    target.kind != 'method' OR target.language IS NOT 'rust'
+    OR CASE
+        WHEN s.language != 'rust' THEN target.decorators IS NOT NULL
+            OR target.signature IS NULL OR instr(target.signature, 'extern') > 0
+        WHEN e.target_kind = 'scoped' AND e.to_type IS NOT NULL AND e.to_type != 'Self' THEN
+            NOT EXISTS (
+                SELECT 1 FROM rust_inherent owner
+                JOIN rust_inherent other ON other.name = e.to_type
+                JOIN symbols method INDEXED BY idx_symbols_parent ON method.parent_id = other.id
+                LEFT JOIN symbols enclosing ON enclosing.id = s.parent_id AND enclosing.kind = 'impl'
+                WHERE owner.id = target.parent_id AND owner.name != other.name
+                  AND method.kind = 'method' AND method.name = e.to_name
+                  AND ((e.to_path = other.path || '::' || e.to_name
+                        AND substr(s.file_path, 1, length(other.root)) = other.root)
+                    OR (e.to_path = other.name || '::' || e.to_name AND (
+                        SELECT CASE count(*)
+                            WHEN 0 THEN other.parent_id IN (s.parent_id, enclosing.parent_id)
+                            ELSE min(i.path = other.path AND substr(s.file_path, 1, length(other.root)) = other.root)
+                        END
+                        FROM rust_imports i
+                        WHERE i.scope_id IN (s.id, s.parent_id, enclosing.parent_id) AND i.name = e.to_type
+                    )))
+            )
+        ELSE 1
+    END";
 
 const RUST_IMPACT_TYPE_SQL: &str = "
     target.kind != 'mod' OR target.language IS NOT 'rust' OR s.language IS NOT 'rust'
@@ -1191,22 +1253,24 @@ const RUST_IMPACT_NAME_SQL: &str = "
               AND substr(s.file_path, 1, length(r.root)) = r.root
             HAVING count(*) = 1 AND min(r.id) != target.id
           ))) AND NOT EXISTS (
-            SELECT count(*) FROM rust_external_paths r
-            WHERE r.name = e.to_name
-              AND substr(s.file_path, 1, length(r.consumer)) = r.consumer
-              AND (substr(s.file_path, length(r.consumer)+1) GLOB 'src/*'
-                   OR substr(s.file_path, length(r.consumer)+1) GLOB 'tests/*')
-              AND NOT EXISTS (SELECT 1 FROM symbols m
-                              WHERE m.file_path = s.file_path AND m.kind = 'mod'
-                                AND m.name = r.crate_name)
-              AND r.path = (
+            WITH called(path) AS MATERIALIZED (
                   SELECT CASE count(DISTINCT i.path)
                       WHEN 0 THEN e.to_path
                       WHEN 1 THEN min(i.path) || substr(e.to_path, length(i.name)+1)
                   END
                   FROM rust_imports i WHERE i.scope_id IN (s.id, s.parent_id)
                     AND (i.name = e.to_path OR substr(e.to_path, 1, length(i.name)+2) = i.name || '::')
-              )
+            )
+            SELECT count(*) FROM called CROSS JOIN rust_external_paths r
+            WHERE r.name = e.to_name
+              AND substr(called.path, 1, length(r.crate_name)+2) = r.crate_name || '::'
+              AND r.path = called.path
+              AND substr(s.file_path, 1, length(r.consumer)) = r.consumer
+              AND (substr(s.file_path, length(r.consumer)+1) GLOB 'src/*'
+                   OR substr(s.file_path, length(r.consumer)+1) GLOB 'tests/*')
+              AND NOT EXISTS (SELECT 1 FROM symbols m INDEXED BY idx_symbols_name
+                              WHERE m.file_path = s.file_path AND m.kind = 'mod'
+                                AND m.name = r.crate_name)
             HAVING count(DISTINCT r.id) = 1 AND min(r.id) != target.id
           )
         ELSE 1
@@ -7940,10 +8004,9 @@ impl Store {
         })
     }
 
-    /// Transitive calls and syntactic references up to `max_depth` for seed names — the
-    /// guarded visited-set walk backing both `mmcg_impact` (single seed) and
-    /// `change_impact` (many seeds). Matches compatible name/type candidates;
-    /// subsequent steps retain the matched symbol's identity. A callback or
+    /// The bounded walk behind `mmcg_impact` and `change_impact` follows calls
+    /// and references up to `max_depth`. The first step matches seed names and types.
+    /// Subsequent steps retain the matched symbol's identity. A callback or
     /// macro reference is potential impact, not a proven runtime invocation.
     /// Bounded on three axes:
     /// seed count (≤ 200), `max_depth` (1..=10 — mirrors the `mmcg_impact`
@@ -8039,8 +8102,15 @@ impl Store {
         let depth_param = values.len() + 1;
         let limit_param = values.len() + 2;
         let lang_param = values.len() + 3;
-        let name_match = format!("({EDGE_NAME_MATCH_SQL}) AND ({RUST_IMPACT_NAME_SQL})");
-        let type_match = format!("({EDGE_TYPE_MATCH_SQL}) AND ({RUST_IMPACT_TYPE_SQL})");
+        let name_match = format!(
+            "({EDGE_NAME_MATCH_SQL}) AND ({RUST_IMPACT_VISIBLE_SQL})
+             AND ({RUST_IMPACT_METHOD_SQL}) AND ({RUST_IMPACT_NAME_SQL})"
+        );
+        let type_match = format!(
+            "({EDGE_TYPE_MATCH_SQL}) AND ({RUST_IMPACT_VISIBLE_SQL}) AND ({RUST_IMPACT_TYPE_SQL})"
+        );
+        // After the first hop, matching depends only on the target symbol. Share those
+        // links across seeds, then recover each seed's minimum depths without listing paths.
         let sql = format!(
             "WITH RECURSIVE seed(idx, name, file, line, kind) AS (VALUES {placeholders}),
              rust_crates(consumer, name, root) AS (VALUES {bindings}),
@@ -8052,8 +8122,8 @@ impl Store {
                         AND target.line_start = seed.line AND target.kind = seed.kind))
              ),
              {RUST_IMPACT_BINDINGS_SQL},
-             walk(seed, sym_id, name, depth, visited) AS (
-                 SELECT seed.idx, s.id, s.name, 1, ',' || s.id || ','
+             direct(seed, sym_id) AS MATERIALIZED (
+                 SELECT seed.idx, s.id
                  FROM seed
                  JOIN edges e INDEXED BY idx_edges_impact_to_name
                    ON e.to_name = seed.name AND e.kind IN ('calls', 'references')
@@ -8064,8 +8134,8 @@ impl Store {
                        OR EXISTS (SELECT 1 FROM seed_targets st JOIN symbols target ON target.id = st.id
                                   WHERE st.idx = seed.idx AND ({name_match}))
                    )
-               UNION ALL
-                 SELECT seed.idx, s.id, s.name, 1, ',' || s.id || ','
+               UNION
+                 SELECT seed.idx, s.id
                  FROM seed
                  JOIN edges e INDEXED BY idx_edges_impact_to_type
                    ON e.to_type = seed.name
@@ -8079,34 +8149,44 @@ impl Store {
                        OR EXISTS (SELECT 1 FROM seed_targets st JOIN symbols target ON target.id = st.id
                                   WHERE st.idx = seed.idx AND ({type_match}))
                    )
-               UNION ALL
-                 SELECT walk.seed, s.id, s.name, walk.depth + 1,
-                        walk.visited || s.id || ','
-                 FROM walk
+             ),
+             expanded(caller_of, sym_id, depth) AS MATERIALIZED (
+                 SELECT NULL, sym_id, 1 FROM direct
+               UNION
+                 SELECT target.id, s.id, f.depth + 1
+                 FROM expanded f JOIN symbols target ON target.id = f.sym_id
                  JOIN edges e INDEXED BY idx_edges_impact_to_name
-                   ON e.to_name = walk.name AND e.kind IN ('calls', 'references')
-                 JOIN symbols target ON target.id = walk.sym_id
+                   ON e.to_name = target.name AND e.kind IN ('calls', 'references')
                  JOIN symbols s ON s.id = e.from_id
-                 WHERE walk.depth < ?{depth_param}
-                   AND instr(walk.visited, ',' || s.id || ',') = 0
+                 WHERE f.depth < ?{depth_param}
+                   AND (f.depth = 1 OR NOT EXISTS (SELECT 1 FROM direct d WHERE d.sym_id = f.sym_id))
                    AND (?{lang_param} IS NULL OR s.language = ?{lang_param})
                    AND ({name_match})
-               UNION ALL
-                 SELECT walk.seed, s.id, s.name, walk.depth + 1,
-                        walk.visited || s.id || ','
-                 FROM walk
+               UNION
+                 SELECT target.id, s.id, f.depth + 1
+                 FROM expanded f JOIN symbols target ON target.id = f.sym_id
                  JOIN edges e INDEXED BY idx_edges_impact_to_type
-                   ON e.to_type = walk.name
+                   ON e.to_type = target.name
                   AND e.kind IN ('calls', 'references')
                   AND e.to_type IS NOT NULL
                   AND e.to_type <> ''
-                 JOIN symbols target ON target.id = walk.sym_id
                  JOIN symbols s ON s.id = e.from_id
-                 WHERE walk.depth < ?{depth_param}
-                   AND instr(walk.visited, ',' || s.id || ',') = 0
+                 WHERE f.depth < ?{depth_param}
+                   AND (f.depth = 1 OR NOT EXISTS (SELECT 1 FROM direct d WHERE d.sym_id = f.sym_id))
                    AND (?{lang_param} IS NULL OR s.language = ?{lang_param})
                    AND ({type_match})
-             ), minimum AS (
+             ),
+             links AS MATERIALIZED (
+                 SELECT DISTINCT caller_of, sym_id FROM expanded WHERE caller_of IS NOT NULL
+             ),
+             walk(seed, sym_id, depth) AS (
+                 SELECT seed, sym_id, 1 FROM direct
+               UNION
+                 SELECT walk.seed, links.sym_id, walk.depth + 1
+                 FROM walk JOIN links ON links.caller_of = walk.sym_id
+                 WHERE walk.depth < ?{depth_param}
+             ),
+             minimum AS (
                  SELECT seed, sym_id, MIN(depth) AS depth
                  FROM walk
                  GROUP BY seed, sym_id
@@ -14710,6 +14790,48 @@ mod tests {
             .map(|(_, rows)| rows)
             .is_ok());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn impact_of_many_collapses_repeated_edges_and_converging_cycles() {
+        let path = tmp_db("impact_diamond");
+        let store = Store::open(&path).unwrap();
+        for (i, (name, calls)) in [
+            ("left", ["alpha", "shared"]),
+            ("right", ["alpha", "beta"]),
+            ("shared", ["left", "right"]),
+            ("leaf", ["shared", "beta"]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let line = i as u32 + 1;
+            let id = store
+                .insert_symbol(name, "function", "x.py", line, line, None, None)
+                .unwrap();
+            for call in calls {
+                for site in 1..=16 {
+                    store.insert_edge(id, None, call, "calls", site).unwrap();
+                }
+            }
+        }
+        let _budget = override_impact_precision_budget(WorkBudget {
+            deadline: None,
+            op_ticks: Some(200),
+        });
+        let (total, rows) = store
+            .impact_of_many_bounded(&["alpha".into(), "beta".into()], 5, 5001, None)
+            .unwrap();
+        assert_eq!(total, 8);
+        let depths: BTreeMap<_, _> = rows
+            .iter()
+            .map(|r| ((r.seed.as_str(), r.symbol.name.as_str()), r.depth))
+            .collect();
+        assert_eq!(depths.len(), 8);
+        assert_eq!(depths[&("alpha", "leaf")], 3);
+        assert_eq!(depths[&("beta", "leaf")], 1);
+        assert_eq!(depths[&("beta", "left")], 3);
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

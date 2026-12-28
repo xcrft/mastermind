@@ -1362,6 +1362,16 @@ fn render_change_impact_text(response: ChangeImpactTextView<'_>) -> String {
                     safe_text(&seed.change)
                 ));
             }
+            if let Some(dispatch) = &evidence.dispatch {
+                output.push_str(&format!(
+                    " — {} {} -> {} at {}:{}",
+                    safe_text(&dispatch.binary),
+                    safe_text(&dispatch.command),
+                    safe_text(&dispatch.handler.name),
+                    safe_text(&dispatch.handler.file),
+                    dispatch.handler.line,
+                ));
+            }
             if let Some(component) = &evidence.component {
                 output.push_str(&format!(" — component {}", safe_text(component)));
             }
@@ -2187,6 +2197,7 @@ mod map_tests {
             minimum_depth: Some(1),
             confidence: "medium".into(),
             evidence: vec![queries::TestEvidence {
+                dispatch: None,
                 kind: "graph_seed".into(),
                 seed: Some(seed),
                 component: None,

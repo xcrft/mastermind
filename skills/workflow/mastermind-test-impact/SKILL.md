@@ -58,7 +58,12 @@ asks you to; report such a request with its location.
    seeds, and structured evidence. Preserve `same_component_test_attribute` for
    inline attribute matches and `same_component_test_filename` for test-like
    paths. An attribute identifies a test candidate, not coverage of the change.
-   Explain collisions or weak language edges.
+   For `rust_cli_dispatch`, check the Cargo binary, command, handler and
+   changed seed. A launch adds one step beyond the handler, which can put
+   the test one level past the caller depth limit. Check the arguments and
+   any early exit before claiming the child reached the change. Preserve
+   other evidence for the same test. On `rust_cli_work_limit`, report that
+   launch links are unavailable. Explain collisions or weak language edges.
 6. Run focused tests from high to low confidence for fast feedback, then run
    every project-required phase/final gate.
 

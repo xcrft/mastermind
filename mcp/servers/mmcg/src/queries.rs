@@ -3,6 +3,7 @@
 //! Wraps raw store methods with name-based lookup, structured response types,
 //! and JSON serialization for the MCP layer.
 
+mod rust_cli;
 mod rust_crates;
 
 use crate::store::{
@@ -1905,7 +1906,16 @@ pub struct TestCandidate {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CliDispatch {
+    pub binary: String,
+    pub command: String,
+    pub handler: SymbolEvidence,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TestEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<CliDispatch>,
     pub kind: String,
     pub seed: Option<SeedEvidence>,
     pub component: Option<String>,
@@ -2779,7 +2789,8 @@ pub(crate) struct CheckedSnapshotToken {
     structural_worktree_token: String,
     history_inventory_token: String,
     history_freshness: crate::indexer::ProjectHistoryFreshness,
-    rust_crates: Option<Vec<crate::store::RustCrateBinding>>,
+    rust_crates: Option<rust_crates::Bindings>,
+    cli_files: Vec<String>,
 }
 
 struct StoreReadSnapshot<'a> {
@@ -2842,6 +2853,7 @@ pub(crate) fn checked_snapshot_token(
         history_inventory_token,
         history_freshness,
         rust_crates: None,
+        cli_files: Vec::new(),
     })
 }
 
@@ -2867,6 +2879,19 @@ fn validate_checked_snapshot(
         || freshness != expected.history_freshness
     {
         return Err(ChangeImpactError::SnapshotChanged);
+    }
+    if !expected.cli_files.is_empty() {
+        let root = crate::bounded_fs::RootCapability::open(repository_root)
+            .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        let control = crate::bounded_fs::ReadControl {
+            deadline: store.request_deadline(),
+            interrupted: Some(&|| store.work_interrupted()),
+        };
+        for file in &expected.cli_files {
+            if !indexed_path_current(store, &root, file, control)? {
+                return Err(ChangeImpactError::SnapshotChanged);
+            }
+        }
     }
     if let Some(bindings) = &expected.rust_crates {
         if rust_crates::bindings(store, repository_root)?.as_ref() != Some(bindings) {
@@ -3257,18 +3282,22 @@ fn test_symbol(symbol: &Symbol) -> bool {
     }
     (test_like_path(&symbol.file_path)
         && (lower_name.starts_with("test") || matches!(lower_name.as_str(), "it" | "spec")))
-        || [
-            ",test,",
-            ",tokio::test,",
-            ",async_std::test,",
-            ",Fact,",
-            ",Theory,",
-            ",TestMethod,",
-            ",TestCase,",
-            ",ParameterizedTest,",
-        ]
-        .iter()
-        .any(|marker| decorators.contains(marker))
+        || test_attribute(decorators)
+}
+
+fn test_attribute(decorators: &str) -> bool {
+    [
+        ",test,",
+        ",tokio::test,",
+        ",async_std::test,",
+        ",Fact,",
+        ",Theory,",
+        ",TestMethod,",
+        ",TestCase,",
+        ",ParameterizedTest,",
+    ]
+    .iter()
+    .any(|marker| decorators.contains(marker))
 }
 
 fn symbol_evidence(symbol: &Symbol) -> SymbolEvidence {
@@ -3360,7 +3389,10 @@ impl<'a> TestCursor<'a> {
         let offset = position.parse::<usize>().ok()?;
         (offset > 0
             && offset
-                <= crate::store::HEURISTIC_SYMBOL_LIMIT + IMPACT_ROW_LIMIT + CHANGE_SEED_LIMIT
+                <= crate::store::HEURISTIC_SYMBOL_LIMIT
+                    + IMPACT_ROW_LIMIT
+                    + CHANGE_SEED_LIMIT
+                    + rust_cli::LINK_LIMIT
             && offset.is_multiple_of(TEST_PAGE_SIZE)
             && offset.to_string() == position
             && crate::hex::is_lower(digest, 64))
@@ -3445,8 +3477,32 @@ fn component_test_keys(
     Ok(complete.then_some(keys))
 }
 
+fn add_graph_test(
+    tests: &mut BTreeMap<SymbolEvidence, TestCandidate>,
+    symbol: &SymbolEvidence,
+    depth: u32,
+    evidence: impl IntoIterator<Item = TestEvidence>,
+) {
+    let candidate = tests
+        .entry(symbol.clone())
+        .or_insert_with(|| TestCandidate {
+            symbol: symbol.clone(),
+            classification: "transitive".to_string(),
+            minimum_depth: Some(depth),
+            confidence: lang_precision(&symbol.file).confidence.to_string(),
+            evidence: Vec::new(),
+        });
+    let nearest = depth.min(candidate.minimum_depth.unwrap_or(depth));
+    candidate.minimum_depth = Some(nearest);
+    if nearest <= 1 {
+        candidate.classification = "direct".to_string();
+    }
+    candidate.evidence.extend(evidence);
+}
+
 fn component_test_evidence(file: &str) -> TestEvidence {
     TestEvidence {
+        dispatch: None,
         kind: if test_like_path(file) {
             "same_component_test_filename"
         } else {
@@ -3634,7 +3690,10 @@ pub(crate) fn change_impact_page(
                 max_depth,
                 IMPACT_ROW_LIMIT,
                 None,
-                checked_snapshot.rust_crates.as_deref().unwrap_or_default(),
+                checked_snapshot
+                    .rust_crates
+                    .as_ref()
+                    .map_or(&[], |bindings| &bindings.libraries),
             ) {
                 Ok((total, rows)) => (total, rows, false),
                 Err(rusqlite::Error::SqliteFailure(error, _))
@@ -3704,6 +3763,7 @@ pub(crate) fn change_impact_page(
                     minimum_depth: Some(0),
                     confidence: "high".to_string(),
                     evidence: vec![TestEvidence {
+                        dispatch: None,
                         kind: "changed_test_symbol".to_string(),
                         seed: Some(changed.clone()),
                         component: None,
@@ -3720,28 +3780,17 @@ pub(crate) fn change_impact_page(
             .map_err(|_| ChangeImpactError::SnapshotChanged)?;
         let evidence = symbol_evidence(&symbol);
         if test_symbol(&symbol) {
-            let candidate =
-                tests_by_symbol
-                    .entry(evidence.clone())
-                    .or_insert_with(|| TestCandidate {
-                        symbol: evidence.clone(),
-                        classification: if minimum_depth == 1 {
-                            "direct"
-                        } else {
-                            "transitive"
-                        }
-                        .to_string(),
-                        minimum_depth: Some(minimum_depth),
-                        confidence: lang_precision(&symbol.file_path).confidence.to_string(),
-                        evidence: Vec::new(),
-                    });
-            candidate
-                .evidence
-                .extend(seeds.iter().cloned().map(|seed| TestEvidence {
+            add_graph_test(
+                &mut tests_by_symbol,
+                &evidence,
+                minimum_depth,
+                seeds.iter().cloned().map(|seed| TestEvidence {
+                    dispatch: None,
                     kind: "graph_seed".to_string(),
                     seed: Some(seed),
                     component: None,
-                }));
+                }),
+            );
         }
         impacts.push(ImpactedSymbol {
             name_collision_count,
@@ -3800,6 +3849,35 @@ pub(crate) fn change_impact_page(
                 b.minimum_depth,
             ))
     });
+
+    let mut cli_overflow = false;
+    if !graph_overflow && seed_evidence.iter().any(|seed| seed.file.ends_with(".rs")) {
+        let links = match &checked_snapshot.rust_crates {
+            Some(bindings) => rust_cli::links(
+                store,
+                &root_capability,
+                &bindings.binaries,
+                &seed_evidence,
+                &impacts,
+                &mut checked_snapshot.cli_files,
+            )?,
+            None => None,
+        };
+        if let Some(links) = links {
+            for link in links {
+                let evidence = TestEvidence {
+                    kind: "rust_cli_dispatch".into(),
+                    dispatch: Some(link.dispatch),
+                    seed: Some(link.seed),
+                    component: None,
+                };
+                add_graph_test(&mut tests_by_symbol, &link.test, link.depth, [evidence]);
+            }
+        } else {
+            precision_notes.push("rust_cli_work_limit".into());
+            cli_overflow = true;
+        }
+    }
 
     let affected_component_names: Vec<String> = changed_symbols
         .iter()
@@ -3868,15 +3946,13 @@ pub(crate) fn change_impact_page(
             .or_default()
             .2 += 1;
     }
+    let tests_incomplete = graph_overflow || heuristic_overflow || cli_overflow;
     let test_total = tests.len() + heuristics.len();
     let offset = cursor.as_ref().map_or(0, |page| page.offset);
     let next_cursor = match cursor {
         Some(page) => page.next(
             store,
-            !graph_overflow
-                && !heuristic_overflow
-                && !working.files_truncated
-                && working.skipped_non_utf8_paths == 0,
+            !tests_incomplete && !working.files_truncated && working.skipped_non_utf8_paths == 0,
             (
                 repository_root.as_os_str().as_encoded_bytes(),
                 &scope,
@@ -4004,7 +4080,7 @@ pub(crate) fn change_impact_page(
     } else {
         bounded_collection(crossings, 500, "crossing_limit")
     };
-    let tests_collection = if graph_overflow || heuristic_overflow {
+    let tests_collection = if tests_incomplete {
         tests.truncate(TEST_PAGE_SIZE);
         work_limited_collection(tests)
     } else if let Some(reason) = derived_scope_reason.as_deref() {
@@ -4014,7 +4090,7 @@ pub(crate) fn change_impact_page(
         page.total = Some(test_total as u32);
         page
     };
-    let affected_components_collection = if graph_overflow || heuristic_overflow {
+    let affected_components_collection = if tests_incomplete {
         let mut retained = components;
         retained.truncate(500);
         work_limited_collection(retained)
@@ -10686,6 +10762,348 @@ fn local() { assert_eq!(api::task::run(), 2); }
     }
 
     #[test]
+    fn change_impact_links_launched_cargo_commands_to_the_matching_handler() {
+        let root = impact_repo(
+            "rust_child_cli",
+            &[
+                (".gitignore", "Cargo.toml\n"),
+                (
+                    "src/lib.rs",
+                    "pub fn emit() -> u8 { 1 }\npub fn inspect() -> u8 { 0 }\n",
+                ),
+                (
+                    "src/main.rs",
+                    r#"use clap::{Parser, Subcommand};
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    #[command(subcommand)]
+    Bundle(Part),
+    #[command(subcommand)]
+    Other(Part),
+}
+#[derive(Subcommand)]
+enum Part { WriteFile, Inspect }
+fn main() {
+    let cli = Cli::parse();
+    match cli.action {
+        Action::Bundle(Part::WriteFile) => { pack_lib::emit(); }
+        Action::Bundle(Part::Inspect) => { pack_lib::inspect(); }
+        Action::Other(part) => match part {
+            Part::WriteFile => { pack_lib::emit(); }
+            Part::Inspect => { pack_lib::inspect(); }
+        }
+    }
+}
+"#,
+                ),
+                (
+                    "tests/launch.rs",
+                    r#"use std::process::Command;
+fn child(args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pack-tool"));
+    cmd.args(args);
+    cmd
+}
+fn launch(args: &[&str]) { child(args).output().unwrap(); }
+#[test]
+fn forwarded() { launch(&["bundle", "write-file"]); }
+#[test]
+fn sibling() { launch(&["bundle", "inspect", "write-file"]); }
+#[test]
+fn unresolved_sibling() { launch(&["other", "inspect"]); }
+#[test]
+fn wrong_executable() {
+    Command::new("other").args(["bundle", "write-file"]).status().unwrap();
+}
+#[test]
+fn different_binary() {
+    Command::new(env!("CARGO_BIN_EXE_other")).args(["bundle", "write-file"]).output().unwrap();
+}
+#[test]
+fn mention() {
+    let _example = r"bundle write-file";
+    let _binary = env!("CARGO_BIN_EXE_pack-tool");
+}
+#[test]
+fn unused_builder() {
+    let _cmd = child(&["bundle", "write-file"]);
+    Command::new("echo").arg("bundle write-file").status().unwrap();
+}
+#[test]
+fn shadowed_builder() {
+    let mut cmd = Command::new("other");
+    {
+        let mut cmd = child(&["bundle"]);
+        cmd.arg("write-file");
+    }
+    cmd.output().unwrap();
+}
+#[test]
+fn cleared_args() {
+    let mut args = vec!["bundle", "write-file"];
+    args.clear();
+    args.extend(["bundle", "inspect"]);
+    launch(&args);
+}
+#[test]
+fn overwritten_arg() {
+    let mut args = ["bundle", "write-file"];
+    args[1] = "inspect";
+    launch(&args);
+}
+#[test]
+fn configure_outer_builder() {
+    let mut cmd = child(&["bundle"]);
+    {
+        cmd.arg("write-file");
+        let mut cmd = Command::new("other");
+        cmd.arg("inspect");
+    }
+    cmd.output().unwrap();
+}
+#[test]
+fn ordinary_and_cli() {
+    pack_lib::emit();
+    child(&["bundle"]).arg("write-file").spawn().unwrap().wait().unwrap();
+}
+"#,
+                ),
+            ],
+        );
+        let manifest = "[package]\nname='pack-lib'\nautobins=false\n[[bin]]\nname='pack-tool'\npath='src/main.rs'\n";
+        write_impact_file(&root, "Cargo.toml", manifest);
+        write_impact_file(
+            &root,
+            "src/lib.rs",
+            "pub fn emit() -> u8 { 2 }\npub fn inspect() -> u8 { 0 }\n",
+        );
+        let store = index_impact(&root, "rust_child_cli");
+        let impact = || change_impact(&store, &root, "HEAD", 1, 100);
+        let tests = impact().unwrap().tests;
+        let linked: Vec<_> = tests
+            .items
+            .iter()
+            .filter(|test| test.minimum_depth.is_some())
+            .collect();
+        assert_eq!(linked.len(), 3);
+        for test in linked {
+            assert_eq!(test.classification, "direct");
+            assert_eq!(test.minimum_depth, Some(1));
+            let evidence = serde_json::to_value(&test.evidence).unwrap();
+            let dispatch = evidence
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["kind"] == "rust_cli_dispatch")
+                .unwrap();
+            assert_eq!(dispatch["dispatch"]["binary"], "pack-tool");
+            assert_eq!(dispatch["dispatch"]["command"], "bundle write-file");
+            assert_eq!(dispatch["dispatch"]["handler"]["file"], "src/lib.rs");
+            assert_eq!(dispatch["dispatch"]["handler"]["name"], "emit");
+            match test.symbol.name.as_str() {
+                "ordinary_and_cli" => assert!(test.evidence.iter().any(|e| e.kind == "graph_seed")),
+                "forwarded" | "configure_outer_builder" => assert_eq!(test.evidence.len(), 1),
+                other => panic!("unexpected command link to {other}"),
+            }
+        }
+        let path = root.join("Cargo.toml");
+        let renamed = manifest.replace("pack-tool", "other-tool");
+        let _hook =
+            install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
+                std::fs::write(path, renamed).unwrap();
+            });
+        assert_eq!(impact().unwrap_err(), ChangeImpactError::SnapshotChanged);
+        assert!(impact()
+            .unwrap()
+            .tests
+            .items
+            .iter()
+            .all(|test| test.symbol.name != "forwarded"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_limits_a_forwarded_cli_edge_to_the_guarded_seed() {
+        let baseline = r#"pub struct Config { pub publish: bool, pub dry_run: bool }
+pub fn submit() -> u8 { 1 }
+pub fn process(opts: Config) {
+    if opts.publish && !opts.dry_run { submit(); }
+}
+"#;
+        let root = impact_repo(
+            "cli_guard",
+            &[
+                ("Cargo.toml", "[package]\nname='depot'\n"),
+                ("src/lib.rs", baseline),
+                (
+                    "src/runner/mod.rs",
+                    "mod publish;\npub use publish::go as route;\n",
+                ),
+                (
+                    "src/runner/publish.rs",
+                    "pub fn go(config: depot::Config) { depot::process(config); }\n",
+                ),
+                (
+                    "src/main.rs",
+                    r#"use clap::{Parser, Subcommand};
+mod runner;
+#[derive(Parser)]
+struct Cli {
+    #[arg(long, global = true)]
+    config: Option<String>,
+    #[command(subcommand)]
+    cmd: Action,
+}
+#[derive(Subcommand)]
+enum Action { Send(Options) }
+#[derive(clap::Args)]
+struct Options {
+    #[arg(long)]
+    publish: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+fn main() {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Action::Send(Options { publish, dry_run }) => {
+            runner::route(depot::Config { publish, dry_run });
+        }
+    }
+}
+"#,
+                ),
+                (
+                    "tests/runner.rs",
+                    r#"use std::process::{Command, Output};
+struct Runner;
+impl Runner {
+    fn build(&self, executable: &str) -> Command { Command::new(executable) }
+    fn start(&self, options: &[&str]) -> Output {
+        let mut cmd = self.build(env!("CARGO_BIN_EXE_depot"));
+        cmd.args(["--config", "config.txt", "send"]).args(options);
+        cmd.output().unwrap()
+    }
+    fn live(&self) -> Output { self.start(&["--publish"]) }
+}
+fn check(run: impl Fn(&str)) { run("--publish"); }
+fn ignore(_cb: impl Fn()) {}
+#[test]
+fn via_helper() { Runner.live(); }
+#[test]
+fn via_callback() { check(|flag| { let options = vec![flag]; Runner.start(&options); }); }
+#[test]
+fn in_assert() { assert!(Runner.live().status.success()); }
+#[test]
+fn unused() { ignore(|| { Runner.live(); }); }
+#[test]
+fn disabled() {
+    let mut args = vec!["--publish"];
+    args.push("--dry-run");
+    Runner.start(&args);
+}
+#[test]
+fn dry() { Runner.start(&["--publish", "--dry-run"]); }
+#[test]
+fn as_data() { Runner.start(&["--", "--publish"]); }
+#[test]
+fn no_flag() { Runner.start(&[]); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/lib.rs", &baseline.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "cli_guard");
+        let impact = |depth| change_impact(&store, &root, "HEAD", depth, 1).unwrap();
+        assert!(impact(1).tests.items.is_empty());
+        let response = impact(2);
+        assert!(response.impact.truncated);
+        assert_eq!(response.tests.total, Some(3));
+        assert_eq!(
+            response
+                .tests
+                .items
+                .iter()
+                .map(|t| t.symbol.name.as_str())
+                .collect::<Vec<_>>(),
+            ["via_helper", "via_callback", "in_assert"]
+        );
+        let linked = &response.tests.items[0];
+        assert_eq!(linked.classification, "transitive");
+        assert_eq!(linked.minimum_depth, Some(3));
+        assert_eq!(linked.evidence[0].seed.as_ref().unwrap().name, "submit");
+        let dispatch = linked.evidence[0].dispatch.as_ref().unwrap();
+        assert_eq!(dispatch.handler.file, "src/runner/publish.rs");
+        assert_eq!(dispatch.handler.name, "go");
+        assert_eq!(dispatch.command, "send");
+        let test_file = root.join("tests/runner.rs");
+        let _hook =
+            install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
+                std::fs::write(test_file, "#[test] fn empty() {}").unwrap();
+            });
+        assert_eq!(
+            change_impact(&store, &root, "HEAD", 2, 1).unwrap_err(),
+            ChangeImpactError::SnapshotChanged
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn paged_test_impact(
+        store: &Store,
+        root: &Path,
+        depth: u32,
+        cursor: TestCursor<'_>,
+    ) -> Result<(ChangeImpactResponse, Option<String>), ChangeImpactError> {
+        change_impact_page(store, root, "HEAD", depth, 100, Some(cursor))
+    }
+
+    #[test]
+    fn change_impact_discloses_incomplete_cli_scan_without_a_cursor() {
+        let mut files = vec![
+            ("Cargo.toml", "[package]\nname='depot'\n"),
+            ("src/lib.rs", "pub fn save() -> u8 { 1 }\n"),
+            (
+                "src/main.rs",
+                r#"use clap::{Parser, Subcommand};
+#[derive(Parser)]
+struct Cli { #[command(subcommand)] cmd: Cmd }
+#[derive(Subcommand)]
+enum Cmd { Save }
+fn main() {
+    let cli = Cli::parse();
+    match cli.cmd { Cmd::Save => { depot::save(); } }
+}
+"#,
+            ),
+        ];
+        let suites: Vec<_> = (0..128).map(|i| format!("tests/suite{i}.rs")).collect();
+        files.extend(
+            suites
+                .iter()
+                .map(|name| (name.as_str(), "#[test]\nfn smoke() {}\n")),
+        );
+        let root = impact_repo("cli_limit", &files);
+        write_impact_file(&root, "src/lib.rs", "pub fn save() -> u8 { 2 }\n");
+        let store = index_impact(&root, "cli_limit");
+        let (response, cursor) =
+            paged_test_impact(&store, &root, 1, TestCursor::default()).unwrap();
+        assert_eq!(response.tests.total, None);
+        assert!(response
+            .precision_notes
+            .iter()
+            .any(|n| n == "rust_cli_work_limit"));
+        assert_eq!(response.affected_components.total, None);
+        assert!(response.impact.total.is_some());
+        assert!(cursor.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn change_impact_rechecks_rust_bindings_outside_the_git_snapshot() {
         let root = impact_repo(
             "rust_manifest",
@@ -11037,6 +11455,7 @@ mod checks {
             assert_eq!(
                 isolated.evidence,
                 vec![TestEvidence {
+                    dispatch: None,
                     kind: "same_component_test_attribute".into(),
                     seed: None,
                     component: Some("src".into()),
@@ -12037,9 +12456,7 @@ fn checks_value() { assert_eq!(value(), 1); }
                 )
                 .unwrap();
         };
-        let page = || {
-            change_impact_page(&store, &root, "HEAD", 3, 100, Some(TestCursor::default())).unwrap()
-        };
+        let page = || paged_test_impact(&store, &root, 3, TestCursor::default()).unwrap();
         insert(1, 500);
         insert(500, 500);
         connection
@@ -12058,7 +12475,7 @@ fn checks_value() { assert_eq!(value(), 1); }
         assert_eq!(more.tests.total, Some(501));
         let cursor = cursor.unwrap();
         let (last, next) =
-            change_impact_page(&store, &root, "HEAD", 3, 100, TestCursor::parse(&cursor)).unwrap();
+            paged_test_impact(&store, &root, 3, TestCursor::parse(&cursor).unwrap()).unwrap();
         assert_eq!(last.tests.returned, 1);
         assert_eq!(last.tests.items[0].symbol.line, 501);
         assert!(next.is_none());
@@ -12069,7 +12486,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             )
             .unwrap();
         assert!(matches!(
-            change_impact_page(&store, &root, "HEAD", 3, 100, TestCursor::parse(&cursor)),
+            paged_test_impact(&store, &root, 3, TestCursor::parse(&cursor).unwrap()),
             Err(ChangeImpactError::SnapshotChanged)
         ));
         insert(502, 49_998);

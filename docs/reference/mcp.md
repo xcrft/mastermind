@@ -281,6 +281,30 @@ bindings it skips crate filtering and reports `rust_crate_binding_limit`.
 Missing or ambiguous bindings leave existing candidates in place. Registry
 sources, workspace inheritance and custom library roots stay unresolved.
 
+Rust integration tests can also reach a handler through a child process.
+Look for `evidence[].kind == "rust_cli_dispatch"`. The `seed` identifies the
+change. The `dispatch` object gives the Cargo `binary`, the space-separated
+`command` (for example `bundle write-file`) and the `handler` symbol with its
+file and line. The result omits the argument list.
+
+The handler must be a changed function or a caller within `depth`. A launch
+adds one terminal step to the test path. At depth 3, a test can therefore
+appear at depth 4. This does not extend the caller walk. A test with a
+shorter path keeps its rank and both kinds of evidence.
+
+The query matches a conventional Cargo `src/main.rs` target to clap
+subcommand match arms. It follows literal arguments through local helpers
+in `tests/` and looks for `std::process::Command` launches using
+`env!("CARGO_BIN_EXE_…")` with `output`, `status` or `spawn`. It checks simple
+forwarded boolean flags on an unambiguous path. Copied executables, dynamic
+commands, custom parsers and more complex branches may be missed. A command
+can also fail validation before it reaches the change. Check the actual run.
+
+The scan allows up to 128 source files, 8 MiB of source, two million syntax
+nodes and 2,048 test links per query. On `rust_cli_work_limit`, the response
+keeps ordinary candidates, drops partial launch evidence and omits the
+cursor. Test and component totals are unknown.
+
 Check the seed and call site for unresolved aliases, re-exports, conditional
 compilation and custom module paths. Those can still produce ambiguous or
 missing links. A test that loses its only graph link can still appear as a

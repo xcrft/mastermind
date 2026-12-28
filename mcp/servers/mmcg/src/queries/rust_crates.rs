@@ -14,6 +14,8 @@ struct Manifest {
     package: Package,
     lib: Option<Library>,
     #[serde(default)]
+    bin: Vec<toml::Table>,
+    #[serde(default)]
     dependencies: toml::Table,
     #[serde(default, rename = "dev-dependencies")]
     dev_dependencies: toml::Table,
@@ -23,6 +25,20 @@ struct Manifest {
 struct Package {
     name: String,
     autolib: Option<bool>,
+    autobins: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Binary {
+    pub dir: String,
+    pub name: String,
+    pub library: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct Bindings {
+    pub libraries: Vec<RustCrateBinding>,
+    pub binaries: Vec<Binary>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +48,34 @@ struct Library {
 }
 
 impl Manifest {
+    fn main_binary(&self) -> Option<String> {
+        let mut main = None;
+        let mut names = std::collections::BTreeSet::new();
+        for target in &self.bin {
+            let name = target.get("name")?.as_str()?;
+            if !names.insert(name) {
+                return None;
+            }
+            let is_main = match target.get("path") {
+                Some(path) => Path::new(path.as_str()?) == Path::new("src/main.rs"),
+                None => name == self.package.name,
+            };
+            if is_main && main.replace(name).is_some() {
+                return None;
+            }
+        }
+        let name = main.or_else(|| {
+            (self.package.autobins != Some(false) && !names.contains(self.package.name.as_str()))
+                .then_some(self.package.name.as_str())
+        })?;
+        (!name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+        .then(|| name.to_owned())
+    }
+
     fn library_name(&self) -> Option<String> {
         if let Some(lib) = &self.lib {
             if lib
@@ -90,10 +134,7 @@ fn read_manifest(
     }
 }
 
-pub(super) fn bindings(
-    store: &Store,
-    root: &Path,
-) -> Result<Option<Vec<RustCrateBinding>>, ChangeImpactError> {
+pub(super) fn bindings(store: &Store, root: &Path) -> Result<Option<Bindings>, ChangeImpactError> {
     let entries = store
         .rust_entrypoints(ENTRYPOINT_LIMIT + 1)
         .map_err(|_| ChangeImpactError::SnapshotChanged)?;
@@ -120,8 +161,17 @@ pub(super) fn bindings(
         }
     }
 
-    let mut bindings = Vec::new();
+    let mut bindings = Bindings::default();
     for (consumer, (manifest, library)) in &packages {
+        if entries.contains(&format!("{consumer}src/main.rs")) {
+            if let Some(name) = manifest.main_binary() {
+                bindings.binaries.push(Binary {
+                    dir: consumer.to_string(),
+                    name,
+                    library: library.clone(),
+                });
+            }
+        }
         let mut names = BTreeMap::new();
         if let Some(name) = library {
             names.insert(name.clone(), Some(consumer.to_string()));
@@ -160,10 +210,10 @@ pub(super) fn bindings(
         }
         for (name, dir) in names {
             if let Some(dir) = dir {
-                if bindings.len() == BINDING_LIMIT {
+                if bindings.libraries.len() == BINDING_LIMIT {
                     return Ok(None);
                 }
-                bindings.push(RustCrateBinding {
+                bindings.libraries.push(RustCrateBinding {
                     consumer: consumer.to_string(),
                     name,
                     root: format!("{dir}src/"),

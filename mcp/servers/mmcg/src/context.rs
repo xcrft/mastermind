@@ -154,6 +154,7 @@ pub fn from_paths(
     result
 }
 
+#[cfg(unix)]
 pub(crate) fn for_executor(
     root: &Path,
     index_path: &Path,

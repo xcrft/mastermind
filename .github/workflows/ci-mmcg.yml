@@ -120,6 +120,10 @@ jobs:
           EXE=""
           [ "${{ runner.os }}" = "Windows" ] && EXE=".exe"
           wc -c "target/${{ matrix.target }}/debug/mmcg${EXE}"
+          # CLI tests spend much of their time waiting for Git and child processes.
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            export RUST_TEST_THREADS=6
+          fi
           cargo test --all --locked --target ${{ matrix.target }}
 
       - name: Lens DOM + accessibility regressions

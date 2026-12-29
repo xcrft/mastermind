@@ -2,6 +2,8 @@
 //! processor and profile is synthetic and isolated from the developer's data.
 #![cfg(unix)]
 
+#[path = "support/cli_path.rs"]
+mod cli_path;
 #[path = "../src/test_executable.rs"]
 mod test_executable;
 
@@ -775,6 +777,7 @@ fn private_late_tool_result_keeps_its_receipt_without_invalidating_the_next_epis
 
 struct Fixture {
     _temp: tempfile::TempDir,
+    cli_path: std::ffi::OsString,
     home: PathBuf,
     project: PathBuf,
 }
@@ -794,6 +797,7 @@ impl Fixture {
             .status
             .success());
         let f = Self {
+            cli_path: cli_path::isolated(temp.path(), None),
             _temp: temp,
             home,
             project,
@@ -805,7 +809,7 @@ impl Fixture {
         let mut c = Command::new(env!("CARGO_BIN_EXE_mmcg"));
         c.current_dir(&self.project)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", &self.cli_path)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("CODEX_HOME", self.home.join(".codex"));

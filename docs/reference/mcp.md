@@ -282,7 +282,9 @@ whether another type defines that inherent method. It follows `crate::`
 paths, named imports and `use super::*` across inline and file modules.
 For example, after `use super::cache`, a call to `cache::Reader::load()`
 can exclude `Writer::load()`. A nearer binding or a competing wildcard
-stops the lookup through `super::*`.
+stops the lookup through `super::*`. A resolved inherent call also excludes
+unrelated free functions of the same name. A call such as `file.open()`
+cannot reach an inherent `fn open(path: &Path)` with no `self` parameter.
 
 This lookup uses indexed declarations. It cannot see a `type` alias that
 shadows a wildcard import. Unresolved names, `Self` and trait implementations
@@ -296,10 +298,18 @@ For example, after `use api::verify as check`, a call to `check::run()` can
 exclude `api::task::run` when the index identifies a unique `api::verify::run`.
 The query rechecks the bindings before returning. It runs no Cargo commands.
 
+For an inherent method in the package library, a different type from
+`std` or a directly declared registry dependency can rule out a match.
+For example, after `use backend::Connection`, `Connection::open()` can
+exclude `Store::open()`. Integration tests can also spell out
+`backend::Connection::open()`. In `src/`, the lookup requires a named
+type import for registry dependencies. It does not read registry sources.
+Renamed or workspace-inherited dependencies and custom library roots can
+remain unresolved. A local module or import can shadow the crate name.
+
 The lookup reads up to 64 KiB per manifest. Above 64 entry points or 256
-bindings it skips crate filtering and reports `rust_crate_binding_limit`.
-Missing or ambiguous bindings leave existing candidates in place. Registry
-sources, workspace inheritance and custom library roots stay unresolved.
+bindings it reports `rust_crate_binding_limit`. If local bindings fit, it
+keeps them and skips registry filtering. Otherwise it skips crate filtering.
 
 Rust integration tests can also reach a handler through a child process.
 Look for `evidence[].kind == "rust_cli_dispatch"`. The `seed` identifies the
@@ -318,8 +328,12 @@ can identify an inherent method when `main.rs` explicitly imports the type
 from the package library. Calls inside additional branches and ambiguous
 owners can be missed. The scan follows literal arguments through local helpers
 in `tests/` and looks for `std::process::Command` launches using
-`env!("CARGO_BIN_EXE_…")` with `output`, `status` or `spawn`. It checks simple
-forwarded boolean flags on an unambiguous path. Copied executables, dynamic
+`env!("CARGO_BIN_EXE_…")` with `output`, `status` or `spawn`. A helper at the
+start of an `assert!` condition can take a literal argument slice, as in
+`assert!(run(&["index"]).status.success())`. If the helper returns a
+`Command`, the assertion must launch it. A message mentioning the command
+does not count. The scan checks simple forwarded boolean flags on an
+unambiguous path. Copied executables, dynamic
 commands, custom parsers and more complex branches may be missed. A command
 can also fail validation before it reaches the change. Check the actual run.
 

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::Node;
 
 const ARG_LIMIT: usize = 64;
+const LAUNCH_METHODS: [&str; 3] = ["spawn", "status", "output"];
 const STEP_LIMIT: usize = 2_000_000;
 
 #[derive(Clone, Default)]
@@ -177,16 +178,69 @@ impl<'a> Calls<'a> {
         Some(function)
     }
 
-    fn assertion(&mut self, tokens: Node<'a>, depth: usize) -> Result<()> {
-        let mut parts = children(tokens);
-        if let (Some(obj), Some(method), Some(args)) = (parts.next(), parts.next(), parts.next()) {
-            if obj.kind() == "identifier"
-                && method.kind() == "identifier"
-                && method.prev_sibling().is_some_and(|p| p.kind() == ".")
-                && self.source.text(args) == "()"
+    fn launch(&mut self, argv: Vec<&'a str>) -> Result<()> {
+        if self.launches.len() >= LINK_LIMIT {
+            return Err(Failure::Limit);
+        }
+        self.launches.insert(argv);
+        Ok(())
+    }
+
+    fn assertion(&mut self, tokens: Node<'a>, vars: &mut Locals<'a>, depth: usize) -> Result<()> {
+        let mut cursor = tokens.walk();
+        let mut parts = tokens
+            .children(&mut cursor)
+            .skip(1)
+            .filter(|n| !n.is_extra())
+            .peekable();
+        parts.next_if(|n| n.kind() == "!");
+        let Some(first) = parts.next().filter(|n| n.kind() == "identifier") else {
+            return Ok(());
+        };
+        let method = parts.next_if(|n| n.kind() == ".").is_some();
+        let callee = if method { parts.next() } else { Some(first) };
+        let (Some(name), Some(args)) = (callee, parts.next()) else {
+            return Ok(());
+        };
+        if name.kind() != "identifier"
+            || args.kind() != "token_tree"
+            || !self.source.text(args).starts_with('(')
+        {
+            return Ok(());
+        }
+        let name = self.source.text(name);
+        if !method && vars.contains_key(name) {
+            return Ok(());
+        }
+        let Some(helper) = self.helper(name, name, method) else {
+            return Ok(());
+        };
+        let values = if method && self.source.text(args) == "()" {
+            Vec::new()
+        } else {
+            let (Some(reference), Some(array), Some(end)) =
+                (args.child(1), args.child(2), args.child(3))
+            else {
+                return Ok(());
+            };
+            if reference.kind() != "&"
+                || array.kind() != "token_tree"
+                || !self.source.text(array).starts_with('[')
+                || !matches!(end.kind(), "," | ")")
             {
-                if let Some(helper) = self.helper("", self.source.text(method), true) {
-                    self.invoke(helper, Vec::new(), depth)?;
+                return Ok(());
+            }
+            vec![self.words(array, vars, depth)?]
+        };
+        if let Value::Command(argv) = self.invoke(helper, values, depth)? {
+            if let (Some(dot), Some(call), Some(params)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                if dot.kind() == "."
+                    && LAUNCH_METHODS.contains(&self.source.text(call))
+                    && self.source.text(params) == "()"
+                {
+                    self.launch(argv)?;
                 }
             }
         }
@@ -273,7 +327,7 @@ impl<'a> Calls<'a> {
                         "vec" if src.text(tokens).starts_with('[') => {
                             return self.words(tokens, vars, depth);
                         }
-                        "assert" => self.assertion(tokens, depth)?,
+                        "assert" => self.assertion(tokens, vars, depth)?,
                         _ => (),
                     }
                 }
@@ -359,14 +413,11 @@ impl<'a> Calls<'a> {
             path.rsplit("::").next().unwrap_or(path)
         };
         if let Value::Command(mut argv) = base {
+            if LAUNCH_METHODS.contains(&name) && args.is_empty() {
+                self.launch(argv)?;
+                return Ok(Value::Unknown);
+            }
             match name {
-                "spawn" | "status" | "output" => {
-                    if self.launches.len() >= LINK_LIMIT {
-                        return Err(Failure::Limit);
-                    }
-                    self.launches.insert(argv);
-                    return Ok(Value::Unknown);
-                }
                 "arg" => argv.push(args.first().map_or("", Value::word)),
                 "args" => match args.first() {
                     Some(Value::Args(words)) => argv.extend(words),

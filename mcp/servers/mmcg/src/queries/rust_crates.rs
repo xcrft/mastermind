@@ -39,6 +39,7 @@ pub(super) struct Binary {
 pub(super) struct Bindings {
     pub libraries: Vec<RustCrateBinding>,
     pub binaries: Vec<Binary>,
+    pub registry_limited: bool,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +163,7 @@ pub(super) fn bindings(store: &Store, root: &Path) -> Result<Option<Bindings>, C
     }
 
     let mut bindings = Bindings::default();
+    let mut registry = Vec::new();
     for (consumer, (manifest, library)) in &packages {
         if entries.contains(&format!("{consumer}src/main.rs")) {
             if let Some(name) = manifest.main_binary() {
@@ -173,6 +175,7 @@ pub(super) fn bindings(store: &Store, root: &Path) -> Result<Option<Bindings>, C
             }
         }
         let mut names = BTreeMap::new();
+        let mut external = BTreeMap::new();
         if let Some(name) = library {
             names.insert(name.clone(), Some(consumer.to_string()));
         }
@@ -181,6 +184,17 @@ pub(super) fn bindings(store: &Store, root: &Path) -> Result<Option<Bindings>, C
             .iter()
             .chain(&manifest.dev_dependencies)
         {
+            if library.is_some() {
+                let plain = dep.is_str()
+                    || (dep.get("version").is_some_and(toml::Value::is_str)
+                        && ["path", "git", "workspace", "package"]
+                            .iter()
+                            .all(|key| dep.get(*key).is_none()));
+                external
+                    .entry(alias.replace('-', "_"))
+                    .and_modify(|previous| *previous = false)
+                    .or_insert(plain);
+            }
             let Some(path) = dep.get("path").and_then(toml::Value::as_str) else {
                 continue;
             };
@@ -208,6 +222,18 @@ pub(super) fn bindings(store: &Store, root: &Path) -> Result<Option<Bindings>, C
                 })
                 .or_insert(Some(dir));
         }
+        for (name, plain) in external {
+            if registry.len() > BINDING_LIMIT {
+                break;
+            }
+            if plain && !names.contains_key(&name) {
+                registry.push(RustCrateBinding {
+                    consumer: consumer.to_string(),
+                    name,
+                    root: None,
+                });
+            }
+        }
         for (name, dir) in names {
             if let Some(dir) = dir {
                 if bindings.libraries.len() == BINDING_LIMIT {
@@ -216,10 +242,14 @@ pub(super) fn bindings(store: &Store, root: &Path) -> Result<Option<Bindings>, C
                 bindings.libraries.push(RustCrateBinding {
                     consumer: consumer.to_string(),
                     name,
-                    root: format!("{dir}src/"),
+                    root: Some(format!("{dir}src/")),
                 });
             }
         }
+    }
+    bindings.registry_limited = bindings.libraries.len() + registry.len() > BINDING_LIMIT;
+    if !bindings.registry_limited {
+        bindings.libraries.extend(registry);
     }
     Ok(Some(bindings))
 }

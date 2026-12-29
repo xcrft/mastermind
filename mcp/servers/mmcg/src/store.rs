@@ -1010,7 +1010,7 @@ pub(crate) struct ImpactTarget<'a> {
 pub(crate) struct RustCrateBinding {
     pub consumer: String,
     pub name: String,
-    pub root: String,
+    pub root: Option<String>,
 }
 
 pub(crate) struct ImpactHit {
@@ -1095,6 +1095,14 @@ const EDGE_TYPE_MATCH_SQL: &str = "e.target_kind IS NULL OR target.kind IN
     ('struct', 'enum', 'trait', 'impl', 'type', 'type_alias', 'mod')";
 
 const RUST_IMPACT_BINDINGS_SQL: &str = "
+    rust_local_crates AS MATERIALIZED (
+        SELECT * FROM rust_crates WHERE root IS NOT NULL
+    ),
+    rust_foreign_crates AS MATERIALIZED (
+        SELECT NULL AS consumer, 'std' AS name
+        UNION ALL
+        SELECT consumer, name FROM rust_crates WHERE root IS NULL AND name IS NOT NULL
+    ),
     rust_items AS NOT MATERIALIZED (
         SELECT f.id, f.name, f.kind, f.parent_id,
                substr(f.file_path, 1, instr('/' || f.file_path, '/src/') + 3) AS root,
@@ -1140,7 +1148,7 @@ const RUST_IMPACT_BINDINGS_SQL: &str = "
     ),
     rust_external_paths AS NOT MATERIALIZED (
         SELECT r.id, r.name, c.consumer, c.name AS crate_name, c.name || substr(r.path, 6) AS path
-        FROM rust_crates c CROSS JOIN rust_paths r ON r.root = c.root
+        FROM rust_local_crates c CROSS JOIN rust_paths r ON r.root = c.root
         WHERE r.relative = 'lib.rs' OR (r.relative != 'main.rs' AND EXISTS (
             SELECT 1 FROM symbols m JOIN symbols parent ON parent.id = m.parent_id
             WHERE m.file_path = r.root || 'lib.rs' AND m.kind = 'mod' AND parent.kind = 'module'
@@ -1201,34 +1209,40 @@ const RUST_IMPACT_VISIBLE_SQL: &str = "
     END";
 
 const RUST_IMPACT_METHOD_SQL: &str = "
-    target.kind != 'method' OR target.language IS NOT 'rust'
+    target.kind NOT IN ('method', 'function') OR target.language IS NOT 'rust'
     OR CASE
         WHEN s.language != 'rust' THEN target.decorators IS NOT NULL
             OR target.signature IS NULL OR instr(target.signature, 'extern') > 0
-        WHEN e.target_kind = 'scoped' AND e.to_type IS NOT NULL AND e.to_type != 'Self' THEN
+        WHEN e.target_kind = 'method' AND target.signature GLOB '*fn *(*)*'
+             AND instr(target.signature, 'self') = 0 THEN
+            NOT EXISTS (SELECT 1 FROM rust_inherent owner WHERE owner.id = target.parent_id)
+        WHEN e.target_kind = 'scoped' AND e.to_type IS NOT NULL AND e.to_type != 'Self'
+             AND e.to_path NOT GLOB 'Self::*' THEN
             NOT EXISTS (
-                SELECT 1 FROM rust_inherent owner
-                JOIN rust_inherent other ON other.name = e.to_type
+                WITH RECURSIVE visible(id, binding) AS (
+                    SELECT CASE WHEN m.kind = 'impl' THEN m.parent_id ELSE m.id END,
+                           substr(e.to_path, 1, instr(e.to_path, '::')-1)
+                    FROM symbols m WHERE m.id = s.parent_id
+                    UNION
+                    SELECT p.parent_id, v.binding
+                    FROM visible v JOIN rust_parents p ON p.id = v.id
+                    WHERE (SELECT count(*) = 1 AND min(i.scope_id) = v.id AND min(i.path) = 'super::*'
+                           FROM rust_imports i WHERE i.scope_id IN (s.id, v.id)
+                             AND i.name IN (v.binding, '*'))
+                      AND NOT EXISTS (SELECT 1 FROM symbols local INDEXED BY idx_symbols_parent
+                                      WHERE local.parent_id = v.id AND local.name = v.binding
+                                        AND local.kind IN ('struct', 'enum', 'trait', 'mod'))
+                )
+                SELECT 1 FROM rust_inherent other
                 JOIN symbols method INDEXED BY idx_symbols_parent ON method.parent_id = other.id
-                LEFT JOIN symbols enclosing ON enclosing.id = s.parent_id AND enclosing.kind = 'impl'
-                WHERE owner.id = target.parent_id AND owner.name != other.name
+                WHERE other.name = e.to_type
+                  AND (target.kind = 'function' OR EXISTS (
+                      SELECT 1 FROM rust_inherent owner
+                      WHERE owner.id = target.parent_id AND owner.name != other.name))
                   AND method.kind = 'method' AND method.name = e.to_name
                   AND ((e.to_path = other.path || '::' || e.to_name
                         AND substr(s.file_path, 1, length(other.root)) = other.root)
                     OR EXISTS (
-                        WITH RECURSIVE visible(id, binding) AS (
-                            SELECT coalesce(enclosing.parent_id, s.parent_id),
-                                   substr(e.to_path, 1, instr(e.to_path, '::')-1)
-                            UNION
-                            SELECT p.parent_id, v.binding
-                            FROM visible v JOIN rust_parents p ON p.id = v.id
-                            WHERE (SELECT count(*) = 1 AND min(i.scope_id) = v.id AND min(i.path) = 'super::*'
-                                   FROM rust_imports i WHERE i.scope_id IN (s.id, v.id)
-                                     AND i.name IN (v.binding, '*'))
-                              AND NOT EXISTS (SELECT 1 FROM symbols local INDEXED BY idx_symbols_parent
-                                              WHERE local.parent_id = v.id AND local.name = v.binding
-                                                AND local.kind IN ('struct', 'enum', 'trait', 'mod'))
-                        )
                         SELECT 1 FROM visible v LEFT JOIN rust_parents p ON p.id = v.id
                         WHERE (
                             SELECT CASE count(*)
@@ -1243,6 +1257,28 @@ const RUST_IMPACT_METHOD_SQL: &str = "
                             WHERE i.scope_id IN (s.id, v.id) AND i.name = v.binding
                         )
                     ))
+                UNION ALL
+                SELECT 1 FROM rust_inherent owner
+                CROSS JOIN (
+                    SELECT CASE count(*)
+                        WHEN 0 THEN e.to_path
+                        WHEN 1 THEN min(i.path) || '::' || e.to_name
+                    END AS path
+                    FROM visible v JOIN rust_imports i ON i.scope_id IN (s.id, v.id)
+                    WHERE i.name = e.to_type AND e.to_path = e.to_type || '::' || e.to_name
+                ) called
+                JOIN rust_foreign_crates c ON c.name = substr(called.path, 1, instr(called.path, '::')-1)
+                WHERE owner.id = target.parent_id AND owner.name != e.to_type
+                  AND substr(called.path, -length(e.to_type)-length(e.to_name)-4)
+                      = '::' || e.to_type || '::' || e.to_name
+                  AND (c.consumer IS NULL OR (owner.root = c.consumer || 'src/' AND (
+                      substr(s.file_path, 1, length(c.consumer)+6) = c.consumer || 'tests/'
+                      OR (called.path != e.to_path AND substr(s.file_path, 1, length(owner.root)) = owner.root)
+                  )))
+                  AND NOT EXISTS (SELECT 1 FROM symbols m INDEXED BY idx_symbols_name
+                                  WHERE m.file_path = s.file_path AND m.kind = 'mod' AND m.name = c.name)
+                  AND NOT EXISTS (SELECT 1 FROM file_imports i
+                                  WHERE i.file_path = s.file_path AND i.to_name = c.name)
             )
         ELSE 1
     END";
@@ -1271,14 +1307,16 @@ const RUST_IMPACT_NAME_SQL: &str = "
                   AND i.name IN (e.to_name, e.to_type))
           OR (NOT EXISTS (
             SELECT count(*) FROM rust_locals local
-            WHERE local.name = e.to_name AND local.file_path = s.file_path
-              AND local.path = e.to_path
-              AND (local.scope_id IN (s.id, s.parent_id) OR EXISTS (
-                  SELECT 1 FROM symbols scope JOIN rust_imports i ON i.scope_id = scope.id
-                  WHERE scope.id = s.parent_id AND scope.parent_id = local.scope_id
-                    AND i.path = 'super::*'
-                    AND NOT EXISTS (SELECT 1 FROM rust_imports named
-                                    WHERE named.scope_id = scope.id AND named.name = local.binding)
+            JOIN symbols enclosing ON enclosing.id = s.parent_id
+            JOIN symbols scope ON scope.id = CASE WHEN enclosing.kind = 'impl'
+                                              THEN enclosing.parent_id ELSE enclosing.id END
+            WHERE local.name = e.to_name AND local.path = e.to_path
+              AND (local.scope_id IN (s.id, scope.id) OR (
+                local.scope_id = coalesce(scope.parent_id,
+                    (SELECT parent_id FROM rust_parents p WHERE p.id = scope.id))
+                AND (SELECT count(*) = 1 AND min(i.scope_id) = scope.id AND min(i.path) = 'super::*'
+                     FROM rust_imports i WHERE i.scope_id IN (s.id, scope.id)
+                       AND i.name IN (local.binding, '*'))
               ))
             HAVING max(local.id = target.id) = 0
           ) AND NOT EXISTS (
@@ -8129,7 +8167,7 @@ impl Store {
             for binding in crates {
                 values.push(SqlValue::Text(binding.consumer.clone()));
                 values.push(SqlValue::Text(binding.name.clone()));
-                values.push(SqlValue::Text(binding.root.clone()));
+                values.push(SqlValue::from(binding.root.clone()));
             }
             vec!["(?, ?, ?)"; crates.len()].join(",")
         };

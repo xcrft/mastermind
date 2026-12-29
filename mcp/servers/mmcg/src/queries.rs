@@ -3677,7 +3677,11 @@ pub(crate) fn change_impact_page(
         } else {
             if seed_evidence.iter().any(|seed| seed.file.ends_with(".rs")) {
                 checked_snapshot.rust_crates = rust_crates::bindings(store, &repository_root)?;
-                if checked_snapshot.rust_crates.is_none() {
+                if checked_snapshot
+                    .rust_crates
+                    .as_ref()
+                    .is_none_or(|b| b.registry_limited)
+                {
                     precision_notes.push("rust_crate_binding_limit".into());
                 }
             }
@@ -10812,6 +10816,29 @@ fn child(args: &[&str]) -> Command {
     cmd
 }
 fn launch(args: &[&str]) { child(args).output().unwrap(); }
+fn success(args: &[&str], _: u8) -> bool { child(args).status().unwrap().success() }
+struct Fixture;
+impl Fixture {
+    fn command(&self, args: &[&str]) -> Command { child(args) }
+}
+#[test]
+fn asserted_helper() { assert!(success(&["bundle", "write-file"], 1)); }
+#[test]
+fn asserted_command() {
+    let f = Fixture;
+    assert!(f.command(&["bundle", "write-file"]).output().unwrap().status.success());
+}
+#[test]
+fn asserted_builder() { assert!(child(&["bundle", "write-file"]).get_args().len() == 2); }
+#[test]
+fn asserted_shadow() {
+    let success = |_: &[&str], _: u8| true;
+    assert!(success(&["bundle", "write-file"], 1));
+}
+#[test]
+fn assertion_message() { assert!(true, "{}", success(&["bundle", "write-file"], 1)); }
+#[test]
+fn asserted_sibling() { assert!(child(&["bundle", "inspect"]).status().unwrap().success()); }
 #[test]
 fn forwarded() { launch(&["bundle", "write-file"]); }
 #[test]
@@ -10892,7 +10919,7 @@ fn ordinary_and_cli() {
             .iter()
             .filter(|test| test.minimum_depth.is_some())
             .collect();
-        assert_eq!(linked.len(), 3);
+        assert_eq!(linked.len(), 5);
         for test in linked {
             assert_eq!(test.classification, "direct");
             assert_eq!(test.minimum_depth, Some(1));
@@ -10909,10 +10936,30 @@ fn ordinary_and_cli() {
             assert_eq!(dispatch["dispatch"]["handler"]["name"], "emit");
             match test.symbol.name.as_str() {
                 "ordinary_and_cli" => assert!(test.evidence.iter().any(|e| e.kind == "graph_seed")),
-                "forwarded" | "configure_outer_builder" => assert_eq!(test.evidence.len(), 1),
+                "forwarded"
+                | "configure_outer_builder"
+                | "asserted_helper"
+                | "asserted_command" => assert_eq!(test.evidence.len(), 1),
                 other => panic!("unexpected command link to {other}"),
             }
         }
+        let dependencies = (0..256)
+            .map(|i| format!("dep{i}='1'\n"))
+            .collect::<String>();
+        write_impact_file(
+            &root,
+            "Cargo.toml",
+            &format!("{manifest}[dependencies]\n{dependencies}"),
+        );
+        let limited = impact().unwrap();
+        assert!(limited
+            .precision_notes
+            .iter()
+            .any(|note| note == "rust_crate_binding_limit"));
+        assert_eq!(
+            serde_json::to_value(limited.tests.items).unwrap(),
+            serde_json::to_value(tests.items).unwrap()
+        );
         let path = root.join("Cargo.toml");
         let renamed = manifest.replace("pack-tool", "other-tool");
         let _hook =
@@ -11516,6 +11563,152 @@ fn across_modules() { unrelated(); }
     }
 
     #[test]
+    fn change_impact_checks_rust_receiver_shape_and_visible_type_before_following_callers() {
+        let source = r#"pub struct Reader;
+impl Reader {
+    pub fn open() -> u8 { 1 }
+
+    pub fn read(&self) -> u8 { 1 }
+}
+pub fn status() -> u8 { 1 }
+"#;
+        let root = impact_repo(
+            "rust_call_shape",
+            &[
+                ("src/lib.rs", source),
+                (
+                    "src/main.rs",
+                    r#"struct Report;
+impl Report { fn status() {} }
+mod checks;
+"#,
+                ),
+                (
+                    "src/checks.rs",
+                    r#"use super::*;
+mod tests {
+    use super::*;
+    #[test]
+    fn associated() { Report::status(); }
+    #[test]
+    fn free() { app::status(); }
+    #[test]
+    fn receiver() { app::Reader.read(); }
+    #[test]
+    fn builder() { std::fs::OpenOptions::new().open("path"); }
+    #[test]
+    fn qualified() { std::fs::File::open("path"); }
+    #[test]
+    fn imported() {
+        use std::fs::File;
+        File::open("path");
+    }
+}
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/lib.rs", &source.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "rust_call_shape");
+        let tests = change_impact(&store, &root, "HEAD", 1, 100).unwrap().tests;
+        let linked: BTreeSet<_> = tests
+            .items
+            .iter()
+            .filter(|test| test.minimum_depth.is_some())
+            .map(|test| test.symbol.name.as_str())
+            .collect();
+        assert_eq!(linked, BTreeSet::from(["free", "receiver"]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_checks_external_type_bindings_and_preserves_ambiguous_calls() {
+        let source = "pub struct Reader;\nimpl Reader {\n    pub fn open() -> u8 { 1 }\n}\n";
+        let manifest = "[package]\nname='app'\n[dependencies]\nbackend={version='1'}\n";
+        let root = impact_repo(
+            "rust_imported_types",
+            &[
+                (".gitignore", "Cargo.toml\n"),
+                ("src/lib.rs", source),
+                (
+                    "src/main.rs",
+                    r#"use backend::Connection;
+mod tests {
+    use super::*;
+    #[test]
+    fn inherited() { Connection::open(); }
+    #[test]
+    fn renamed() {
+        use app::Reader as Connection;
+        Connection::open();
+    }
+}
+"#,
+                ),
+                (
+                    "tests/client.rs",
+                    r#"use backend::Connection;
+#[test]
+fn qualified() { backend::Connection::open(); }
+#[test]
+fn imported() { Connection::open(); }
+#[test]
+fn shadowed() {
+    use app::Reader as Connection;
+    Connection::open();
+}
+#[test]
+fn unresolved() { unknown::Connection::open(); }
+"#,
+                ),
+                (
+                    "tests/local.rs",
+                    r#"mod backend { pub use app::Reader as Connection; }
+#[test]
+fn local() { backend::Connection::open(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "Cargo.toml", manifest);
+        write_impact_file(&root, "src/lib.rs", &source.replace('1', "2"));
+        let store = index_impact(&root, "rust_imported_types");
+        let impact = || {
+            change_impact(&store, &root, "HEAD", 1, 100)
+                .unwrap()
+                .tests
+                .items
+                .into_iter()
+                .filter(|test| test.minimum_depth.is_some())
+                .map(|test| test.symbol.name)
+                .collect::<BTreeSet<_>>()
+        };
+        let expected = ["local", "shadowed", "renamed", "unresolved"].map(str::to_owned);
+        assert_eq!(impact(), BTreeSet::from(expected));
+        write_impact_file(
+            &root,
+            "Cargo.toml",
+            &manifest.replace("version='1'", "workspace=true"),
+        );
+        assert_eq!(
+            impact(),
+            BTreeSet::from(
+                [
+                    "local",
+                    "shadowed",
+                    "renamed",
+                    "unresolved",
+                    "imported",
+                    "qualified",
+                    "inherited"
+                ]
+                .map(str::to_owned)
+            )
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn change_impact_respects_rust_owners_without_losing_aliases_or_trait_methods() {
         let source = r#"pub struct Reader;
 impl Reader {
@@ -11689,12 +11882,37 @@ mod uncertain {
 
     #[test]
     fn change_impact_keeps_rust_callers_in_scope_across_hops() {
-        let source = "fn changed() -> u8 { 1 }\npub fn run() -> u8 { changed() }\n";
+        let source = "fn changed() -> u8 { 1 }\npub fn run() -> u8 { changed() }\nmod tests;\n";
         let root = impact_repo(
             "scoped_callers",
             &[
                 ("src/active.rs", source),
-                ("src/other.rs", "pub fn run() -> u8 { 3 }\n"),
+                (
+                    "src/active/tests.rs",
+                    "use super::*;\n#[test]\nfn from_parent() { run(); }\n",
+                ),
+                ("src/other.rs", "pub fn run() -> u8 { 3 }\nmod tests;\n"),
+                (
+                    "src/other/tests.rs",
+                    r#"use super::*;
+struct Task;
+impl Task { fn invoke(&self) { run(); } }
+#[test]
+fn different_parent() { run(); }
+#[test]
+fn competing_glob() {
+    use crate::active::*;
+    run();
+}
+#[test]
+fn inside_method() { Task.invoke(); }
+#[test]
+fn override_parent() {
+    use crate::active::run;
+    run();
+}
+"#,
+                ),
                 (
                     "src/lib.rs",
                     r#"mod active;
@@ -11743,23 +11961,31 @@ mod real {
         );
         write_impact_file(&root, "src/active.rs", &source.replace('1', "2"));
         let store = index_impact(&root, "scoped_callers");
-        let response = change_impact(&store, &root, "HEAD", 2, 100).unwrap();
+        let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         let linked: BTreeSet<_> = response
             .tests
             .items
             .iter()
-            .filter(|test| test.minimum_depth == Some(2))
-            .map(|test| test.symbol.name.as_str())
+            .filter_map(|test| {
+                test.minimum_depth
+                    .map(|depth| (test.symbol.name.as_str(), depth))
+            })
             .collect();
         assert_eq!(
             linked,
-            BTreeSet::from([
-                "qualified",
-                "aliased",
-                "still_linked",
-                "via_active",
-                "local_override"
-            ])
+            BTreeSet::from(
+                [
+                    "qualified",
+                    "aliased",
+                    "still_linked",
+                    "via_active",
+                    "local_override",
+                    "from_parent",
+                    "competing_glob",
+                    "override_parent",
+                ]
+                .map(|name| (name, 2))
+            )
         );
         std::fs::remove_dir_all(root).unwrap();
     }

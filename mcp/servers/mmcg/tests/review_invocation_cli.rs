@@ -3,6 +3,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/cli_path.rs"]
+mod cli_path;
 #[path = "../src/test_executable.rs"]
 mod test_executable;
 
@@ -96,6 +98,7 @@ esac
 
 struct Fixture {
     _temp: tempfile::TempDir,
+    cli_path: std::ffi::OsString,
     root: PathBuf,
     home: PathBuf,
     harness: PathBuf,
@@ -116,11 +119,13 @@ impl Fixture {
         for path in [&root, &home, &harness, &bin] {
             fs::create_dir_all(path).unwrap();
         }
+        let bin = bin.canonicalize().unwrap();
         let fixture = Self {
             root: root.canonicalize().unwrap(),
             home: home.canonicalize().unwrap(),
             harness: harness.canonicalize().unwrap(),
-            bin: bin.canonicalize().unwrap(),
+            cli_path: cli_path::isolated(temp.path(), Some(&bin)),
+            bin,
             _temp: temp,
         };
         fixture.mode("positive");
@@ -238,10 +243,7 @@ impl Fixture {
         command
             .current_dir(&self.root)
             .env_clear()
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.bin.display()),
-            )
+            .env("PATH", &self.cli_path)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("CODEX_HOME", self.home.join("codex"))

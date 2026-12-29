@@ -3,6 +3,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/cli_path.rs"]
+mod cli_path;
 #[path = "../src/test_executable.rs"]
 mod test_executable;
 
@@ -35,6 +37,7 @@ printf 'PRIVATE_REVIEW_CHECK_OUTPUT\n'
 
 struct Fixture {
     _temp: tempfile::TempDir,
+    cli_path: std::ffi::OsString,
     root: PathBuf,
     home: PathBuf,
 }
@@ -51,6 +54,7 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&home).unwrap();
         let fixture = Self {
+            cli_path: cli_path::isolated(temp.path(), None),
             root: root.canonicalize().unwrap(),
             home: home.canonicalize().unwrap(),
             _temp: temp,
@@ -126,7 +130,7 @@ impl Fixture {
         command
             .current_dir(&self.root)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("PATH", &self.cli_path)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("CODEX_HOME", self.home.join("codex"))

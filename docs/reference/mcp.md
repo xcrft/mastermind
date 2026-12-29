@@ -180,7 +180,7 @@ The tool reads no source and writes no configuration. The CLI form is
 | `mmcg_dependency_cycles` | Optional `language`, `min_size` (2-100, default 2), `top` (1-200, default 50) | Groups of files that import each other. See [cycle limits](#dependency-cycle-limits) |
 | `mmcg_symbols_changed_since` | `git_ref`, optional `root`, `top` (default 100, max 500) | Symbol diff against a Git ref: `files_in_diff`, `added`, `removed`, `signature_changed`, `errors`, each capped at `top` with exact totals in `coverage`. At 10,000 files totals are null and `source_truncated` is set |
 | `mmcg_change_impact` | `since`, optional `root`, `depth` (1-5), `top` (1-500) | Staged, unstaged and untracked changes: changed symbols, dependency candidates, component crossings, ranked test candidates and `disciplines` |
-| `mmcg_test_impact` | `since`, optional `root`, `depth` (1-5), `top` (1-500) | The test part of `mmcg_change_impact`. See [test candidates](#test-candidates) |
+| `mmcg_test_impact` | `since`, optional `root`, `depth` (1-5), `top` (1-500), `cursor` | The test part of `mmcg_change_impact` with [continuation for more candidates](#test-candidates) |
 | `mmcg_brief` | `role` (`planner`, `executor`, `auditor`), `since`, optional `root`, `budget_tokens` (256-8,000, default 2,000) | One role packet. See [bounded role briefs](#bounded-role-briefs) |
 | `mmcg_status` | none | Index path, counts, contract flags and freshness. See [status fields](#status-fields) |
 
@@ -240,6 +240,121 @@ Test attributes such as Rust `test`, `tokio::test` and `async_std::test` mark a
 test whatever the file name. The classes rank candidates. They do not show that
 a test ran or reaches the change, so keep the repository's full test gate.
 
+Start with `mmcg_test_impact` and `{"since":"HEAD"}`. The first page matches
+the tests in `mmcg_change_impact` and CLI `impact` for the same arguments.
+Each page holds up to 500 tests. The `top` argument controls the caller list.
+
+1. If the result includes `next_cursor`, pass its value as `cursor` to
+   `mmcg_test_impact`. Keep the other arguments unchanged.
+2. Append `tests.items` in page order. A test with multiple kinds of evidence
+   appears once, at its strongest rank. `tests.returned` counts this page.
+   A known `tests.total` counts all distinct candidates across pages.
+3. Stop when `next_cursor` is absent. With a known total, `test_limit` means
+   another page follows. The last page has `tests.truncated: false`.
+   On `invalid_test_cursor` or `snapshot_changed`, discard the partial list
+   and restart without a cursor.
+
+An unknown total (`null`) means the analysis was incomplete. Keep the
+truncation reason and precision notes. Incomplete results have no continuation.
+The heuristic scan stops at 50,000 component paths, 50,000 candidate rows
+or 16 MiB of test names, paths and kinds. Exceeding any bound produces
+`heuristic_work_limit`. Graph results remain available within their own limits.
+
+The graph shares caller links across changed symbols and keeps the shortest
+distance for each pair of seed and caller. Repeated calls and multiple paths
+to the same caller count once per seed. Above 5,000 pairs, or if the walk
+exhausts its budget (2 seconds or 250,000 SQLite progress ticks), the result
+reports `graph_work_limit` and omits the incomplete graph. Use a smaller diff
+or a lower `depth` for a narrower analysis. Changing `top` only limits output.
+
+For Rust, change impact starts from the changed declaration when it is still
+indexed. The graph checks each call or reference before following its callers.
+It can distinguish local functions, associated functions, imports and explicit
+`crate::` paths in a conventional `src/` tree. For example, a call to
+`crate::storage::tests::reset()` does not link to a change in
+`queries::tests` when the index identifies the owning module. A call in
+another language alone does not link to an ordinary Rust function.
+
+In conventional Rust `src/` and `tests/` trees the graph uses module privacy
+to exclude unrelated callers of private functions and inherent methods.
+Child modules can still call them. For `Type::method()`, the graph checks
+whether another type defines that inherent method. It follows `crate::`
+paths, named imports and `use super::*` across inline and file modules.
+For example, after `use super::cache`, a call to `cache::Reader::load()`
+can exclude `Writer::load()`. A nearer binding or a competing wildcard
+stops the lookup through `super::*`. A resolved inherent call also excludes
+unrelated free functions of the same name. A call such as `file.open()`
+cannot reach an inherent `fn open(path: &Path)` with no `self` parameter.
+
+This lookup uses indexed declarations. It cannot see a `type` alias that
+shadows a wildcard import. Unresolved names, `Self` and trait implementations
+can still match by name.
+
+For calls from Rust binaries and integration tests, change impact reads
+`Cargo.toml` in packages with an indexed `src/lib.rs` or `src/main.rs`. It uses
+`[lib].name` or the package name with hyphens replaced by underscores. It also
+follows explicit in-repository path dependencies and their Cargo aliases.
+For example, after `use api::verify as check`, a call to `check::run()` can
+exclude `api::task::run` when the index identifies a unique `api::verify::run`.
+The query rechecks the bindings before returning. It runs no Cargo commands.
+
+For an inherent method in the package library, a different type from
+`std` or a directly declared registry dependency can rule out a match.
+For example, after `use backend::Connection`, `Connection::open()` can
+exclude `Store::open()`. Integration tests can also spell out
+`backend::Connection::open()`. In `src/`, the lookup requires a named
+type import for registry dependencies. It does not read registry sources.
+Renamed or workspace-inherited dependencies and custom library roots can
+remain unresolved. A local module or import can shadow the crate name.
+
+The lookup reads up to 64 KiB per manifest. Above 64 entry points or 256
+bindings it reports `rust_crate_binding_limit`. If local bindings fit, it
+keeps them and skips registry filtering. Otherwise it skips crate filtering.
+
+Rust integration tests can also reach a handler through a child process.
+Look for `evidence[].kind == "rust_cli_dispatch"`. The `seed` identifies the
+change. The `dispatch` object gives the Cargo `binary`, the space-separated
+`command` (for example `bundle write-file`) and the `handler` symbol with its
+file and line. The result omits the argument list.
+
+The handler must itself have changed or call a changed symbol within
+`depth`. A launch adds one terminal step to the test path. At depth 3, a test can
+appear at depth 4. This does not extend the caller walk. A test with a
+shorter path keeps its rank and both kinds of evidence.
+
+The query matches a conventional Cargo `src/main.rs` target to clap
+subcommand match arms. A direct call such as `Reader::load()` in an arm
+can identify an inherent method when `main.rs` explicitly imports the type
+from the package library. Calls inside additional branches and ambiguous
+owners can be missed. The scan follows literal arguments through local helpers
+in `tests/` and looks for `std::process::Command` launches using
+`env!("CARGO_BIN_EXE_…")` with `output`, `status` or `spawn`. A helper at the
+start of an `assert!` condition can take a literal argument slice, as in
+`assert!(run(&["index"]).status.success())`. If the helper returns a
+`Command`, the assertion must launch it. A message mentioning the command
+does not count. The scan checks simple forwarded boolean flags on an
+unambiguous path. Copied executables, dynamic
+commands, custom parsers and more complex branches may be missed. A command
+can also fail validation before it reaches the change. Check the actual run.
+
+The scan allows up to 128 source files, 8 MiB of source, two million syntax
+nodes and 2,048 test links per query. On `rust_cli_work_limit`, the response
+keeps ordinary candidates, drops partial launch evidence and omits the
+cursor. Test and component totals are unknown.
+
+On the same index connection, later pages and repeated queries can reuse the
+last complete set of Rust CLI links. Each request still checks the index,
+worktree, Cargo targets, graph inputs and contents of every scanned file,
+including files with no matches. The server keeps up to 2 MiB of link data
+and paths in memory. It retains no source text, syntax trees or argument lists.
+After a restart, a change to the inputs or an oversized result, the next
+request scans again. Cursor validation is unchanged.
+
+Check the seed and call site for unresolved aliases, re-exports, conditional
+compilation and custom module paths. Those can still produce ambiguous or
+missing links. A test that loses its only graph link can still appear as a
+same-component heuristic.
+
 #### Status fields
 
 | Field | Meaning |
@@ -274,7 +389,7 @@ and the Markdown file stays the source of truth.
 | `mmcg_docs` | `query`, optional `top` (default 10, max 50) | Markdown sections from the history corpus, root `README.md` and `docs/**/*.md`, with heading chains and line ranges. An older section parser reports `section_extractor_current: false` and withholds excerpts. Docs with detected secrets are skipped |
 | `mmcg_project_profile` | Optional `query` (max 256 characters), `top` (default 12, max 32) | Sections and claim candidates from the root `CONTEXT.md`. See [project profile](#project-profile) |
 | `mmcg_engrams` | Optional `paths`, `symbols`, `triggers` (32 selectors in total), `scope` (`project` by default, `all` or `personal`), `top` (default 8, max 32) | Active lessons accepted on this machine, read live from the lessons files, escaped and fenced, with the chosen entries' hashed anchors checked against the current files. Personal lessons only when `scope` asks for them. See [engram memory](engram.md) |
-| `mmcg_context` | `since`, `role`, optional `paths`, `workflow`, `query`, `budget_tokens` (1,024-16,000, default 8,000) | A read-only context packet. See [context packets](persona.md#context-packets) |
+| `mmcg_context` | `since`, `role`, optional `paths`, `workflow`, `query`, `budget_tokens` (1,024-16,000, default 8,000) | A read-only packet. Explicit paths take priority over diff selectors for project lessons. Only the memory layer carries lessons and reports selectors and whole entries omitted. With no work selectors it returns no lessons. See [context packets](persona.md#context-packets) |
 | `mmcg_profile` | Optional `paths` (max 64), `role`, `workflow`, `budget_tokens` (256-8,000, default from `init --profile-budget`, else 4,000) | The reviewed personal profile. See [profile access](persona.md#profile-access) |
 | `mmcg_mining_submit` | `ticket_id` from the prompt hook, `candidates` (0-2 objects with `when`, `behavior`, `exception`, `evidence_kind`, `quote`) | Stages candidates that cite exact user prose. See [mining in the current task](persona.md#mining-in-the-current-task) |
 
@@ -308,14 +423,16 @@ under `docs/adr`, `docs/adrs`, `docs/decisions`, `adr`, `adrs` and
 
 ## Bounded role briefs
 
-`mmcg_brief` and `mastermind brief` share one builder. CLI JSON is the MCP
-`structuredContent` packet. Paths and names are escaped as untrusted data, and
+`mmcg_brief` and `mastermind brief` share one builder. CLI JSON matches the
+current stateful MCP `structuredContent` packet. Legacy MCP sizes its text-only
+response separately. Paths and names are escaped as untrusted data, and
 source bodies, signatures, literals and history excerpts are left out.
 
 | Field | Content |
 |---|---|
 | `schema_version`, `repository_content_untrusted`, `role`, `freshness`, `baseline`, `scope`, `budget` | Packet identity and checks, with separate structural and history freshness |
 | `changes` | Changed files and symbols |
+| `engrams` | Optional standalone planner references. Each item has a lesson ID, the project lessons file path, the heading line and `status: "verified"` |
 | `callers` | Up to eight changed-symbol seeds each, with seed count, collision count and edge precision |
 | `api_crossings` | Changed seed, components, impacted symbol and minimum static depth |
 | `tests` | Up to eight direct, transitive or same-component evidence records each |
@@ -326,19 +443,41 @@ source bodies, signatures, literals and history excerpts are left out.
 | Cap | Value |
 |---|---:|
 | Changed files / changed symbols / API crossings | 100 / 100 / 50 |
+| Planner lesson references / work selectors / anchor checks | 8 / 32 / 64 |
 | Callers / seeds per caller | 100 / 8 |
 | Tests / evidence per test | 50 / 8 |
 | History citations / history terms | 10 / 8 |
 
 | Role | Admission order |
 |---|---|
-| `planner` | changes, API crossings, callers, history, tests |
+| `planner` | changes, project lesson references, API crossings, callers, history, tests |
 | `executor` | changes, API crossings, tests, callers, history |
 | `auditor` | tests, API crossings, callers, changes, history |
+
+Within changes, files and symbols each keep a prefix of their original order.
+The builder trims the longer list first. On a tie it trims symbols, so the
+last file survives when only one row fits. The role order still applies
+between sections. A larger response budget cannot recover a source limit.
 
 The budget estimate is `ceil(serialized MCP tool-result bytes / 4)`, counting
 the JSON text and the structured copy. An incomplete change-file scope sets
 `scope_incomplete_reason`.
+
+Standalone planner briefs match changed paths and symbol names before budget
+cuts. A project lesson must be active, accepted locally in its current form
+and match a hashed anchor. All its hashed anchors must verify. A selector
+alone cannot qualify it. The brief excludes personal lessons, lesson text
+and anchor details. To read a referenced lesson, use `mmcg_engrams` with
+the relevant paths or symbols and check the returned ID and anchor statuses.
+See [Engram memory](engram.md) for review and revalidation.
+
+`engrams.total` counts accepted matches before verification and result limits.
+`omitted.engrams.source_limit` counts matches withheld by those checks and
+limits. A null total means the scope or source was incomplete.
+`precision_notes` reports incomplete selection, unavailable sources, group
+caps, entries needing revalidation and skipped anchor checks when applicable.
+`omitted.engrams.budget` counts whole verified references dropped to fit.
+With no matches or omissions the brief leaves out both Engram fields.
 
 | Failure | Meaning |
 |---|---|

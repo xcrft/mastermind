@@ -2170,7 +2170,7 @@ fn schema_facts() -> Value {
 fn schema_context() -> Value {
     json!({
         "name":"mmcg_context",
-        "description":"Preview one bounded context packet for a role: code diff, project CONTEXT.md, optional documentation query, granted personal advice and historical task state. Read-only: never refreshes indexes, mines, invokes a model or records delivery. Each layer retains independent freshness/revision/omission status; the packet is not an atomic cross-store snapshot, a truth guarantee or a permission grant. Person access uses only server-bound root and MMCG_PROFILE_CLIENT with an existing grant. Budget covers compact packet JSON, not MCP framing, using ceil(UTF-8 bytes/4), not a model tokenizer. Paths select personal advice; code covers the repository diff.",
+        "description":"Preview a read-only context packet with the repository diff, project CONTEXT.md, matching fenced project lessons, optional documentation, granted personal advice and historical task state. Paths select personal advice and take precedence over diff selectors for lessons. Empty work selection returns no lessons. The memory layer reports selector and budget omissions. Each layer has independent freshness and revision checks. No atomic cross-store snapshot, truth guarantee or permission grant. Person access uses the server-bound root and MMCG_PROFILE_CLIENT with an existing grant. Never refreshes indexes, mines, invokes a model or records delivery. Budget uses ceil(compact packet UTF-8 bytes/4), excluding MCP framing.",
         "inputSchema":{
             "type":"object",
             "properties":{
@@ -2298,7 +2298,7 @@ fn handle_effort_route(_store: &mut Store, args: &Value) -> Result<Value, Handle
 fn schema_brief() -> Value {
     json!({
         "name": "mmcg_brief",
-        "description": "Build one deterministic revision-bound context packet for a planner, executor, or auditor. Repository strings are untrusted typed data; source bodies, signatures, literals, defaults, and history excerpts are excluded. The token budget covers the final MCP result envelope.",
+        "description": "Build one revision-bound context packet for a planner, executor, or auditor. Only planners receive references to locally accepted project lessons with verified anchors matching the diff. Repository strings are untrusted data. Excludes lesson text, personal lessons, source bodies, signatures, literals, defaults and history excerpts. The token budget covers the final MCP result envelope.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2508,10 +2508,15 @@ fn schema_concept_finish() -> Value {
 }
 
 fn schema_test_impact() -> Value {
-    impact_input_schema(
+    let mut schema = impact_input_schema(
         "mmcg_test_impact",
-        "Exact candidate-test projection of mmcg_change_impact. Focused candidates never replace the full repository gate.",
-    )
+        "Candidate tests from mmcg_change_impact. Pass next_cursor as cursor with the same arguments to read the next 500 tests. Focused candidates never replace the full repository gate.",
+    );
+    schema["inputSchema"]["properties"]["cursor"] = json!({
+        "type": "string",
+        "description": "Continuation returned by the previous page. Restart without it if the snapshot changed."
+    });
+    schema
 }
 
 fn schema_recent_changes() -> Value {
@@ -3319,14 +3324,20 @@ fn run_change_impact(
     store: &mut Store,
     args: &Value,
 ) -> Result<queries::ChangeImpactResponse, HandlerError> {
-    run_change_impact_with_engine(store, args, &queries::change_impact)
+    run_change_impact_with_engine(store, args, queries::change_impact)
 }
 
-fn run_change_impact_with_engine(
+fn run_change_impact_with_engine<T>(
     store: &mut Store,
     args: &Value,
-    impact_engine: &queries::ImpactEngine<'_>,
-) -> Result<queries::ChangeImpactResponse, HandlerError> {
+    impact_engine: impl FnOnce(
+        &Store,
+        &std::path::Path,
+        &str,
+        u32,
+        usize,
+    ) -> Result<T, queries::ChangeImpactError>,
+) -> Result<T, HandlerError> {
     let (since, root, depth, top) = impact_arguments(store, args)?;
     ensure_fresh_index(store)?;
     impact_engine(store, &root, &since, depth, top)
@@ -3698,9 +3709,23 @@ fn test_impact_projection(
 }
 
 fn handle_test_impact(store: &mut Store, args: &Value) -> Result<Value, HandlerError> {
-    let response = run_change_impact(store, args)?;
-    test_impact_projection(&response)
-        .map_err(|error| HandlerError::internal("serialize_response", error))
+    let cursor = match args.get("cursor") {
+        None => queries::TestCursor::default(),
+        Some(value) => value
+            .as_str()
+            .and_then(queries::TestCursor::parse)
+            .ok_or_else(|| HandlerError::InvalidArguments("invalid_test_cursor".into()))?,
+    };
+    let (response, next) =
+        run_change_impact_with_engine(store, args, |store, root, since, depth, top| {
+            queries::change_impact_page(store, root, since, depth, top, Some(cursor))
+        })?;
+    let mut projection = test_impact_projection(&response)
+        .map_err(|error| HandlerError::internal("serialize_response", error))?;
+    if let Some(next) = next {
+        projection["next_cursor"] = Value::String(next);
+    }
+    Ok(projection)
 }
 
 fn handle_test_impact_with_engine(
@@ -6331,6 +6356,120 @@ mod tests {
     }
 
     #[test]
+    fn planner_brief_budgets_verified_project_references_only_outside_context() {
+        let (root, mut store) = impact_fixture("planner-engrams");
+        let home = tempfile::tempdir().unwrap();
+        let lesson = |id: &str, anchor: &str| {
+            format!(
+                "\n## {id}\n\n- **Status:** active\n- **Kind:** `gotcha`\n- **Anchors:** `{anchor}`\n- **Reusable lesson:** Project prose only.\n"
+            )
+        };
+        let hash = crate::engram::hash_lines(&["    return 2"]);
+        let current = format!("src/app.py#L2@{hash}");
+        let stale = format!(
+            "src/app.py#L2@{}",
+            crate::engram::hash_lines(&["    return 1"])
+        );
+        let accepted = format!(
+            "# Project lessons\n{}{}",
+            lesson("lesson-current", &current),
+            lesson("lesson-stale", &stale),
+        );
+        crate::engram::accept_all_for_tests(&accepted, home.path());
+        std::fs::create_dir_all(root.join(".mastermind/tasks")).unwrap();
+        std::fs::write(
+            root.join(crate::engram::PROJECT_LESSONS_PATH),
+            accepted + &lesson("lesson-unaccepted", &current),
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join(crate::engram::PERSONAL_LESSONS_PATH),
+            lesson("lesson-personal", "src/app.py"),
+        )
+        .unwrap();
+        crate::indexer::Indexer::new(&root)
+            .index_all(&mut store, true)
+            .unwrap();
+        crate::engram::set_test_home(Some(home.path()));
+        let call = |store: &mut Store, role: &str, budget: u32| {
+            let result = handle_tools_call(
+                ProtocolVersion::Current,
+                store,
+                &json!({
+                    "name": "mmcg_brief",
+                    "arguments": {"role": role, "since": "HEAD", "budget_tokens": budget}
+                }),
+            )
+            .unwrap();
+            assert_eq!(result["isError"], false, "{result}");
+            let bytes = serde_json::to_vec(&result).unwrap().len();
+            let payload = unwrap_content(&result);
+            assert_eq!(result["structuredContent"], payload);
+            assert_eq!(payload["budget"]["final_envelope_bytes"], bytes);
+            assert_eq!(payload["budget"]["estimated_tokens"], bytes.div_ceil(4));
+            assert!(bytes <= budget as usize * 4);
+            payload
+        };
+        let planner = call(&mut store, "planner", 2000);
+        let cli = crate::query_service::build_brief_current(
+            &mut store,
+            &root,
+            "HEAD",
+            queries::BriefRole::Planner,
+            2000,
+            &brief_current_envelope_bytes,
+        )
+        .unwrap();
+        assert_eq!(planner, serde_json::to_value(&cli).unwrap());
+        assert_eq!(
+            planner["engrams"],
+            json!({
+                "total": 2, "returned": 1,
+                "items": [{"id":"lesson-current", "path":".mastermind/tasks/_lessons.md", "line":3, "status":"verified"}],
+            })
+        );
+        assert_eq!(planner["omitted"]["engrams"]["source_limit"], 1);
+        assert!(planner["precision_notes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("engram_needs_reverify:1")));
+        let encoded = planner.to_string();
+        for excluded in [
+            "Project prose only.",
+            "lesson-stale",
+            "lesson-unaccepted",
+            "lesson-personal",
+            &hash,
+        ] {
+            assert!(!encoded.contains(excluded), "{excluded}");
+        }
+        let small = call(&mut store, "planner", cli.budget.minimum_tokens);
+        assert_eq!(small["engrams"]["items"], json!([]));
+        assert_eq!(small["engrams"]["returned"], 0);
+        assert_eq!(small["omitted"]["engrams"]["budget"], 1);
+        for role in ["executor", "auditor"] {
+            let other = call(&mut store, role, 2000);
+            assert!(other.get("engrams").is_none());
+            assert!(other["omitted"].get("engrams").is_none());
+        }
+        let context = handle_context(
+            &mut store,
+            &json!({"role":"planner","since":"HEAD","budget_tokens":16000}),
+        )
+        .unwrap();
+        let layers = &context["layers"];
+        assert_eq!(layers["code"]["status"], "ok");
+        assert!(layers["code"]["data"].get("engrams").is_none());
+        assert_eq!(
+            layers["memory"]["data"]["engrams"][0]["id"],
+            "lesson-current"
+        );
+        crate::engram::set_test_home(None);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn brief_cli_custom_index_rejects_a_repository_subdirectory() {
         let (root, store) = impact_fixture("brief-cli-root-mismatch");
         let db = root.join(".mastermind/mmcg.db");
@@ -6695,6 +6834,94 @@ mod tests {
             .collect()
         );
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn test_impact_pages_merge_late_evidence_and_reject_mixed_snapshots() {
+        let mut source = String::from("fn value() -> u8 { 1 }\n");
+        for i in 0..999 {
+            source.push_str(&format!("#[test]\nfn check_{i:03}() {{}}\n"));
+        }
+        source.push_str("#[test]\nfn reaches_value() { assert_eq!(value(), 2); }\n");
+        let (root, mut store) = impact_fixture_with_source(
+            "paged_tests",
+            "src/lib.rs",
+            &source,
+            &source.replacen("{ 1 }", "{ 2 }", 1),
+        );
+        let args = json!({"root": root, "since": "HEAD"});
+        let full = handle_change_impact(&mut store, &args).unwrap();
+        assert_eq!(full["tests"]["total"], 1000);
+        assert_eq!(full["tests"]["returned"], 500);
+        assert_eq!(full["tests"]["truncation_reason"], "test_limit");
+        assert_eq!(
+            full["affected_components"]["items"][0]["candidate_tests"],
+            1000
+        );
+        let first = &full["tests"]["items"][0];
+        assert_eq!(first["symbol"]["name"], "reaches_value");
+        assert_eq!(first["classification"], "direct");
+        assert_eq!(first["evidence"].as_array().unwrap().len(), 2);
+
+        let mut continuation = args.clone();
+        for version in [ProtocolVersion::Current, ProtocolVersion::Legacy] {
+            let mut page = |arguments: &Value| {
+                let result = handle_tools_call(
+                    version,
+                    &mut store,
+                    &json!({"name":"mmcg_test_impact", "arguments":arguments}),
+                )
+                .unwrap();
+                assert_eq!(result["isError"], false);
+                unwrap_content(&result)
+            };
+            let head = page(&args);
+            assert_eq!(head["tests"], full["tests"]);
+            continuation["cursor"] = head["next_cursor"].clone();
+            let tail = page(&continuation);
+            assert_eq!(tail["tests"]["total"], 1000);
+            assert_eq!(tail["tests"]["returned"], 500);
+            assert_eq!(tail["tests"]["truncated"], false);
+            assert!(tail.get("next_cursor").is_none());
+            let names: Vec<_> = [&head, &tail]
+                .into_iter()
+                .flat_map(|p| p["tests"]["items"].as_array().unwrap())
+                .skip(1)
+                .map(|r| r["symbol"]["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                names,
+                (0..999)
+                    .map(|i| format!("check_{i:03}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut wrong_query = continuation.clone();
+        wrong_query["depth"] = json!(1);
+        let mut rejected = |arguments: &Value, error: &str| {
+            let result = handle_tools_call(
+                ProtocolVersion::Current,
+                &mut store,
+                &json!({"name":"mmcg_test_impact", "arguments":arguments}),
+            )
+            .unwrap();
+            assert_eq!(result["isError"], true);
+            assert_eq!(unwrap_content(&result)["error"], error);
+        };
+        rejected(&wrong_query, "snapshot_changed");
+        for bad in [
+            Value::Null,
+            json!("bad"),
+            json!(format!("v1.0.{}", "0".repeat(64))),
+        ] {
+            let mut broken = args.clone();
+            broken["cursor"] = bad;
+            rejected(&broken, "invalid_test_cursor");
+        }
+        std::fs::write(root.join("note.txt"), "changed worktree").unwrap();
+        rejected(&continuation, "snapshot_changed");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -8609,70 +8836,6 @@ mod checks {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A `BufRead` that serves a fixed byte buffer and, once past `delay_at`,
-    /// sleeps once for `delay` before yielding the rest — used to guarantee a
-    /// later line (e.g. a cancel notification) is only observed by the
-    /// reader thread after the main thread has had ample time to start
-    /// processing an earlier request.
-    struct DelayedCursor {
-        bytes: Vec<u8>,
-        pos: usize,
-        delay_at: usize,
-        delay: std::time::Duration,
-        slept: bool,
-    }
-
-    impl std::io::Read for DelayedCursor {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let chunk = self.fill_buf()?;
-            let n = chunk.len().min(buf.len());
-            buf[..n].copy_from_slice(&chunk[..n]);
-            self.consume(n);
-            Ok(n)
-        }
-    }
-
-    impl std::io::BufRead for DelayedCursor {
-        fn fill_buf(&mut self) -> io::Result<&[u8]> {
-            if self.pos >= self.delay_at && !self.slept {
-                self.slept = true;
-                std::thread::sleep(self.delay);
-            }
-            Ok(&self.bytes[self.pos..])
-        }
-
-        fn consume(&mut self, amount: usize) {
-            self.pos += amount;
-        }
-    }
-
-    /// A dense name-collision graph — every one of a handful of names has
-    /// many same-named definitions, all cross-connected — so a `max_depth =
-    /// 10` transitive-callers walk (`mmcg_impact`) does enough real SQL work
-    /// to still be running tens of milliseconds in, without depending on
-    /// exact timing to complete or hit its own internal 2s/250k-tick cap.
-    fn seed_dense_collision_fixture(store: &crate::store::Store) {
-        for index in 0..80 {
-            let name = format!("node{}", index % 8);
-            let id = store
-                .insert_symbol(
-                    &name,
-                    "function",
-                    &format!("src/{index}.rs"),
-                    1,
-                    2,
-                    None,
-                    None,
-                )
-                .unwrap();
-            for target in 0..8 {
-                store
-                    .insert_edge(id, None, &format!("node{target}"), "calls", 1)
-                    .unwrap();
-            }
-        }
-    }
-
     const INITIALIZE_LINE: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
     const INITIALIZED_LINE: &str =
         r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#;
@@ -8754,57 +8917,90 @@ mod checks {
         std::fs::remove_dir_all(root).ok();
     }
 
+    struct CancelInput {
+        frames: Cursor<String>,
+        notification: Option<mpsc::Receiver<String>>,
+        processed: Option<mpsc::Sender<()>>,
+    }
+
+    impl Read for CancelInput {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !buf.is_empty() && self.frames.position() == self.frames.get_ref().len() as u64 {
+                if let Some(notification) = self.notification.take() {
+                    let frame = notification
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(io::Error::other)?;
+                    self.frames = Cursor::new(frame);
+                } else if let Some(processed) = self.processed.take() {
+                    // The reader asks for another frame only after it has handled the cancel.
+                    processed.send(()).map_err(io::Error::other)?;
+                }
+            }
+            self.frames.read(buf)
+        }
+    }
+
+    fn cancel_during_impact(target: u64) -> Value {
+        let (root, mut store) = impact_fixture(&format!("cancel-{target}"));
+        store.set_default_work_budget(WorkBudget::UNLIMITED);
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
+        let call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "mmcg_change_impact", "arguments": {"since": "HEAD", "root": root}}
+        });
+        let cancel = json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": target}
+        });
+        let next = r#"{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}"#;
+        let (send_cancel, notification) = mpsc::channel();
+        let (processed, resumed) = mpsc::channel();
+        let input = CancelInput {
+            frames: Cursor::new(format!(
+                "{INITIALIZE_LINE}\n{INITIALIZED_LINE}\n{ping}\n{call}\n"
+            )),
+            notification: Some(notification),
+            processed: Some(processed),
+        };
+        let _hook = queries::install_impact_test_hook(
+            queries::ImpactTestStage::BeforeDataVersionRecheck,
+            move || {
+                send_cancel.send(format!("{cancel}\n")).unwrap();
+                resumed
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("reader did not process cancellation during impact");
+            },
+        );
+        let input = io::BufReader::new(input).chain(Cursor::new(format!("{next}\n")));
+        let mut output = Vec::new();
+        serve_io(&mut store, input, &mut output).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 4);
+        for (id, reply) in replies.iter().enumerate() {
+            assert_eq!(reply["id"], id);
+            assert!(reply.get("error").is_none(), "{reply}");
+        }
+        replies[2]["result"].clone()
+    }
+
     #[test]
     fn serve_io_cancel_interrupts_inflight_request() {
-        let (_tmp, mut store) = fresh_test_store();
-        // Unlimited outer budget: only the client cancel — not a budget —
-        // may interrupt this call.
-        store.set_default_work_budget(WorkBudget::UNLIMITED);
-        seed_dense_collision_fixture(&store);
+        let result = cancel_during_impact(2);
+        assert_eq!(result["isError"], true);
+        assert_eq!(unwrap_content(&result)["code"], "cancelled");
+    }
 
-        let slow_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mmcg_impact","arguments":{"name":"node0","max_depth":10}}}"#;
-        let cancel =
-            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
-        let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}"#;
-
-        let mut bytes =
-            format!("{INITIALIZE_LINE}\n{INITIALIZED_LINE}\n{slow_call}\n").into_bytes();
-        let delay_at = bytes.len();
-        bytes.extend_from_slice(format!("{cancel}\n{ping}\n").as_bytes());
-
-        let input = DelayedCursor {
-            bytes,
-            pos: 0,
-            delay_at,
-            delay: std::time::Duration::from_millis(150),
-            slept: false,
-        };
-        let mut output = CountingWriter::default();
-        let started = std::time::Instant::now();
-        serve_io(&mut store, input, &mut output).unwrap();
-        let elapsed = started.elapsed();
-
-        let text = String::from_utf8(output.bytes).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3, "initialize + tools/call + ping responses");
-
-        let call_response: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(call_response["id"], 1);
-        assert_eq!(call_response["result"]["isError"], true);
-        let content = unwrap_content(&call_response["result"]);
-        assert_eq!(
-            content.get("code").and_then(Value::as_str),
-            Some("cancelled")
-        );
-
-        let ping_response: Value = serde_json::from_str(lines[2]).unwrap();
-        assert_eq!(ping_response["id"], 2);
-        assert!(ping_response.get("error").is_none());
-
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "cancel should interrupt well before the walk's own internal 2s cap: {elapsed:?}"
-        );
+    #[test]
+    fn serve_io_late_cancel_does_not_abort_next_request() {
+        let result = cancel_during_impact(1);
+        assert_eq!(result["isError"], false);
+        assert_eq!(unwrap_content(&result)["schema_version"], 1);
     }
 
     #[test]
@@ -8923,101 +9119,22 @@ mod checks {
     }
 
     #[test]
-    fn serve_io_late_cancel_does_not_abort_next_request() {
-        let (_tmp, mut store) = fresh_test_store();
-
-        // `ping` (id 1) finishes near-instantly; a cancel notification for id
-        // 1 arrives only after a delay, by which point request 1 has long
-        // finished — it must not abort request 2.
-        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
-        let stale_cancel =
-            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
-        let next_call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mmcg_status","arguments":{}}}"#;
-
-        let mut bytes = format!("{INITIALIZE_LINE}\n{INITIALIZED_LINE}\n{ping}\n").into_bytes();
-        let delay_at = bytes.len();
-        bytes.extend_from_slice(format!("{stale_cancel}\n{next_call}\n").as_bytes());
-
-        let input = DelayedCursor {
-            bytes,
-            pos: 0,
-            delay_at,
-            delay: std::time::Duration::from_millis(80),
-            slept: false,
-        };
-        let mut output = CountingWriter::default();
-        serve_io(&mut store, input, &mut output).unwrap();
-
-        let text = String::from_utf8(output.bytes).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
-
-        let ping_response: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(ping_response["id"], 1);
-        assert!(ping_response.get("error").is_none());
-
-        let call_response: Value = serde_json::from_str(lines[2]).unwrap();
-        assert_eq!(call_response["id"], 2);
-        assert_eq!(call_response["result"]["isError"], false);
-        let content = unwrap_content(&call_response["result"]);
-        assert_ne!(
-            content.get("code").and_then(Value::as_str),
-            Some("cancelled")
-        );
-    }
-
-    #[test]
     fn cancel_maps_to_cancelled_not_work_limit() {
-        // Budget-expiry path: a pre-expired budget yields work_limit_exceeded.
-        let path = std::env::temp_dir().join("mmcg_mcp_cancel_vs_work_limit.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let (_tmp, mut store) = fresh_test_store();
         store.set_default_work_budget(WorkBudget {
-            deadline: Some(std::time::Duration::ZERO),
+            deadline: Some(Duration::ZERO),
             op_ticks: Some(0),
         });
-        let budget_result = handle_tools_call(
-            ProtocolVersion::Current,
-            &mut store,
-            &json!({ "name": "mmcg_search", "arguments": { "name": "anything" } }),
-        )
-        .unwrap();
-        let budget_content = unwrap_content(&budget_result);
-        assert_eq!(
-            budget_content.get("code").and_then(Value::as_str),
-            Some("work_limit_exceeded")
-        );
-
-        // Cancel path, on a fresh store with an unlimited budget: the same
-        // interrupt machinery reports `cancelled`, never `work_limit_exceeded`.
-        let (_cancel_tmp, mut cancel_store) = fresh_test_store();
-        cancel_store.set_default_work_budget(WorkBudget::UNLIMITED);
-        seed_dense_collision_fixture(&cancel_store);
-
-        let slow_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mmcg_impact","arguments":{"name":"node0","max_depth":10}}}"#;
-        let cancel =
-            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
-        let mut bytes =
-            format!("{INITIALIZE_LINE}\n{INITIALIZED_LINE}\n{slow_call}\n").into_bytes();
-        let delay_at = bytes.len();
-        bytes.extend_from_slice(format!("{cancel}\n").as_bytes());
-        let input = DelayedCursor {
-            bytes,
-            pos: 0,
-            delay_at,
-            delay: std::time::Duration::from_millis(150),
-            slept: false,
+        let request =
+            json!({"name": "mmcg_impact", "arguments": {"name": "node0", "max_depth": 10}});
+        let error_code = |store: &mut Store| {
+            let result = handle_tools_call(ProtocolVersion::Current, store, &request).unwrap();
+            assert_eq!(result["isError"], true);
+            unwrap_content(&result)["code"].clone()
         };
-        let mut output = CountingWriter::default();
-        serve_io(&mut cancel_store, input, &mut output).unwrap();
-        let text = String::from_utf8(output.bytes).unwrap();
-        let call_response: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
-        let cancel_content = unwrap_content(&call_response["result"]);
-        assert_eq!(
-            cancel_content.get("code").and_then(Value::as_str),
-            Some("cancelled")
-        );
-
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(error_code(&mut store), "work_limit_exceeded");
+        store.cancel_handle().cancel();
+        assert_eq!(error_code(&mut store), "cancelled");
+        assert_eq!(error_code(&mut store), "work_limit_exceeded");
     }
 }

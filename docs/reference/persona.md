@@ -85,6 +85,15 @@ mastermind miner access revoke . --client claude
 | `omitted`, `omitted_counts` | Lists with no delivered entry, and how many entries each list withheld |
 | `doctor` budget advice | A byte-based estimate of the budget that fits all verified feedback and habits, not measured model tokens |
 
+When a matching context packet arrives, check `layers.person.status` first.
+For `ok` with `omitted_reason: context_budget`, or budget cuts to `feedback`
+or `habits` in `data.omitted` or `data.omitted_counts`, a planner or executor
+with access to `mmcg_profile` can read the same paths, role and workflow once
+at the project budget. Use that result alone and report remaining omissions.
+A difference between `feedback_total` and the delivered count can also come
+from source checks. Denied access, a changed source or insufficient evidence
+cannot be repaired by increasing the budget.
+
 ## Context packets
 
 An agent can get one bounded packet that keeps personal advice apart from
@@ -123,9 +132,30 @@ ranks below the task, code, tooling contracts and product requirements.
 | `context_revision` | SHA-256 of the compact packet JSON with only that member removed. Hash the received bytes, because reserializing floats can change them |
 | `layer.revision` | Hash of the layer data before budget cuts |
 | `budget_tokens` | 1,024-16,000, default 8,000. The estimate is packet bytes divided by 4 |
-| Over budget | Whole layers are dropped in this order: documentation, memory, person, project, code, work. Metadata alone over budget fails |
+| Over budget | Drop documentation, then remove complete lessons from the end of memory. If none fit, drop memory, then person, project, code and work as needed. Metadata alone over budget fails |
 | Index exists but does not open | `context_index_unavailable` |
 | Index kept changing while copied | `context_index_snapshot_unavailable`, after one retry |
+
+### Reading the memory layer
+
+The packet uses up to 32 selectors. Requested paths take priority in sorted
+order. Changed paths and symbols from the code brief share the remaining
+slots. Each can use the other's spare slots. Without a usable selector the
+layer reports `no_work_selectors`. Use a direct [Engram query](engram.md) to
+inspect accepted lessons without a work filter.
+
+| Field under `layers.memory` | How to read it |
+|---|---|
+| `change_scope` | `as_reported` when the brief returned its reported changes, `partial` for missing rows or unknown totals, `unavailable` without a brief |
+| `selector_omissions` | Counts of unique `requested_paths`, `changed_paths` and `changed_symbols` left out by the limit. `invalid` counts rejected inputs separately |
+| `budget_omitted` | Number of whole lessons removed to fit the packet, when a cut was necessary. If none fit, `omitted_reason` is `context_budget` and `data` is null |
+| `data.counts` | `returned` and `needs_reverify` describe the remaining lessons. Selection and anchor check counts describe the lookup before budget cuts |
+
+The memory revision covers the full selected data. Native delivery rechecks
+that revision even when only the first lesson fit. The executor receives
+metadata alone for entries needing revalidation, as described in
+[Engram delivery](engram.md). The packet size and `context_revision` cover
+the exact bytes offered after withholding that text.
 
 ### Who gets which slice
 

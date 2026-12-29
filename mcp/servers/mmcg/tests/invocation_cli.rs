@@ -252,6 +252,24 @@ impl Fixture {
     fn receipt(&self) -> Value {
         self.json(RECEIPT)
     }
+    fn accept_lesson(&self, id: &str) {
+        use mmcg::engram::review::{self, Action, Reviewer};
+
+        let expected = review::describe(&self.root, id).unwrap();
+        review::review(
+            &self.root,
+            None,
+            Some(&self.home),
+            id,
+            Action::Accept,
+            &Reviewer {
+                name: "Synthetic lesson reviewer",
+                today: "2026-11-28",
+                expected: Some(&expected),
+            },
+        )
+        .unwrap();
+    }
     fn context_preview(&self) -> Value {
         let output = self.run(&[
             "context",
@@ -900,6 +918,113 @@ fn successful_invocation_binds_exact_stdin_context_and_keeps_private_payloads_ou
     fixture.resolve_history_review();
     assert_success(&fixture.run(&["run-task", SPEC]));
     assert_eq!(fixture.state()["status"], "learned");
+}
+
+#[test]
+fn reviewed_fixed_check_reaches_the_next_executor_through_its_declared_file() {
+    let fixture = Fixture::new("success");
+    let earlier = ".mastermind/tasks/002-earlier/spec.md";
+    fixture.write(
+        earlier,
+        &fs::read_to_string(fixture.root.join(SPEC)).unwrap(),
+    );
+    assert_success(&fixture.run(&["run-task", earlier, "--pre-only"]));
+    let verify = || fixture.run(&["verification", "run", earlier, "--id", "unit", "--json"]);
+    let failed = verify();
+    assert!(!failed.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&failed.stdout).unwrap()["exit_code"],
+        9
+    );
+    fixture.write("service.py", "def keep():\n    return 2\n");
+    fixture.index();
+    assert_success(&verify());
+
+    let body = fs::read_to_string(fixture.root.join(".mastermind/tasks/_lessons.md")).unwrap();
+    let id = body
+        .lines()
+        .find_map(|line| line.strip_prefix("## "))
+        .unwrap();
+    let lesson = "Check the return value of keep against the service contract.";
+    assert_success(&fixture.run(&["engram", "lesson", id, lesson]));
+    let packet = fixture.run(&["engram", "review-packet", id]);
+    assert_success(&packet);
+    let packet: Value = serde_json::from_slice(&packet.stdout).unwrap();
+    assert_eq!(packet["gate_failures"], json!(["no_hashed_anchor"]));
+    assert!(packet["token"].is_null());
+    assert_eq!(
+        fixture.context_preview()["layers"]["memory"]["data"]["engrams"],
+        json!([])
+    );
+
+    fixture.accept_lesson(id);
+    fixture.write("service.py", "def keep():\n    return 1\n");
+    fixture.index();
+    assert_success(&fixture.execute(&[]));
+    let (_, context) = fixture.packet();
+    let entries = context["layers"]["memory"]["data"]["engrams"]
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["id"], id);
+    assert_eq!(entries[0]["matched"], json!(["selector:service.py"]));
+    assert!(entries[0]["fenced"].as_str().unwrap().contains(lesson));
+    assert_eq!(fixture.attempt_input(1).matches(lesson).count(), 1);
+    assert_eq!(
+        fixture.receipt()["context_delivery"]["model_use"],
+        "unknown"
+    );
+}
+
+#[test]
+fn native_executor_withholds_stale_lesson_text_and_keeps_current_advice() {
+    let fixture = Fixture::new("success");
+    let stale = "Earlier service guidance that must stay out of the prompt.";
+    let current = "Current return value guidance for the executor.";
+    let lesson = |id: &str, text: &str| {
+        format!(
+            "## {id}\n\n- **Status:** candidate\n- **Kind:** `gotcha`\n\
+             - **Task:** `{id}`\n- **Strength:** 1\n- **Reusable lesson:** {text}\n\n"
+        )
+    };
+    fixture.write(
+        ".mastermind/tasks/_lessons.md",
+        &(lesson("lesson-old", stale) + &lesson("lesson-current", current)),
+    );
+    for (id, value) in [("lesson-old", 0), ("lesson-current", 1)] {
+        fixture.write("service.py", &format!("def keep():\n    return {value}\n"));
+        assert_success(&fixture.run(&["engram", "anchor", id, "service.py#L1-L2"]));
+        fixture.accept_lesson(id);
+    }
+    fixture.index();
+    let preview = fixture.context_preview();
+    let selected = &preview["layers"]["memory"];
+    assert_eq!(selected["data"]["counts"]["needs_reverify"], 1);
+    assert!(selected["data"]["engrams"].to_string().contains(stale));
+
+    assert_success(&fixture.execute(&[]));
+    let input = fixture.attempt_input(1);
+    assert!(!input.contains(stale));
+    assert_eq!(input.matches(current).count(), 1);
+    let (wire, packet) = fixture.packet();
+    let memory = &packet["layers"]["memory"];
+    assert_eq!(memory["revision"], selected["revision"]);
+    let old = memory["data"]["engrams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "lesson-old")
+        .unwrap();
+    assert_eq!(old["needs_reverify"], true);
+    assert_eq!(packet["budget"]["serialized_bytes"], wire.len());
+    let revision = packet["context_revision"].as_str().unwrap();
+    let raw = std::str::from_utf8(&wire).unwrap();
+    let unsigned = raw.replacen(&format!(r#""context_revision":"{revision}","#), "", 1);
+    assert_eq!(sha(unsigned.as_bytes()), revision);
+    assert_eq!(
+        fixture.receipt()["context_delivery"]["context_wire_sha256"],
+        sha(&wire)
+    );
 }
 
 #[test]

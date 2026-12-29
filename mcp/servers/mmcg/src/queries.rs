@@ -3,9 +3,14 @@
 //! Wraps raw store methods with name-based lookup, structured response types,
 //! and JSON serialization for the MCP layer.
 
+mod rust_cli;
+mod rust_crates;
+
+pub(crate) use rust_cli::Cache as RustCliCache;
+
 use crate::store::{
-    FileEntry, InterruptSource, MapBoundaryMatch, MapBoundaryScope, ProjectHistoryHit, Store,
-    Symbol, TaskSpecHit,
+    FileEntry, ImpactTarget, InterruptSource, MapBoundaryMatch, MapBoundaryScope,
+    ProjectHistoryHit, Store, Symbol, TaskSpecHit,
 };
 use serde::Serialize;
 #[cfg(test)]
@@ -1903,7 +1908,16 @@ pub struct TestCandidate {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CliDispatch {
+    pub binary: String,
+    pub command: String,
+    pub handler: SymbolEvidence,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TestEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<CliDispatch>,
     pub kind: String,
     pub seed: Option<SeedEvidence>,
     pub component: Option<String>,
@@ -2537,6 +2551,8 @@ pub struct BriefPacket {
     pub tests: BriefCollection<BriefTest>,
     pub history: BriefHistory,
     pub citations: BriefCollection<BriefHistoryCitation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engrams: Option<BriefCollection<BriefEngram>>,
     pub omitted: BriefOmitted,
     pub limits: BriefLimits,
     pub precision_notes: Vec<String>,
@@ -2726,6 +2742,14 @@ pub struct BriefHistoryCitation {
     pub rank: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BriefEngram {
+    pub id: String,
+    pub path: &'static str,
+    pub line: u32,
+    pub status: &'static str,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct BriefOmissionCount {
     /// Exact count when `source_limit_exact` is true, otherwise a lower bound.
@@ -2743,6 +2767,8 @@ pub struct BriefOmitted {
     pub api_crossings: BriefOmissionCount,
     pub tests: BriefOmissionCount,
     pub history_citations: BriefOmissionCount,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engrams: Option<BriefOmissionCount>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -2765,6 +2791,8 @@ pub(crate) struct CheckedSnapshotToken {
     structural_worktree_token: String,
     history_inventory_token: String,
     history_freshness: crate::indexer::ProjectHistoryFreshness,
+    rust_crates: Option<rust_crates::Bindings>,
+    cli_files: Vec<String>,
 }
 
 struct StoreReadSnapshot<'a> {
@@ -2826,6 +2854,8 @@ pub(crate) fn checked_snapshot_token(
         structural_worktree_token: structural_worktree_token.to_string(),
         history_inventory_token,
         history_freshness,
+        rust_crates: None,
+        cli_files: Vec::new(),
     })
 }
 
@@ -2851,6 +2881,24 @@ fn validate_checked_snapshot(
         || freshness != expected.history_freshness
     {
         return Err(ChangeImpactError::SnapshotChanged);
+    }
+    if !expected.cli_files.is_empty() {
+        let root = crate::bounded_fs::RootCapability::open(repository_root)
+            .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        let control = crate::bounded_fs::ReadControl {
+            deadline: store.request_deadline(),
+            interrupted: Some(&|| store.work_interrupted()),
+        };
+        for file in &expected.cli_files {
+            if !indexed_path_current(store, &root, file, control)? {
+                return Err(ChangeImpactError::SnapshotChanged);
+            }
+        }
+    }
+    if let Some(bindings) = &expected.rust_crates {
+        if rust_crates::bindings(store, repository_root)?.as_ref() != Some(bindings) {
+            return Err(ChangeImpactError::SnapshotChanged);
+        }
     }
     Ok(())
 }
@@ -3236,18 +3284,22 @@ fn test_symbol(symbol: &Symbol) -> bool {
     }
     (test_like_path(&symbol.file_path)
         && (lower_name.starts_with("test") || matches!(lower_name.as_str(), "it" | "spec")))
-        || [
-            ",test,",
-            ",tokio::test,",
-            ",async_std::test,",
-            ",Fact,",
-            ",Theory,",
-            ",TestMethod,",
-            ",TestCase,",
-            ",ParameterizedTest,",
-        ]
-        .iter()
-        .any(|marker| decorators.contains(marker))
+        || test_attribute(decorators)
+}
+
+fn test_attribute(decorators: &str) -> bool {
+    [
+        ",test,",
+        ",tokio::test,",
+        ",async_std::test,",
+        ",Fact,",
+        ",Theory,",
+        ",TestMethod,",
+        ",TestCase,",
+        ",ParameterizedTest,",
+    ]
+    .iter()
+    .any(|marker| decorators.contains(marker))
 }
 
 fn symbol_evidence(symbol: &Symbol) -> SymbolEvidence {
@@ -3321,6 +3373,149 @@ fn consume_graph_precision_interrupt(
     }
 }
 
+const TEST_PAGE_SIZE: usize = 500;
+const HEURISTIC_PATH_LIMIT: usize = 50_000;
+
+#[derive(Default)]
+pub(crate) struct TestCursor<'a> {
+    offset: usize,
+    raw: &'a str,
+}
+
+impl<'a> TestCursor<'a> {
+    pub(crate) fn parse(raw: &'a str) -> Option<Self> {
+        if raw.len() > 73 {
+            return None;
+        }
+        let (position, digest) = raw.strip_prefix("v1.")?.split_once('.')?;
+        let offset = position.parse::<usize>().ok()?;
+        (offset > 0
+            && offset
+                <= crate::store::HEURISTIC_SYMBOL_LIMIT
+                    + IMPACT_ROW_LIMIT
+                    + CHANGE_SEED_LIMIT
+                    + rust_cli::LINK_LIMIT
+            && offset.is_multiple_of(TEST_PAGE_SIZE)
+            && offset.to_string() == position
+            && crate::hex::is_lower(digest, 64))
+        .then_some(Self { offset, raw })
+    }
+
+    fn next(
+        &self,
+        store: &Store,
+        complete: bool,
+        binding: impl Serialize,
+        graph: &[TestCandidate],
+        heuristics: &[SymbolEvidence],
+    ) -> Result<Option<String>, ChangeImpactError> {
+        use sha2::{Digest, Sha256};
+        let total = graph.len() + heuristics.len();
+        if self.offset > 0 && (!complete || self.offset >= total) {
+            return Err(ChangeImpactError::SnapshotChanged);
+        }
+        if !complete || total <= TEST_PAGE_SIZE {
+            return Ok(None);
+        }
+        let mut digest = Sha256::new();
+        let mut writer = crate::hex::Sha256Writer {
+            hasher: &mut digest,
+            inner: std::io::sink(),
+        };
+        serde_json::to_writer(&mut writer, &(binding, graph))
+            .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        for chunk in heuristics.chunks(256) {
+            if store.work_interrupted() {
+                return Err(ChangeImpactError::GitTimeout);
+            }
+            serde_json::to_writer(&mut writer, chunk)
+                .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        }
+        let cursor = |offset: usize| {
+            let hash = digest
+                .clone()
+                .chain_update((offset as u64).to_le_bytes())
+                .finalize();
+            format!("v1.{offset}.{}", crate::hex::encode(&hash))
+        };
+        if self.offset > 0 && self.raw != cursor(self.offset) {
+            return Err(ChangeImpactError::SnapshotChanged);
+        }
+        let next = self.offset + TEST_PAGE_SIZE;
+        Ok((next < total).then(|| cursor(next)))
+    }
+}
+
+fn component_test_keys(
+    store: &Store,
+    components: &[String],
+) -> Result<Option<Vec<SymbolEvidence>>, ChangeImpactError> {
+    const TEST_KEY_BYTES: usize = 16 * 1024 * 1024;
+    if store
+        .scoped_paths_in_components(components, HEURISTIC_PATH_LIMIT + 1)
+        .map_err(|_| ChangeImpactError::SnapshotChanged)?
+        .len()
+        > HEURISTIC_PATH_LIMIT
+    {
+        return Ok(None);
+    }
+    let mut keys = Vec::new();
+    let mut bytes = 0;
+    let complete = store
+        .scan_component_tests(components, |symbol| {
+            if test_symbol(&symbol) {
+                let key = symbol_evidence(&symbol);
+                if keys.last() != Some(&key) {
+                    bytes += key.file.len() + key.name.len() + key.kind.len();
+                    if bytes > TEST_KEY_BYTES {
+                        return false;
+                    }
+                    keys.push(key);
+                }
+            }
+            true
+        })
+        .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+    Ok(complete.then_some(keys))
+}
+
+fn add_graph_test(
+    tests: &mut BTreeMap<SymbolEvidence, TestCandidate>,
+    symbol: &SymbolEvidence,
+    depth: u32,
+    evidence: impl IntoIterator<Item = TestEvidence>,
+) {
+    let candidate = tests
+        .entry(symbol.clone())
+        .or_insert_with(|| TestCandidate {
+            symbol: symbol.clone(),
+            classification: "transitive".to_string(),
+            minimum_depth: Some(depth),
+            confidence: lang_precision(&symbol.file).confidence.to_string(),
+            evidence: Vec::new(),
+        });
+    let nearest = depth.min(candidate.minimum_depth.unwrap_or(depth));
+    candidate.minimum_depth = Some(nearest);
+    if nearest <= 1 {
+        candidate.classification = "direct".to_string();
+    }
+    candidate.evidence.extend(evidence);
+}
+
+fn component_test_evidence(file: &str) -> TestEvidence {
+    TestEvidence {
+        dispatch: None,
+        kind: if test_like_path(file) {
+            "same_component_test_filename"
+        } else {
+            "same_component_test_attribute"
+        }
+        .to_string(),
+        seed: None,
+        component: Some(component_for_file("", "directory", file, 1)),
+    }
+}
+
 pub fn change_impact(
     store: &Store,
     requested_root: &Path,
@@ -3328,6 +3523,18 @@ pub fn change_impact(
     max_depth: u32,
     top: usize,
 ) -> Result<ChangeImpactResponse, ChangeImpactError> {
+    change_impact_page(store, requested_root, git_ref, max_depth, top, None)
+        .map(|(response, _)| response)
+}
+
+pub(crate) fn change_impact_page(
+    store: &Store,
+    requested_root: &Path,
+    git_ref: &str,
+    max_depth: u32,
+    top: usize,
+    cursor: Option<TestCursor<'_>>,
+) -> Result<(ChangeImpactResponse, Option<String>), ChangeImpactError> {
     if !(1..=5).contains(&max_depth) || !(1..=500).contains(&top) {
         return Err(ChangeImpactError::InvalidRef);
     }
@@ -3434,7 +3641,7 @@ pub fn change_impact(
         .into_iter()
         .collect();
 
-    let checked_snapshot =
+    let mut checked_snapshot =
         checked_snapshot_token(store, &repository_root, &working.snapshot_token)?;
 
     let mut seed_name_resolution_counts = BTreeMap::new();
@@ -3468,7 +3675,32 @@ pub fn change_impact(
         if seed_names.is_empty() || graph_seed_overflow {
             (0, Vec::new(), false)
         } else {
-            match store.impact_of_many_bounded(&seed_names, max_depth, IMPACT_ROW_LIMIT, None) {
+            if seed_evidence.iter().any(|seed| seed.file.ends_with(".rs")) {
+                checked_snapshot.rust_crates = rust_crates::bindings(store, &repository_root)?;
+                if checked_snapshot
+                    .rust_crates
+                    .as_ref()
+                    .is_none_or(|b| b.registry_limited)
+                {
+                    precision_notes.push("rust_crate_binding_limit".into());
+                }
+            }
+            let seeds =
+                seed_evidence.iter().map(|seed| ImpactTarget {
+                    name: &seed.name,
+                    definition: (seed.change != "removed" && seed.file.ends_with(".rs"))
+                        .then_some((seed.file.as_str(), seed.line, seed.kind.as_str())),
+                });
+            match store.impact_from_seeds(
+                seeds,
+                max_depth,
+                IMPACT_ROW_LIMIT,
+                None,
+                checked_snapshot
+                    .rust_crates
+                    .as_ref()
+                    .map_or(&[], |bindings| &bindings.libraries),
+            ) {
                 Ok((total, rows)) => (total, rows, false),
                 Err(rusqlite::Error::SqliteFailure(error, _))
                     if error.code == rusqlite::ErrorCode::OperationInterrupted
@@ -3492,44 +3724,84 @@ pub fn change_impact(
         precision_notes.push("graph_work_limit".to_string());
     }
 
-    let evidence_by_name: BTreeMap<String, Vec<SeedEvidence>> = {
-        let mut grouped: BTreeMap<String, Vec<SeedEvidence>> = BTreeMap::new();
-        for seed in &seed_evidence {
-            grouped
-                .entry(seed.name.clone())
-                .or_default()
-                .push(seed.clone());
-        }
-        grouped
-    };
     let mut impact_grouped: BTreeMap<ImpactGroupKey, ImpactGroupValue> = BTreeMap::new();
     if !graph_overflow {
-        for row in &graph_rows {
+        for hit in graph_rows {
+            let symbol = hit.symbol;
             let key = (
-                row.symbol.file_path.clone(),
-                row.symbol.line_start,
-                row.symbol.name.clone(),
-                row.symbol.kind.clone(),
-                row.symbol.id,
+                symbol.file_path.clone(),
+                symbol.line_start,
+                symbol.name.clone(),
+                symbol.kind.clone(),
+                symbol.id,
             );
             let entry = impact_grouped
                 .entry(key)
-                .or_insert_with(|| (row.symbol.clone(), row.depth, BTreeSet::new()));
-            entry.1 = entry.1.min(row.depth);
-            if let Some(evidence) = evidence_by_name.get(&row.seed) {
-                entry.2.extend(evidence.iter().cloned());
-            }
+                .or_insert_with(|| (symbol, hit.depth, BTreeSet::new()));
+            entry.1 = entry.1.min(hit.depth);
+            entry.2.extend(
+                hit.seed_indices
+                    .iter()
+                    .map(|&index| seed_evidence[index].clone()),
+            );
         }
     }
+    let mut tests_by_symbol: BTreeMap<SymbolEvidence, TestCandidate> = BTreeMap::new();
+    for changed in &seed_evidence {
+        if changed.change == "removed" {
+            continue;
+        }
+        let indexed = store
+            .symbols_in_file(&changed.file)
+            .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        if let Some(symbol) = indexed.into_iter().find(|symbol| {
+            symbol.name == changed.name
+                && symbol.kind == changed.kind
+                && symbol.line_start == changed.line
+                && test_symbol(symbol)
+        }) {
+            let symbol = symbol_evidence(&symbol);
+            tests_by_symbol.insert(
+                symbol.clone(),
+                TestCandidate {
+                    symbol,
+                    classification: "direct".to_string(),
+                    minimum_depth: Some(0),
+                    confidence: "high".to_string(),
+                    evidence: vec![TestEvidence {
+                        dispatch: None,
+                        kind: "changed_test_symbol".to_string(),
+                        seed: Some(changed.clone()),
+                        component: None,
+                    }],
+                },
+            );
+        }
+    }
+
     let mut impacts = Vec::new();
     for (_, (symbol, minimum_depth, seeds)) in impact_grouped {
         let name_collision_count = store
             .definition_count(&symbol.name)
             .map_err(|_| ChangeImpactError::SnapshotChanged)?;
+        let evidence = symbol_evidence(&symbol);
+        if test_symbol(&symbol) {
+            add_graph_test(
+                &mut tests_by_symbol,
+                &evidence,
+                minimum_depth,
+                seeds.iter().cloned().map(|seed| TestEvidence {
+                    dispatch: None,
+                    kind: "graph_seed".to_string(),
+                    seed: Some(seed),
+                    component: None,
+                }),
+            );
+        }
         impacts.push(ImpactedSymbol {
             name_collision_count,
             edge_precision: visible_precision(&symbol.file_path),
-            symbol: symbol_evidence(&symbol),
+            symbol: evidence,
             minimum_depth,
             seeds: seeds.into_iter().collect(),
         });
@@ -3584,83 +3856,29 @@ pub fn change_impact(
             ))
     });
 
-    let mut tests_by_symbol: BTreeMap<SymbolEvidence, TestCandidate> = BTreeMap::new();
-    for changed in &changed_symbols {
-        if changed.change == "removed" {
-            continue;
-        }
-        let indexed = store
-            .symbols_in_file(&changed.file)
-            .map_err(|_| ChangeImpactError::SnapshotChanged)?;
-        if let Some(symbol) = indexed.into_iter().find(|symbol| {
-            symbol.name == changed.name
-                && symbol.kind == changed.kind
-                && symbol.line_start == changed.line
-                && test_symbol(symbol)
-        }) {
-            let evidence = SeedEvidence {
-                file: changed.file.clone(),
-                name: changed.name.clone(),
-                kind: changed.kind.clone(),
-                line: changed.line,
-                change: changed.change.clone(),
-                name_resolution_count: seed_name_resolution_counts.get(&changed.name).copied(),
-            };
-            let symbol = symbol_evidence(&symbol);
-            tests_by_symbol.insert(
-                symbol.clone(),
-                TestCandidate {
-                    symbol,
-                    classification: "direct".to_string(),
-                    minimum_depth: Some(0),
-                    confidence: "high".to_string(),
-                    evidence: vec![TestEvidence {
-                        kind: "changed_test_symbol".to_string(),
-                        seed: Some(evidence),
-                        component: None,
-                    }],
-                },
-            );
-        }
-    }
-    if !graph_overflow {
-        for row in &graph_rows {
-            if !test_symbol(&row.symbol) {
-                continue;
+    let mut cli_analysis = None;
+    let mut cli_overflow = false;
+    if !graph_overflow && seed_evidence.iter().any(|seed| seed.file.ends_with(".rs")) {
+        cli_analysis = rust_cli::links(
+            store,
+            &root_capability,
+            &mut checked_snapshot,
+            &seed_evidence,
+            &impacts,
+        )?;
+        if let Some(analysis) = &cli_analysis {
+            for link in &analysis.links {
+                let evidence = TestEvidence {
+                    kind: "rust_cli_dispatch".into(),
+                    dispatch: Some(link.dispatch.clone()),
+                    seed: Some(link.seed.clone()),
+                    component: None,
+                };
+                add_graph_test(&mut tests_by_symbol, &link.test, link.depth, [evidence]);
             }
-            let symbol = symbol_evidence(&row.symbol);
-            let candidate = tests_by_symbol
-                .entry(symbol.clone())
-                .or_insert(TestCandidate {
-                    symbol,
-                    classification: if row.depth == 1 {
-                        "direct"
-                    } else {
-                        "transitive"
-                    }
-                    .to_string(),
-                    minimum_depth: Some(row.depth),
-                    confidence: lang_precision(&row.symbol.file_path).confidence.to_string(),
-                    evidence: Vec::new(),
-                });
-            if candidate.minimum_depth != Some(0) {
-                candidate.minimum_depth =
-                    Some(candidate.minimum_depth.unwrap_or(row.depth).min(row.depth));
-                if candidate.minimum_depth == Some(1) {
-                    candidate.classification = "direct".to_string();
-                    candidate.confidence =
-                        lang_precision(&row.symbol.file_path).confidence.to_string();
-                }
-            }
-            if let Some(seeds) = evidence_by_name.get(&row.seed) {
-                candidate
-                    .evidence
-                    .extend(seeds.iter().cloned().map(|seed| TestEvidence {
-                        kind: "graph_seed".to_string(),
-                        seed: Some(seed),
-                        component: None,
-                    }));
-            }
+        } else {
+            precision_notes.push("rust_cli_work_limit".into());
+            cli_overflow = true;
         }
     }
 
@@ -3670,48 +3888,20 @@ pub fn change_impact(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let heuristic_paths = store
-        .scoped_paths_in_components(&affected_component_names, 50_001)
-        .map_err(|_| ChangeImpactError::SnapshotChanged)?;
-    let path_probe_overflow = heuristic_paths.len() > 50_000;
-    let heuristic_rows = if path_probe_overflow {
-        Vec::new()
-    } else {
-        store
-            .test_symbols_in_components(&affected_component_names, 501)
-            .map_err(|_| ChangeImpactError::SnapshotChanged)?
-    };
-    let heuristic_overflow = path_probe_overflow || heuristic_rows.len() > 500;
+    let keys = component_test_keys(store, &affected_component_names)?;
+    let heuristic_overflow = keys.is_none();
+    let mut heuristics = keys.unwrap_or_default();
     if heuristic_overflow {
         precision_notes.push("heuristic_work_limit".to_string());
     } else {
-        for symbol in heuristic_rows.into_iter().filter(test_symbol) {
-            let evidence = symbol_evidence(&symbol);
-            let heuristic_evidence = TestEvidence {
-                kind: if test_like_path(&symbol.file_path) {
-                    "same_component_test_filename"
-                } else {
-                    "same_component_test_attribute"
-                }
-                .to_string(),
-                seed: None,
-                component: Some(component_for_file("", "directory", &symbol.file_path, 1)),
-            };
-            match tests_by_symbol.entry(evidence.clone()) {
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    entry.get_mut().evidence.push(heuristic_evidence);
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(TestCandidate {
-                        symbol: evidence,
-                        classification: "heuristic".to_string(),
-                        minimum_depth: None,
-                        confidence: "low".to_string(),
-                        evidence: vec![heuristic_evidence],
-                    });
-                }
+        heuristics.retain(|key| {
+            if let Some(test) = tests_by_symbol.get_mut(key) {
+                test.evidence.push(component_test_evidence(&key.file));
+                false
+            } else {
+                true
             }
-        }
+        });
     }
     let mut tests: Vec<TestCandidate> = tests_by_symbol.into_values().collect();
     for test in &mut tests {
@@ -3753,12 +3943,47 @@ pub fn change_impact(
             .or_default()
             .1 += 1;
     }
-    for test in &tests {
+    for symbol in tests.iter().map(|test| &test.symbol).chain(&heuristics) {
         component_counts
-            .entry(component_for_file("", "directory", &test.symbol.file, 1))
+            .entry(component_for_file("", "directory", &symbol.file, 1))
             .or_default()
             .2 += 1;
     }
+    let tests_incomplete = graph_overflow || heuristic_overflow || cli_overflow;
+    let test_total = tests.len() + heuristics.len();
+    let offset = cursor.as_ref().map_or(0, |page| page.offset);
+    let next_cursor = match cursor {
+        Some(page) => page.next(
+            store,
+            !tests_incomplete && !working.files_truncated && working.skipped_non_utf8_paths == 0,
+            (
+                repository_root.as_os_str().as_encoded_bytes(),
+                &scope,
+                git_ref,
+                max_depth,
+                top,
+                &working.baseline_oid,
+                &working.head_oid,
+                &working.snapshot_token,
+                &changed_symbols,
+            ),
+            &tests,
+            &heuristics,
+        )?,
+        None => None,
+    };
+    let mut tests: Vec<_> = tests
+        .into_iter()
+        .chain(heuristics.into_iter().map(|symbol| TestCandidate {
+            evidence: vec![component_test_evidence(&symbol.file)],
+            symbol,
+            classification: "heuristic".into(),
+            minimum_depth: None,
+            confidence: "low".into(),
+        }))
+        .skip(offset)
+        .take(TEST_PAGE_SIZE + 1)
+        .collect();
     let components = component_counts
         .into_iter()
         .map(|(component, counts)| ComponentImpact {
@@ -3858,16 +4083,17 @@ pub fn change_impact(
     } else {
         bounded_collection(crossings, 500, "crossing_limit")
     };
-    let tests_collection = if graph_overflow || heuristic_overflow {
-        let mut retained = tests;
-        retained.truncate(500);
-        work_limited_collection(retained)
+    let tests_collection = if tests_incomplete {
+        tests.truncate(TEST_PAGE_SIZE);
+        work_limited_collection(tests)
     } else if let Some(reason) = derived_scope_reason.as_deref() {
-        incomplete_input_collection(tests, 500, reason, "test_limit")
+        incomplete_input_collection(tests, TEST_PAGE_SIZE, reason, "test_limit")
     } else {
-        bounded_collection(tests, 500, "test_limit")
+        let mut page = bounded_collection(tests, TEST_PAGE_SIZE, "test_limit");
+        page.total = Some(test_total as u32);
+        page
     };
-    let affected_components_collection = if graph_overflow || heuristic_overflow {
+    let affected_components_collection = if tests_incomplete {
         let mut retained = components;
         retained.truncate(500);
         work_limited_collection(retained)
@@ -3881,7 +4107,7 @@ pub fn change_impact(
     } else {
         bounded_collection(changed_symbols, 50_000, "symbol_limit")
     };
-    Ok(ChangeImpactResponse {
+    let response = ChangeImpactResponse {
         schema_version: 1,
         worktree_files_truncated: working.files_truncated,
         skipped_non_utf8_paths: working.skipped_non_utf8_paths,
@@ -3911,13 +4137,19 @@ pub fn change_impact(
             changed_seeds: CHANGE_SEED_LIMIT as u32,
             graph_rows: IMPACT_ROW_LIMIT as u32,
             impact: top as u32,
-            tests: 500,
+            tests: TEST_PAGE_SIZE as u32,
             crossings: 500,
-            heuristic_paths: 50_000,
+            heuristic_paths: HEURISTIC_PATH_LIMIT as u32,
             max_depth,
         },
         precision_notes,
-    })
+    };
+    if !tests_incomplete && !files_partial {
+        if let Some(analysis) = cli_analysis {
+            store.rust_cli_cache.publish(analysis);
+        }
+    }
+    Ok((response, next_cursor))
 }
 
 fn brief_u32(value: usize) -> u32 {
@@ -4177,6 +4409,67 @@ fn brief_history_query(terms: &[String]) -> String {
         .join(" OR ")
 }
 
+fn brief_engrams(
+    store: &Store,
+    changes: &ImpactChanges,
+    notes: &mut Vec<String>,
+) -> Option<(BriefCollection<BriefEngram>, BriefOmissionCount)> {
+    let (selection, omitted) = crate::engram::Selection::for_context(
+        &[],
+        changes.files.items.iter().map(|file| file.path.clone()),
+        changes
+            .symbols
+            .items
+            .iter()
+            .map(|symbol| symbol.name.clone()),
+        crate::engram::DEFAULT_TOP,
+    );
+    let selectors_omitted = omitted.changed_paths + omitted.changed_symbols + omitted.invalid;
+    let incomplete = selectors_omitted != 0 || brief_history_terms_scope_incomplete(changes);
+    if selection.is_empty() && !incomplete {
+        return None;
+    }
+    let packet = crate::engram::select_for_brief(store, &selection);
+    match packet.project.status {
+        "absent" => return None,
+        "ok" | "not_requested" => {}
+        status => notes.push(format!("engram_source_unavailable:{status}")),
+    }
+    let counts = packet.counts;
+    if incomplete {
+        notes.push("engram_selection_scope_incomplete".into());
+    }
+    for (reason, count) in [
+        ("selectors_omitted", brief_u32(selectors_omitted)),
+        ("needs_reverify", counts.needs_reverify),
+        ("anchor_checks_skipped", counts.anchor_checks_skipped),
+        ("capped", counts.capped),
+    ] {
+        if count > 0 {
+            notes.push(format!("engram_{reason}:{count}"));
+        }
+    }
+    let exact = !incomplete && !counts.truncated && packet.project.status == "ok";
+    if counts.matched == 0 && exact {
+        return None;
+    }
+    Some(safe_brief_collection(
+        packet.engrams.into_iter().map(|view| {
+            Some(BriefEngram {
+                id: safe_brief_string(&view.id)?,
+                path: crate::engram::PROJECT_LESSONS_PATH,
+                line: view.source.line,
+                status: "verified",
+            })
+        }),
+        BriefSourceLimit {
+            total: exact.then_some(counts.matched),
+            omitted: counts.matched.saturating_sub(counts.returned),
+            exact,
+        },
+    ))
+}
+
 fn sync_brief_counts(packet: &mut BriefPacket) {
     packet.changes.files.returned = brief_u32(packet.changes.files.items.len());
     packet.changes.symbols.returned = brief_u32(packet.changes.symbols.items.len());
@@ -4184,6 +4477,9 @@ fn sync_brief_counts(packet: &mut BriefPacket) {
     packet.api_crossings.returned = brief_u32(packet.api_crossings.items.len());
     packet.tests.returned = brief_u32(packet.tests.items.len());
     packet.citations.returned = brief_u32(packet.citations.items.len());
+    if let Some(engrams) = packet.engrams.as_mut() {
+        engrams.returned = brief_u32(engrams.items.len());
+    }
     packet.history.total = packet.citations.total;
     packet.history.returned = packet.citations.returned;
 }
@@ -4191,29 +4487,31 @@ fn sync_brief_counts(packet: &mut BriefPacket) {
 #[derive(Clone, Copy)]
 enum BriefSection {
     Changes,
+    Engrams,
     ApiCrossings,
     Callers,
     Tests,
     History,
 }
 
-fn brief_priority(role: BriefRole) -> [BriefSection; 5] {
+fn brief_priority(role: BriefRole) -> &'static [BriefSection] {
     match role {
-        BriefRole::Planner => [
+        BriefRole::Planner => &[
             BriefSection::Changes,
+            BriefSection::Engrams,
             BriefSection::ApiCrossings,
             BriefSection::Callers,
             BriefSection::History,
             BriefSection::Tests,
         ],
-        BriefRole::Executor => [
+        BriefRole::Executor => &[
             BriefSection::Changes,
             BriefSection::ApiCrossings,
             BriefSection::Tests,
             BriefSection::Callers,
             BriefSection::History,
         ],
-        BriefRole::Auditor => [
+        BriefRole::Auditor => &[
             BriefSection::Tests,
             BriefSection::ApiCrossings,
             BriefSection::Callers,
@@ -4224,16 +4522,30 @@ fn brief_priority(role: BriefRole) -> [BriefSection; 5] {
 }
 
 fn remove_brief_candidate(packet: &mut BriefPacket) -> bool {
-    for section in brief_priority(packet.role).into_iter().rev() {
+    for section in brief_priority(packet.role).iter().rev() {
         let removed = match section {
-            BriefSection::Changes => {
-                if packet.changes.symbols.items.pop().is_some() {
-                    packet.omitted.changed_symbols.budget =
-                        packet.omitted.changed_symbols.budget.saturating_add(1);
+            BriefSection::Engrams => {
+                let Some((engrams, omitted)) =
+                    packet.engrams.as_mut().zip(packet.omitted.engrams.as_mut())
+                else {
+                    continue;
+                };
+                if engrams.items.pop().is_some() {
+                    omitted.budget += 1;
                     true
-                } else if packet.changes.files.items.pop().is_some() {
+                } else {
+                    false
+                }
+            }
+            BriefSection::Changes => {
+                if packet.changes.files.items.len() > packet.changes.symbols.items.len() {
+                    packet.changes.files.items.pop();
                     packet.omitted.changed_files.budget =
                         packet.omitted.changed_files.budget.saturating_add(1);
+                    true
+                } else if packet.changes.symbols.items.pop().is_some() {
+                    packet.omitted.changed_symbols.budget =
+                        packet.omitted.changed_symbols.budget.saturating_add(1);
                     true
                 } else {
                     false
@@ -4313,6 +4625,10 @@ fn clear_brief_candidates(packet: &mut BriefPacket) {
         .history_citations
         .budget
         .saturating_add(brief_u32(packet.citations.items.len()));
+    if let Some((engrams, omitted)) = packet.engrams.as_mut().zip(packet.omitted.engrams.as_mut()) {
+        omitted.budget += brief_u32(engrams.items.len());
+        engrams.items.clear();
+    }
     packet.changes.files.items.clear();
     packet.changes.symbols.items.clear();
     packet.callers.items.clear();
@@ -4453,11 +4769,17 @@ pub fn brief(
         role,
         budget_tokens,
         envelope_sizer,
+        BriefTarget::Context,
     )
     .map_err(|error| match error {
         BriefFailure::HistoryStale => BriefError::IndexStale,
         BriefFailure::Query(error) => error,
     })
+}
+
+pub(crate) enum BriefTarget {
+    Context,
+    Standalone,
 }
 
 pub(crate) fn brief_detailed(
@@ -4467,6 +4789,7 @@ pub(crate) fn brief_detailed(
     role: BriefRole,
     budget_tokens: u32,
     envelope_sizer: &BriefEnvelopeSizer<'_>,
+    target: BriefTarget,
 ) -> Result<BriefPacket, BriefFailure> {
     validate_brief_request(since, budget_tokens)?;
     let requested_root = requested_root
@@ -4517,6 +4840,14 @@ pub(crate) fn brief_detailed(
             exact: true,
         };
     }
+
+    let mut precision_notes = impact.precision_notes.clone();
+    let (engrams, omitted_engrams) = match (role, target) {
+        (BriefRole::Planner, BriefTarget::Standalone) => {
+            brief_engrams(store, &impact.changes, &mut precision_notes).unzip()
+        }
+        _ => (None, None),
+    };
 
     #[cfg(test)]
     run_brief_test_hook();
@@ -4677,7 +5008,6 @@ pub(crate) fn brief_detailed(
     let history_token =
         safe_brief_string(&checked.history_inventory_token).ok_or(BriefError::SnapshotChanged)?;
     let disciplines = brief_disciplines(&impact.disciplines, impact.changes.files.returned);
-    let mut precision_notes = impact.precision_notes.clone();
     if history_terms_scope_incomplete {
         precision_notes.push("history_query_scope_incomplete".to_string());
     }
@@ -4740,6 +5070,7 @@ pub(crate) fn brief_detailed(
             returned: citations_returned,
         },
         citations,
+        engrams,
         omitted: BriefOmitted {
             changed_files: omitted_files,
             changed_symbols: omitted_symbols,
@@ -4747,6 +5078,7 @@ pub(crate) fn brief_detailed(
             api_crossings: omitted_api_crossings,
             tests: omitted_tests,
             history_citations: omitted_history,
+            engrams: omitted_engrams,
         },
         limits: BriefLimits {
             changed_files: BRIEF_CHANGED_FILE_LIMIT as u32,
@@ -5139,11 +5471,9 @@ pub fn explain(
     })
 }
 
-/// Served by the same guarded, visited-set walk as `change_impact`'s
-/// many-seed call (`Store::impact_of_many`) — single-seed here. Terminates on
-/// cyclic call graphs (the visited set prevents revisiting a symbol id within
-/// a path) and is bounded by `IMPACT_ROW_LIMIT` rows — part of the tool's
-/// documented contract, surfaced with exact `total` coverage.
+/// Uses the same bounded walk as `change_impact` for one seed. Each depth
+/// keeps distinct hits, so cycles can revisit a symbol at a later depth.
+/// The result reports the shortest distance and the total before the row cap.
 pub fn impact(
     store: &Store,
     name: &str,
@@ -9747,6 +10077,34 @@ mod tests {
     }
 
     #[test]
+    fn brief_keeps_both_change_prefixes_when_one_row_of_each_fits() {
+        let (root, store) = brief_repo("brief-change-prefixes");
+        let size = |packet: &BriefPacket| {
+            let rows = packet.changes.files.items.len() + packet.changes.symbols.items.len();
+            Ok(4 * (1_000 + rows))
+        };
+        let full = brief(&store, &root, "HEAD", BriefRole::Planner, 8_000, &size).unwrap();
+        assert_eq!(full.changes.files.returned, 2);
+        assert_eq!(full.changes.symbols.returned, 2);
+        for (budget, files, symbols) in [(1_002, 1, 1), (1_001, 1, 0), (1_000, 0, 0)] {
+            let result = brief(&store, &root, "HEAD", BriefRole::Planner, budget, &size).unwrap();
+            assert_eq!(
+                result.changes.files.items,
+                full.changes.files.items[..files]
+            );
+            assert_eq!(
+                result.changes.symbols.items,
+                full.changes.symbols.items[..symbols]
+            );
+            assert_eq!(result.omitted.changed_files.budget, 2 - files as u32);
+            assert_eq!(result.omitted.changed_symbols.budget, 2 - symbols as u32);
+            assert_eq!(result.budget.estimated_tokens, budget);
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn brief_role_changes_prefix_admission_without_changing_schema() {
         let (root, store) = brief_repo("brief-role-admission");
         let mut full = brief(
@@ -10129,9 +10487,10 @@ mod tests {
     fn brief_role_priority_is_fixed() {
         let names = |role| {
             brief_priority(role)
-                .into_iter()
+                .iter()
                 .map(|section| match section {
                     BriefSection::Changes => "changes",
+                    BriefSection::Engrams => "engrams",
                     BriefSection::ApiCrossings => "api_crossings",
                     BriefSection::Callers => "callers",
                     BriefSection::Tests => "tests",
@@ -10141,7 +10500,14 @@ mod tests {
         };
         assert_eq!(
             names(BriefRole::Planner),
-            ["changes", "api_crossings", "callers", "history", "tests"]
+            [
+                "changes",
+                "engrams",
+                "api_crossings",
+                "callers",
+                "history",
+                "tests"
+            ]
         );
         assert_eq!(
             names(BriefRole::Executor),
@@ -10271,6 +10637,1387 @@ mod tests {
     }
 
     #[test]
+    fn change_impact_binds_rust_library_calls_across_packages_and_hops() {
+        let source = "fn value() -> u8 { 1 }\npub fn run() -> u8 { value() }\n";
+        let root = impact_repo(
+            "rust_library",
+            &[
+                (
+                    "core/Cargo.toml",
+                    "[package]\nname='task-core'\n[lib]\nname='api'\n",
+                ),
+                ("core/src/lib.rs", "pub mod task;\npub mod spec;\n"),
+                ("core/src/task.rs", source),
+                ("core/src/spec.rs", "pub fn run() -> u8 { 3 }\n"),
+                (
+                    "core/src/main.rs",
+                    r#"fn main() {}
+#[test]
+fn binary() { api::task::run(); }
+#[test]
+fn unrelated_binary() { api::spec::run(); }
+"#,
+                ),
+                (
+                    "core/tests/suite.rs",
+                    r#"use api::{task, spec as check};
+#[cfg(unix)]
+use api::task as selected;
+#[cfg(not(unix))]
+use api::spec as selected;
+#[test]
+fn conditional() { selected::run(); }
+#[test]
+fn imported() { task::run(); }
+#[test]
+fn unrelated_alias() { assert_eq!(check::run(), 3); }
+#[test]
+fn local_import() {
+    use api::spec;
+    spec::run();
+}
+#[test]
+fn both() { check::run(); api::task::run(); }
+"#,
+                ),
+                (
+                    "app/Cargo.toml",
+                    r#"[package]
+name = "app"
+[dependencies]
+client = { package = "task-core", path = "../core" }
+"#,
+                ),
+                ("app/src/main.rs", "fn main() {}\n"),
+                (
+                    "app/tests/consumer.rs",
+                    r#"use client::task as job;
+use client as service;
+use client::spec::run;
+#[test]
+fn dependency() { job::run(); }
+#[test]
+fn unrelated_dependency() { client::spec::run(); }
+#[test]
+fn unrelated_crate_alias() { service::spec::run(); }
+#[test]
+fn unrelated_function() { run(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "core/src/task.rs", &source.replace('1', "2"));
+        let store = index_impact(&root, "rust_library");
+        let response = change_impact(&store, &root, "HEAD", 2, 100).unwrap();
+        let linked: BTreeSet<_> = response
+            .tests
+            .items
+            .iter()
+            .filter_map(|test| {
+                test.minimum_depth
+                    .map(|depth| (test.symbol.name.as_str(), depth))
+            })
+            .collect();
+        assert_eq!(
+            linked,
+            BTreeSet::from([
+                ("binary", 2),
+                ("conditional", 2),
+                ("imported", 2),
+                ("both", 2),
+                ("dependency", 2)
+            ])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_preserves_a_module_shadowing_the_library_name() {
+        let suite = r#"mod api {
+    pub mod task {
+        pub fn run() -> u8 { 1 }
+    }
+}
+#[test]
+fn local() { assert_eq!(api::task::run(), 2); }
+"#;
+        let root = impact_repo(
+            "shadowed_crate",
+            &[
+                ("Cargo.toml", "[package]\nname='api'\n"),
+                ("src/lib.rs", "pub mod task { pub fn run() {} }\n"),
+                ("tests/local.rs", suite),
+                (
+                    "tests/external.rs",
+                    "#[test]\nfn external() { api::task::run(); }\n",
+                ),
+            ],
+        );
+        write_impact_file(&root, "tests/local.rs", &suite.replace('1', "2"));
+        let store = index_impact(&root, "shadowed_crate");
+        let response = change_impact(&store, &root, "HEAD", 1, 100).unwrap();
+        let direct: Vec<_> = response
+            .tests
+            .items
+            .iter()
+            .filter(|test| test.minimum_depth == Some(1))
+            .map(|test| test.symbol.name.as_str())
+            .collect();
+        assert_eq!(direct, ["local"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_links_launched_cargo_commands_to_the_matching_handler() {
+        let root = impact_repo(
+            "rust_child_cli",
+            &[
+                (".gitignore", "Cargo.toml\n"),
+                (
+                    "src/lib.rs",
+                    "pub fn emit() -> u8 { 1 }\npub fn inspect() -> u8 { 0 }\n",
+                ),
+                (
+                    "src/main.rs",
+                    r#"use clap::{Parser, Subcommand};
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    #[command(subcommand)]
+    Bundle(Part),
+    #[command(subcommand)]
+    Other(Part),
+}
+#[derive(Subcommand)]
+enum Part { WriteFile, Inspect }
+fn main() {
+    let cli = Cli::parse();
+    match cli.action {
+        Action::Bundle(Part::WriteFile) => { pack_lib::emit(); }
+        Action::Bundle(Part::Inspect) => { pack_lib::inspect(); }
+        Action::Other(part) => match part {
+            Part::WriteFile => { pack_lib::emit(); }
+            Part::Inspect => { pack_lib::inspect(); }
+        }
+    }
+}
+"#,
+                ),
+                (
+                    "tests/launch.rs",
+                    r#"use std::process::Command;
+fn child(args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pack-tool"));
+    cmd.args(args);
+    cmd
+}
+fn launch(args: &[&str]) { child(args).output().unwrap(); }
+fn success(args: &[&str], _: u8) -> bool { child(args).status().unwrap().success() }
+struct Fixture;
+impl Fixture {
+    fn command(&self, args: &[&str]) -> Command { child(args) }
+}
+#[test]
+fn asserted_helper() { assert!(success(&["bundle", "write-file"], 1)); }
+#[test]
+fn asserted_command() {
+    let f = Fixture;
+    assert!(f.command(&["bundle", "write-file"]).output().unwrap().status.success());
+}
+#[test]
+fn asserted_builder() { assert!(child(&["bundle", "write-file"]).get_args().len() == 2); }
+#[test]
+fn asserted_shadow() {
+    let success = |_: &[&str], _: u8| true;
+    assert!(success(&["bundle", "write-file"], 1));
+}
+#[test]
+fn assertion_message() { assert!(true, "{}", success(&["bundle", "write-file"], 1)); }
+#[test]
+fn asserted_sibling() { assert!(child(&["bundle", "inspect"]).status().unwrap().success()); }
+#[test]
+fn forwarded() { launch(&["bundle", "write-file"]); }
+#[test]
+fn sibling() { launch(&["bundle", "inspect", "write-file"]); }
+#[test]
+fn unresolved_sibling() { launch(&["other", "inspect"]); }
+#[test]
+fn wrong_executable() {
+    Command::new("other").args(["bundle", "write-file"]).status().unwrap();
+}
+#[test]
+fn different_binary() {
+    Command::new(env!("CARGO_BIN_EXE_other")).args(["bundle", "write-file"]).output().unwrap();
+}
+#[test]
+fn mention() {
+    let _example = r"bundle write-file";
+    let _binary = env!("CARGO_BIN_EXE_pack-tool");
+}
+#[test]
+fn unused_builder() {
+    let _cmd = child(&["bundle", "write-file"]);
+    Command::new("echo").arg("bundle write-file").status().unwrap();
+}
+#[test]
+fn shadowed_builder() {
+    let mut cmd = Command::new("other");
+    {
+        let mut cmd = child(&["bundle"]);
+        cmd.arg("write-file");
+    }
+    cmd.output().unwrap();
+}
+#[test]
+fn cleared_args() {
+    let mut args = vec!["bundle", "write-file"];
+    args.clear();
+    args.extend(["bundle", "inspect"]);
+    launch(&args);
+}
+#[test]
+fn overwritten_arg() {
+    let mut args = ["bundle", "write-file"];
+    args[1] = "inspect";
+    launch(&args);
+}
+#[test]
+fn configure_outer_builder() {
+    let mut cmd = child(&["bundle"]);
+    {
+        cmd.arg("write-file");
+        let mut cmd = Command::new("other");
+        cmd.arg("inspect");
+    }
+    cmd.output().unwrap();
+}
+#[test]
+fn ordinary_and_cli() {
+    pack_lib::emit();
+    child(&["bundle"]).arg("write-file").spawn().unwrap().wait().unwrap();
+}
+"#,
+                ),
+            ],
+        );
+        let manifest = "[package]\nname='pack-lib'\nautobins=false\n[[bin]]\nname='pack-tool'\npath='src/main.rs'\n";
+        write_impact_file(&root, "Cargo.toml", manifest);
+        write_impact_file(
+            &root,
+            "src/lib.rs",
+            "pub fn emit() -> u8 { 2 }\npub fn inspect() -> u8 { 0 }\n",
+        );
+        let store = index_impact(&root, "rust_child_cli");
+        let impact = || change_impact(&store, &root, "HEAD", 1, 100);
+        let tests = impact().unwrap().tests;
+        let linked: Vec<_> = tests
+            .items
+            .iter()
+            .filter(|test| test.minimum_depth.is_some())
+            .collect();
+        assert_eq!(linked.len(), 5);
+        for test in linked {
+            assert_eq!(test.classification, "direct");
+            assert_eq!(test.minimum_depth, Some(1));
+            let evidence = serde_json::to_value(&test.evidence).unwrap();
+            let dispatch = evidence
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["kind"] == "rust_cli_dispatch")
+                .unwrap();
+            assert_eq!(dispatch["dispatch"]["binary"], "pack-tool");
+            assert_eq!(dispatch["dispatch"]["command"], "bundle write-file");
+            assert_eq!(dispatch["dispatch"]["handler"]["file"], "src/lib.rs");
+            assert_eq!(dispatch["dispatch"]["handler"]["name"], "emit");
+            match test.symbol.name.as_str() {
+                "ordinary_and_cli" => assert!(test.evidence.iter().any(|e| e.kind == "graph_seed")),
+                "forwarded"
+                | "configure_outer_builder"
+                | "asserted_helper"
+                | "asserted_command" => assert_eq!(test.evidence.len(), 1),
+                other => panic!("unexpected command link to {other}"),
+            }
+        }
+        let dependencies = (0..256)
+            .map(|i| format!("dep{i}='1'\n"))
+            .collect::<String>();
+        write_impact_file(
+            &root,
+            "Cargo.toml",
+            &format!("{manifest}[dependencies]\n{dependencies}"),
+        );
+        let limited = impact().unwrap();
+        assert!(limited
+            .precision_notes
+            .iter()
+            .any(|note| note == "rust_crate_binding_limit"));
+        assert_eq!(
+            serde_json::to_value(limited.tests.items).unwrap(),
+            serde_json::to_value(tests.items).unwrap()
+        );
+        let path = root.join("Cargo.toml");
+        let renamed = manifest.replace("pack-tool", "other-tool");
+        let _hook =
+            install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
+                std::fs::write(path, renamed).unwrap();
+            });
+        assert_eq!(impact().unwrap_err(), ChangeImpactError::SnapshotChanged);
+        assert!(impact()
+            .unwrap()
+            .tests
+            .items
+            .iter()
+            .all(|test| test.symbol.name != "forwarded"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_binds_a_cli_method_to_its_imported_library_type() {
+        let source = r#"pub struct Reader;
+impl Reader {
+    pub fn load() -> u8 { 1 }
+}
+pub struct Cache;
+impl Cache { pub fn load() -> u8 { 3 } }
+"#;
+        let root = impact_repo(
+            "cli_method_owner",
+            &[
+                ("Cargo.toml", "[package]\nname='tool'\n"),
+                ("src/lib.rs", source),
+                (
+                    "src/main.rs",
+                    r#"use clap::{Parser, Subcommand};
+use tool::Reader;
+use tool::Reader as Alias;
+use tool::Cache;
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Subcommand)]
+enum Action { Read, Alias, Cached, Shadow, Conditional }
+fn main() {
+    let cli = Cli::parse();
+    match cli.action {
+        Action::Read => { Reader::load(); }
+        Action::Alias => { Alias::load(); }
+        Action::Cached => { Cache::load(); }
+        Action::Shadow => {
+            use tool::Cache as Reader;
+            Reader::load();
+        }
+        Action::Conditional => {
+            if std::env::var_os("ENABLED").is_some() { Reader::load(); }
+        }
+    }
+}
+"#,
+                ),
+                (
+                    "tests/launch.rs",
+                    r#"use std::process::Command;
+fn launch(cmd: &str) { Command::new(env!("CARGO_BIN_EXE_tool")).arg(cmd).output().unwrap(); }
+#[test]
+fn read() { launch("read"); }
+#[test]
+fn alias() { launch("alias"); }
+#[test]
+fn cached() { launch("cached"); }
+#[test]
+fn shadow() { launch("shadow"); }
+#[test]
+fn conditional() { launch("conditional"); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/lib.rs", &source.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "cli_method_owner");
+        let tests = change_impact(&store, &root, "HEAD", 1, 100).unwrap().tests;
+        let calls: Vec<_> = tests
+            .items
+            .iter()
+            .flat_map(|test| {
+                test.evidence.iter().filter_map(|edge| {
+                    let call = edge.dispatch.as_ref()?;
+                    Some((
+                        test.symbol.name.as_str(),
+                        call.command.as_str(),
+                        call.handler.kind.as_str(),
+                        call.handler.name.as_str(),
+                        call.handler.line,
+                        test.minimum_depth,
+                    ))
+                })
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("read", "read", "method", "load", 3, Some(1)),
+                ("alias", "alias", "method", "load", 3, Some(1)),
+            ]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_limits_a_forwarded_cli_edge_to_the_guarded_seed() {
+        let baseline = r#"pub struct Config { pub publish: bool, pub dry_run: bool }
+pub fn submit() -> u8 { 1 }
+pub fn process(opts: Config) {
+    if opts.publish && !opts.dry_run { submit(); }
+}
+"#;
+        let root = impact_repo(
+            "cli_guard",
+            &[
+                ("Cargo.toml", "[package]\nname='depot'\n"),
+                ("src/lib.rs", baseline),
+                (
+                    "src/runner/mod.rs",
+                    "mod publish;\npub use publish::go as route;\n",
+                ),
+                (
+                    "src/runner/publish.rs",
+                    "pub fn go(config: depot::Config) { depot::process(config); }\n",
+                ),
+                (
+                    "src/main.rs",
+                    r#"use clap::{Parser, Subcommand};
+mod runner;
+#[derive(Parser)]
+struct Cli {
+    #[arg(long, global = true)]
+    config: Option<String>,
+    #[command(subcommand)]
+    cmd: Action,
+}
+#[derive(Subcommand)]
+enum Action { Send(Options) }
+#[derive(clap::Args)]
+struct Options {
+    #[arg(long)]
+    publish: bool,
+    #[arg(long)]
+    dry_run: bool,
+}
+fn main() {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Action::Send(Options { publish, dry_run }) => {
+            runner::route(depot::Config { publish, dry_run });
+        }
+    }
+}
+"#,
+                ),
+                (
+                    "tests/runner.rs",
+                    r#"use std::process::{Command, Output};
+struct Runner;
+impl Runner {
+    fn build(&self, executable: &str) -> Command { Command::new(executable) }
+    fn start(&self, options: &[&str]) -> Output {
+        let mut cmd = self.build(env!("CARGO_BIN_EXE_depot"));
+        cmd.args(["--config", "config.txt", "send"]).args(options);
+        cmd.output().unwrap()
+    }
+    fn live(&self) -> Output { self.start(&["--publish"]) }
+}
+fn check(run: impl Fn(&str)) { run("--publish"); }
+fn ignore(_cb: impl Fn()) {}
+#[test]
+fn via_helper() { Runner.live(); }
+#[test]
+fn via_callback() { check(|flag| { let options = vec![flag]; Runner.start(&options); }); }
+#[test]
+fn in_assert() { assert!(Runner.live().status.success()); }
+#[test]
+fn unused() { ignore(|| { Runner.live(); }); }
+#[test]
+fn disabled() {
+    let mut args = vec!["--publish"];
+    args.push("--dry-run");
+    Runner.start(&args);
+}
+#[test]
+fn dry() { Runner.start(&["--publish", "--dry-run"]); }
+#[test]
+fn as_data() { Runner.start(&["--", "--publish"]); }
+#[test]
+fn no_flag() { Runner.start(&[]); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/lib.rs", &baseline.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "cli_guard");
+        let impact = |depth| change_impact(&store, &root, "HEAD", depth, 1).unwrap();
+        assert!(impact(1).tests.items.is_empty());
+        let response = impact(2);
+        assert!(response.impact.truncated);
+        assert_eq!(response.tests.total, Some(3));
+        assert_eq!(
+            response
+                .tests
+                .items
+                .iter()
+                .map(|t| t.symbol.name.as_str())
+                .collect::<Vec<_>>(),
+            ["via_helper", "via_callback", "in_assert"]
+        );
+        let linked = &response.tests.items[0];
+        assert_eq!(linked.classification, "transitive");
+        assert_eq!(linked.minimum_depth, Some(3));
+        assert_eq!(linked.evidence[0].seed.as_ref().unwrap().name, "submit");
+        let dispatch = linked.evidence[0].dispatch.as_ref().unwrap();
+        assert_eq!(dispatch.handler.file, "src/runner/publish.rs");
+        assert_eq!(dispatch.handler.name, "go");
+        assert_eq!(dispatch.command, "send");
+        let test_file = root.join("tests/runner.rs");
+        let _hook =
+            install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
+                std::fs::write(test_file, "#[test] fn empty() {}").unwrap();
+            });
+        assert_eq!(
+            change_impact(&store, &root, "HEAD", 2, 1).unwrap_err(),
+            ChangeImpactError::SnapshotChanged
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn paged_test_impact(
+        store: &Store,
+        root: &Path,
+        depth: u32,
+        cursor: TestCursor<'_>,
+    ) -> Result<(ChangeImpactResponse, Option<String>), ChangeImpactError> {
+        change_impact_page(store, root, "HEAD", depth, 100, Some(cursor))
+    }
+
+    const SAVE_CLI: &str = r#"use clap::{Parser, Subcommand};
+#[derive(Parser)]
+struct Cli { #[command(subcommand)] cmd: Cmd }
+#[derive(Subcommand)]
+enum Cmd { Save }
+fn main() {
+    let cli = Cli::parse();
+    match cli.cmd { Cmd::Save => { depot::save(); } }
+}
+"#;
+
+    #[test]
+    fn change_impact_reuses_cli_links_across_pages_only_on_matching_inputs() {
+        let suite = (0..501)
+            .map(|n| format!("#[test]\nfn smoke_{n}() {{ launch(); }}\n"))
+            .collect::<String>();
+        let suite = format!(
+            r#"fn launch() {{
+    std::process::Command::new(env!("CARGO_BIN_EXE_depot")).arg("save").status().unwrap();
+}}
+{suite}"#
+        );
+        let root = impact_repo(
+            "cli_paging",
+            &[
+                (".gitignore", "Cargo.toml\n"),
+                ("src/lib.rs", "pub fn save() -> u8 { 1 }\n"),
+                ("src/main.rs", SAVE_CLI),
+                ("tests/suite.rs", &suite),
+                ("tests/other.rs", "#[test]\nfn unrelated() {}\n"),
+            ],
+        );
+        write_impact_file(&root, "Cargo.toml", "[package]\nname='depot'\n");
+        write_impact_file(&root, "src/lib.rs", "pub fn save() -> u8 { 2 }\n");
+        let store = index_impact(&root, "cli_paging");
+        let page = |cursor| paged_test_impact(&store, &root, 1, cursor);
+        let before = rust_cli::PARSES.get();
+        let (first, cursor) = page(TestCursor::default()).unwrap();
+        assert_eq!(first.tests.total, Some(501));
+        let cursor = cursor.unwrap();
+        let cold = rust_cli::PARSES.get();
+        assert!(cold > before);
+        let (last, next) = page(TestCursor::parse(&cursor).unwrap()).unwrap();
+        assert_eq!(rust_cli::PARSES.get(), cold);
+        assert!(next.is_none());
+        assert_eq!(last.tests.returned, 1);
+        assert_eq!(last.tests.items[0].symbol.name, "smoke_500");
+        assert_eq!(
+            last.tests.items[0].evidence[0]
+                .dispatch
+                .as_ref()
+                .unwrap()
+                .command,
+            "save"
+        );
+        write_impact_file(&root, "Cargo.toml", "[package]\nname='different'\n");
+        assert_eq!(
+            page(TestCursor::parse(&cursor).unwrap()).unwrap_err(),
+            ChangeImpactError::SnapshotChanged
+        );
+        assert_eq!(page(TestCursor::default()).unwrap().0.tests.total, Some(0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_revalidates_cli_sources_and_both_index_writers() {
+        let launch = r#"#[test]
+fn invokes() {
+    std::process::Command::new(env!("CARGO_BIN_EXE_depot")).arg("save").status().unwrap();
+}
+"#;
+        let root = impact_repo(
+            "cli_writes",
+            &[
+                ("Cargo.toml", "[package]\nname='depot'\n"),
+                ("src/lib.rs", "pub fn save() -> u8 { 1 }\n"),
+                ("src/main.rs", SAVE_CLI),
+                ("tests/other.rs", "#[test]\nfn unrelated() {}\n"),
+            ],
+        );
+        write_impact_file(&root, "src/lib.rs", "pub fn save() -> u8 { 2 }\n");
+        let mut store = index_impact(&root, "cli_writes");
+        let query = |store: &Store| change_impact(store, &root, "HEAD", 1, 100);
+        assert_eq!(query(&store).unwrap().tests.total, Some(0));
+        let cold = rust_cli::PARSES.get();
+        let version = store.data_version().unwrap();
+        store.set_meta("cli_write", "1").unwrap();
+        assert_eq!(store.data_version().unwrap(), version);
+        assert_eq!(query(&store).unwrap().tests.total, Some(0));
+        assert!(rust_cli::PARSES.get() > cold);
+
+        let warm = rust_cli::PARSES.get();
+        let other = root.join("tests/other.rs");
+        {
+            let _hook =
+                install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
+                    std::fs::write(other, launch).unwrap();
+                });
+            assert_eq!(
+                query(&store).unwrap_err(),
+                ChangeImpactError::SnapshotChanged
+            );
+            assert_eq!(rust_cli::PARSES.get(), warm);
+        }
+        assert_eq!(query(&store).unwrap_err(), ChangeImpactError::IndexStale);
+        crate::indexer::Indexer::new(&root)
+            .index_all(&mut store, true)
+            .unwrap();
+        let response = query(&store).unwrap();
+        assert_eq!(response.tests.total, Some(1));
+        assert_eq!(response.tests.items[0].symbol.name, "invokes");
+        let writer = rusqlite::Connection::open(store.db_path()).unwrap();
+        assert_eq!(
+            writer.execute(
+                "UPDATE symbols SET decorators=NULL WHERE file_path='tests/other.rs' AND name='invokes'",
+                [],
+            ).unwrap(),
+            1
+        );
+        assert_eq!(query(&store).unwrap().tests.total, Some(0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_discloses_incomplete_cli_scan_without_a_cursor() {
+        let mut files = vec![
+            ("Cargo.toml", "[package]\nname='depot'\n"),
+            ("src/lib.rs", "pub fn save() -> u8 { 1 }\n"),
+            ("src/main.rs", SAVE_CLI),
+        ];
+        let suites: Vec<_> = (0..128).map(|i| format!("tests/suite{i}.rs")).collect();
+        files.extend(
+            suites
+                .iter()
+                .map(|name| (name.as_str(), "#[test]\nfn smoke() {}\n")),
+        );
+        let root = impact_repo("cli_limit", &files);
+        write_impact_file(&root, "src/lib.rs", "pub fn save() -> u8 { 2 }\n");
+        let store = index_impact(&root, "cli_limit");
+        let (response, cursor) =
+            paged_test_impact(&store, &root, 1, TestCursor::default()).unwrap();
+        assert_eq!(response.tests.total, None);
+        assert!(response
+            .precision_notes
+            .iter()
+            .any(|n| n == "rust_cli_work_limit"));
+        assert_eq!(response.affected_components.total, None);
+        assert!(response.impact.total.is_some());
+        assert!(cursor.is_none());
+        let cold = rust_cli::PARSES.get();
+        let (again, cursor) = paged_test_impact(&store, &root, 1, TestCursor::default()).unwrap();
+        assert!(rust_cli::PARSES.get() > cold);
+        assert_eq!(again.tests.total, None);
+        assert!(cursor.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_rechecks_rust_bindings_outside_the_git_snapshot() {
+        let root = impact_repo(
+            "rust_manifest",
+            &[
+                (".gitignore", "Cargo.toml\n"),
+                ("src/lib.rs", "pub mod task;\npub mod spec;\n"),
+                ("src/task.rs", "pub fn run() -> u8 { 1 }\n"),
+                ("src/spec.rs", "pub fn run() -> u8 { 3 }\n"),
+                (
+                    "tests/suite.rs",
+                    r#"#[test]
+fn task_call() { task_core::task::run(); }
+#[test]
+fn spec_call() { task_core::spec::run(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/task.rs", "pub fn run() -> u8 { 2 }\n");
+        let store = index_impact(&root, "rust_manifest");
+        let linked = || {
+            change_impact(&store, &root, "HEAD", 1, 100)
+                .unwrap()
+                .tests
+                .items
+                .into_iter()
+                .filter(|test| test.minimum_depth == Some(1))
+                .map(|test| test.symbol.name)
+                .collect::<BTreeSet<_>>()
+        };
+        let both = BTreeSet::from(["task_call".to_string(), "spec_call".to_string()]);
+        assert_eq!(linked(), both);
+        write_impact_file(
+            &root,
+            "Cargo.toml",
+            &format!("[package]\nname='task-core'\n#{}", "x".repeat(65536)),
+        );
+        assert_eq!(linked(), both);
+        write_impact_file(&root, "Cargo.toml", "[package]\nname='task-core'\n");
+        let manifest = root.join("Cargo.toml");
+        let _hook =
+            install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
+                std::fs::write(manifest, "[package]\nname='other'\n").unwrap();
+            });
+        assert_eq!(
+            change_impact(&store, &root, "HEAD", 1, 100).unwrap_err(),
+            ChangeImpactError::SnapshotChanged
+        );
+        assert_eq!(linked(), both);
+        write_impact_file(&root, "Cargo.toml", "[package]\nname='task-core'\n");
+        assert_eq!(linked(), BTreeSet::from(["task_call".to_string()]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_scopes_rust_module_seeds_before_following_callers() {
+        let module = "pub mod helpers {\n    pub fn other() {}\n}\n";
+        let root = impact_repo(
+            "module_seeds",
+            &[
+                ("src/left.rs", module),
+                ("src/right/mod.rs", module),
+                (
+                    "src/lib.rs",
+                    r#"mod left;
+mod right;
+#[test]
+fn genuine() { crate::left::helpers::other(); }
+fn unrelated() { crate::right::helpers::other(); }
+#[test]
+fn indirect() { unrelated(); }
+#[test]
+fn both() { unrelated(); crate::left::helpers::other(); }
+mod nested {
+    pub mod helpers { pub fn other() {} }
+}
+#[test]
+fn nested_call() { crate::nested::helpers::other(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(
+            &root,
+            "src/left.rs",
+            &module.replace(
+                "mod helpers {",
+                "mod helpers {\n    pub use self::other as added;",
+            ),
+        );
+        let store = index_impact(&root, "module_seeds");
+        let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
+        let test = |name| {
+            response
+                .tests
+                .items
+                .iter()
+                .find(|t| t.symbol.name == name)
+                .unwrap()
+        };
+        for name in ["genuine", "both"] {
+            assert_eq!(test(name).minimum_depth, Some(1));
+            assert!(test(name)
+                .evidence
+                .iter()
+                .any(|entry| entry.seed.as_ref().is_some_and(|s| {
+                    s.file == "src/left.rs"
+                        && s.name == "helpers"
+                        && s.name_resolution_count == Some(3)
+                })));
+        }
+        assert_eq!(test("indirect").classification, "heuristic");
+        assert_eq!(test("nested_call").classification, "heuristic");
+        assert!(!response
+            .impact
+            .items
+            .iter()
+            .any(|item| item.symbol.name == "unrelated"));
+        drop(store);
+        write_impact_file(
+            &root,
+            "src/right/mod.rs",
+            &module.replace(
+                "mod helpers {",
+                "mod helpers {\n    pub use self::other as exported;",
+            ),
+        );
+        let both = index_impact(&root, "both_module_seeds");
+        let response = change_impact(&both, &root, "HEAD", 3, 100).unwrap();
+        let sources = |name| {
+            response
+                .tests
+                .items
+                .iter()
+                .find(|t| t.symbol.name == name)
+                .unwrap()
+                .evidence
+                .iter()
+                .filter_map(|e| e.seed.as_ref().map(|seed| seed.file.as_str()))
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(sources("genuine"), BTreeSet::from(["src/left.rs"]));
+        assert_eq!(sources("indirect"), BTreeSet::from(["src/right/mod.rs"]));
+        assert_eq!(
+            sources("both"),
+            BTreeSet::from(["src/left.rs", "src/right/mod.rs"])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_limits_private_rust_methods_to_their_module_tree() {
+        let local = r#"struct Scan<'a>(&'a str);
+impl Scan<'_> {
+    fn read(&self) -> u8 { 1 }
+    fn value(&self) -> u8 { self.read() }
+}
+#[test]
+fn in_module() { Scan("").value(); }
+mod child;
+"#;
+        let root = impact_repo(
+            "private_tree",
+            &[
+                ("src/lib.rs", "mod local;\nmod remote;\n"),
+                ("src/local.rs", local),
+                (
+                    "src/local/child.rs",
+                    "#[test]\nfn in_child() { super::Scan(\"\").read(); }\n",
+                ),
+                (
+                    "src/remote.rs",
+                    r#"struct Scan;
+impl Scan {
+    fn new() -> Self { Scan }
+    fn read(&self) { std::fs::read("file").unwrap(); }
+}
+fn unrelated() { Scan::new().read(); }
+#[test]
+fn across_modules() { unrelated(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/local.rs", &local.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "private_tree");
+        let (page, next) = paged_test_impact(&store, &root, 3, TestCursor::default()).unwrap();
+        assert_eq!(page.tests.total, Some(3));
+        assert!(next.is_none());
+        let depths: BTreeMap<_, _> = page
+            .tests
+            .items
+            .iter()
+            .map(|case| (case.symbol.name.as_str(), case.minimum_depth))
+            .collect();
+        assert_eq!(depths["in_child"], Some(1));
+        assert_eq!(depths["in_module"], Some(2));
+        assert_eq!(depths["across_modules"], None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_checks_rust_receiver_shape_and_visible_type_before_following_callers() {
+        let source = r#"pub struct Reader;
+impl Reader {
+    pub fn open() -> u8 { 1 }
+
+    pub fn read(&self) -> u8 { 1 }
+}
+pub fn status() -> u8 { 1 }
+"#;
+        let root = impact_repo(
+            "rust_call_shape",
+            &[
+                ("src/lib.rs", source),
+                (
+                    "src/main.rs",
+                    r#"struct Report;
+impl Report { fn status() {} }
+mod checks;
+"#,
+                ),
+                (
+                    "src/checks.rs",
+                    r#"use super::*;
+mod tests {
+    use super::*;
+    #[test]
+    fn associated() { Report::status(); }
+    #[test]
+    fn free() { app::status(); }
+    #[test]
+    fn receiver() { app::Reader.read(); }
+    #[test]
+    fn builder() { std::fs::OpenOptions::new().open("path"); }
+    #[test]
+    fn qualified() { std::fs::File::open("path"); }
+    #[test]
+    fn imported() {
+        use std::fs::File;
+        File::open("path");
+    }
+}
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/lib.rs", &source.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "rust_call_shape");
+        let tests = change_impact(&store, &root, "HEAD", 1, 100).unwrap().tests;
+        let linked: BTreeSet<_> = tests
+            .items
+            .iter()
+            .filter(|test| test.minimum_depth.is_some())
+            .map(|test| test.symbol.name.as_str())
+            .collect();
+        assert_eq!(linked, BTreeSet::from(["free", "receiver"]));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_checks_external_type_bindings_and_preserves_ambiguous_calls() {
+        let source = "pub struct Reader;\nimpl Reader {\n    pub fn open() -> u8 { 1 }\n}\n";
+        let manifest = "[package]\nname='app'\n[dependencies]\nbackend={version='1'}\n";
+        let root = impact_repo(
+            "rust_imported_types",
+            &[
+                (".gitignore", "Cargo.toml\n"),
+                ("src/lib.rs", source),
+                (
+                    "src/main.rs",
+                    r#"use backend::Connection;
+mod tests {
+    use super::*;
+    #[test]
+    fn inherited() { Connection::open(); }
+    #[test]
+    fn renamed() {
+        use app::Reader as Connection;
+        Connection::open();
+    }
+}
+"#,
+                ),
+                (
+                    "tests/client.rs",
+                    r#"use backend::Connection;
+#[test]
+fn qualified() { backend::Connection::open(); }
+#[test]
+fn imported() { Connection::open(); }
+#[test]
+fn shadowed() {
+    use app::Reader as Connection;
+    Connection::open();
+}
+#[test]
+fn unresolved() { unknown::Connection::open(); }
+"#,
+                ),
+                (
+                    "tests/local.rs",
+                    r#"mod backend { pub use app::Reader as Connection; }
+#[test]
+fn local() { backend::Connection::open(); }
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "Cargo.toml", manifest);
+        write_impact_file(&root, "src/lib.rs", &source.replace('1', "2"));
+        let store = index_impact(&root, "rust_imported_types");
+        let impact = || {
+            change_impact(&store, &root, "HEAD", 1, 100)
+                .unwrap()
+                .tests
+                .items
+                .into_iter()
+                .filter(|test| test.minimum_depth.is_some())
+                .map(|test| test.symbol.name)
+                .collect::<BTreeSet<_>>()
+        };
+        let expected = ["local", "shadowed", "renamed", "unresolved"].map(str::to_owned);
+        assert_eq!(impact(), BTreeSet::from(expected));
+        write_impact_file(
+            &root,
+            "Cargo.toml",
+            &manifest.replace("version='1'", "workspace=true"),
+        );
+        assert_eq!(
+            impact(),
+            BTreeSet::from(
+                [
+                    "local",
+                    "shadowed",
+                    "renamed",
+                    "unresolved",
+                    "imported",
+                    "qualified",
+                    "inherited"
+                ]
+                .map(str::to_owned)
+            )
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_respects_rust_owners_without_losing_aliases_or_trait_methods() {
+        let source = r#"pub struct Reader;
+impl Reader {
+    pub fn open() -> u8 { 1 }
+    pub fn current() -> u8 { Self::open() }
+}
+pub trait Inspect { fn inspect(&self) -> u8; }
+impl Inspect
+    for Reader {
+    fn inspect(&self) -> u8 { 1 }
+}
+"#;
+        let root = impact_repo(
+            "rust_owners",
+            &[
+                ("src/reader.rs", source),
+                (
+                    "src/lib.rs",
+                    r#"mod reader;
+struct Other;
+impl Other { fn open() -> u8 { 3 } }
+#[test]
+fn wrong_owner() { Other::open(); }
+mod local_owner {
+    use crate::Other;
+    #[test]
+    fn wrong_import() { Other::open(); }
+    #[test]
+    fn wrong_path() { crate::Other::open(); }
+}
+mod nested {
+    use crate::reader::Reader as Other;
+    #[test]
+    fn imported() { Other::open(); }
+}
+mod by_type {
+    type Other = crate::reader::Reader;
+    #[test]
+    fn type_alias() { Other::open(); }
+}
+#[test]
+fn via_self() { reader::Reader::current(); }
+#[test]
+fn via_trait() {
+    use reader::Inspect;
+    let r = reader::Reader;
+    r.inspect();
+}
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/reader.rs", &source.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "rust_owners");
+        let response = change_impact(&store, &root, "HEAD", 2, 100).unwrap();
+        let seeds = |name| {
+            response
+                .tests
+                .items
+                .iter()
+                .find(|t| t.symbol.name == name)
+                .unwrap()
+                .evidence
+                .iter()
+                .filter_map(|e| e.seed.as_ref().map(|seed| seed.name.as_str()))
+                .collect::<BTreeSet<_>>()
+        };
+        assert!(seeds("imported").contains("open"));
+        assert!(seeds("type_alias").contains("open"));
+        assert!(seeds("via_self").contains("open"));
+        assert!(seeds("via_trait").contains("inspect"));
+        assert!(seeds("wrong_owner").is_empty());
+        assert!(seeds("wrong_import").is_empty());
+        assert!(seeds("wrong_path").is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_follows_rust_method_owners_through_parent_imports() {
+        let reader = "pub struct Reader;\nimpl Reader {\n    pub fn load() -> u8 { 1 }\n}\n";
+        let root = impact_repo(
+            "parent_imports",
+            &[
+                ("src/lib.rs", "mod reader;\nmod codec;\nmod worker;\n"),
+                ("src/reader.rs", reader),
+                ("src/codec/mod.rs", "pub mod cache;\nmod client;\n"),
+                (
+                    "src/codec/cache.rs",
+                    r#"pub struct Cache;
+impl Cache { pub fn load() -> u8 { 3 } }
+mod tests {
+    use super::*;
+    #[test]
+    fn local_glob() { Cache::load(); }
+}
+"#,
+                ),
+                (
+                    "src/codec/client.rs",
+                    r#"use super::cache::{self, Cache};
+fn cached() -> u8 { cache::Cache::load() }
+mod tests {
+    use super::*;
+    #[test]
+    fn parent_import() { Cache::load(); }
+    #[test]
+    fn module_import() { cached(); }
+    #[test]
+    fn local_alias() {
+        use crate::reader::Reader as Cache;
+        Cache::load();
+    }
+}
+"#,
+                ),
+                (
+                    "src/worker.rs",
+                    "use crate::codec::cache::Cache;\nmod child;\n",
+                ),
+                (
+                    "src/worker/child.rs",
+                    r#"use super::*;
+mod tests {
+    use super::*;
+    #[test]
+    fn inherited_twice() { Cache::load(); }
+}
+mod shadow {
+    use super::*;
+    use crate::reader::Reader as Cache;
+    #[test]
+    fn named_alias() { Cache::load(); }
+}
+mod uncertain {
+    use super::*;
+    use crate::reader::*;
+    #[test]
+    fn competing_globs() { Cache::load(); }
+    #[test]
+    fn real_owner() { Reader::load(); }
+}
+"#,
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/reader.rs", &reader.replace("{ 1 }", "{ 2 }"));
+        let store = index_impact(&root, "parent_imports");
+        let (page, next) = paged_test_impact(&store, &root, 3, TestCursor::default()).unwrap();
+        assert!(next.is_none());
+        let depths: BTreeMap<_, _> = page
+            .tests
+            .items
+            .iter()
+            .map(|case| (case.symbol.name.as_str(), case.minimum_depth))
+            .collect();
+        assert_eq!(
+            depths,
+            BTreeMap::from([
+                ("competing_globs", Some(1)),
+                ("inherited_twice", None),
+                ("local_alias", Some(1)),
+                ("local_glob", None),
+                ("module_import", None),
+                ("named_alias", Some(1)),
+                ("parent_import", None),
+                ("real_owner", Some(1)),
+            ])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_keeps_rust_callers_in_scope_across_hops() {
+        let source = "fn changed() -> u8 { 1 }\npub fn run() -> u8 { changed() }\nmod tests;\n";
+        let root = impact_repo(
+            "scoped_callers",
+            &[
+                ("src/active.rs", source),
+                (
+                    "src/active/tests.rs",
+                    "use super::*;\n#[test]\nfn from_parent() { run(); }\n",
+                ),
+                ("src/other.rs", "pub fn run() -> u8 { 3 }\nmod tests;\n"),
+                (
+                    "src/other/tests.rs",
+                    r#"use super::*;
+struct Task;
+impl Task { fn invoke(&self) { run(); } }
+#[test]
+fn different_parent() { run(); }
+#[test]
+fn competing_glob() {
+    use crate::active::*;
+    run();
+}
+#[test]
+fn inside_method() { Task.invoke(); }
+#[test]
+fn override_parent() {
+    use crate::active::run;
+    run();
+}
+"#,
+                ),
+                (
+                    "src/lib.rs",
+                    r#"mod active;
+mod other;
+use crate::active as alias;
+#[test]
+fn qualified() { assert_eq!(crate::active::run(), 2); }
+#[test]
+fn aliased() { alias::run(); }
+#[test]
+fn wrong_path() { crate::other::run(); }
+struct Worker;
+impl Worker { fn run() {} }
+mod local {
+    use super::*;
+    fn run() {}
+    #[test]
+    fn shadowed() { run(); }
+    #[test]
+    fn associated() { Worker::run(); }
+    #[test]
+    fn local_override() {
+        use crate::active::run;
+        run();
+    }
+    #[test]
+    fn still_linked() { run(); crate::active::run(); }
+}
+mod imported {
+    use crate::other::run;
+    #[test]
+    fn via_import() { run(); }
+}
+mod real {
+    use crate::active::run;
+    #[test]
+    fn via_active() { run(); }
+}
+"#,
+                ),
+                (
+                    "tests/test_tool.py",
+                    "import subprocess\ndef test_tool():\n    subprocess.run(['true'])\n",
+                ),
+            ],
+        );
+        write_impact_file(&root, "src/active.rs", &source.replace('1', "2"));
+        let store = index_impact(&root, "scoped_callers");
+        let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
+        let linked: BTreeSet<_> = response
+            .tests
+            .items
+            .iter()
+            .filter_map(|test| {
+                test.minimum_depth
+                    .map(|depth| (test.symbol.name.as_str(), depth))
+            })
+            .collect();
+        assert_eq!(
+            linked,
+            BTreeSet::from(
+                [
+                    "qualified",
+                    "aliased",
+                    "still_linked",
+                    "via_active",
+                    "local_override",
+                    "from_parent",
+                    "competing_glob",
+                    "override_parent",
+                ]
+                .map(|name| (name, 2))
+            )
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn change_impact_keeps_the_changed_platform_variant_in_the_local_scope() {
+        let baseline = r#"#[cfg(unix)]
+fn dispatch() -> u32 { 1 }
+#[cfg(not(unix))]
+fn dispatch() -> u32 { 2 }
+#[test]
+fn uses_native_dispatch() { assert!(dispatch() > 0); }
+"#;
+        let root = impact_repo("cfg_dispatch", &[("src/lib.rs", baseline)]);
+        write_impact_file(&root, "src/lib.rs", &baseline.replace('1', "3"));
+        let store = index_impact(&root, "cfg_dispatch");
+        let response = change_impact(&store, &root, "HEAD", 1, 100).unwrap();
+        let [test] = response.tests.items.as_slice() else {
+            panic!("expected one test")
+        };
+        assert_eq!(test.symbol.name, "uses_native_dispatch");
+        assert_eq!(test.minimum_depth, Some(1));
+        assert!(test.evidence.iter().any(|e| e
+            .seed
+            .as_ref()
+            .is_some_and(|s| s.name == "dispatch"
+                && s.line == 2
+                && s.name_resolution_count == Some(2))));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn change_impact_classifies_inline_rust_tests() {
         let baseline = r#"fn target() -> u8 {
     1
@@ -10367,6 +12114,7 @@ mod checks {
             assert_eq!(
                 isolated.evidence,
                 vec![TestEvidence {
+                    dispatch: None,
                     kind: "same_component_test_attribute".into(),
                     seed: None,
                     component: Some("src".into()),
@@ -11000,7 +12748,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             .flat_map(|impact| impact.seeds.iter())
             .filter(|seed| seed.name == "shared")
             .collect::<Vec<_>>();
-        assert!(!shared_seeds.is_empty());
+        assert_eq!(shared_seeds.len(), 4);
         assert!(shared_seeds
             .iter()
             .all(|seed| seed.name_resolution_count == Some(2)));
@@ -11344,6 +13092,81 @@ fn checks_value() { assert_eq!(value(), 1); }
             )
             .unwrap();
         (root, store)
+    }
+
+    #[test]
+    fn change_impact_counts_distinct_tests_and_withholds_incomplete_pages() {
+        let root = impact_repo(
+            "heuristic_symbol_bounds",
+            &[("src/app.py", "def target():\n    return 1\n")],
+        );
+        write_impact_file(&root, "src/app.py", "def target():\n    return 2\n");
+        let store = index_impact(&root, "heuristic_symbol_bounds");
+        let connection = rusqlite::Connection::open(store.db_path()).unwrap();
+        let insert = |start: u32, end: u32| {
+            connection
+                .execute(
+                    "WITH RECURSIVE seq(n) AS (
+                         SELECT ?1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?2
+                     )
+                     INSERT INTO symbols(name, kind, file_path, line_start, line_end)
+                     SELECT 'test_value', 'function', 'src/tests/cases.py', n, n FROM seq",
+                    [start, end],
+                )
+                .unwrap();
+        };
+        let page = || paged_test_impact(&store, &root, 3, TestCursor::default()).unwrap();
+        insert(1, 500);
+        insert(500, 500);
+        connection
+            .execute(
+                "INSERT INTO symbols(name, kind, file_path, line_start, line_end)
+                 VALUES ('test_helper', 'function', 'src/test-helper.py', 1, 1)",
+                [],
+            )
+            .unwrap();
+        let (first, cursor) = page();
+        assert_eq!(first.tests.total, Some(500));
+        assert!(!first.tests.truncated);
+        assert!(cursor.is_none());
+        insert(501, 501);
+        let (more, cursor) = page();
+        assert_eq!(more.tests.total, Some(501));
+        let cursor = cursor.unwrap();
+        let (last, next) =
+            paged_test_impact(&store, &root, 3, TestCursor::parse(&cursor).unwrap()).unwrap();
+        assert_eq!(last.tests.returned, 1);
+        assert_eq!(last.tests.items[0].symbol.line, 501);
+        assert!(next.is_none());
+        connection
+            .execute(
+                "UPDATE symbols SET name = 'test_alternative' WHERE line_start = 501",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            paged_test_impact(&store, &root, 3, TestCursor::parse(&cursor).unwrap()),
+            Err(ChangeImpactError::SnapshotChanged)
+        ));
+        insert(502, 49_998);
+        let (complete, cursor) = page();
+        assert_eq!(complete.tests.total, Some(49_998));
+        assert!(cursor.is_some());
+        insert(49_999, 49_999);
+        let (partial, cursor) = page();
+        assert_eq!(partial.tests.total, None);
+        assert_eq!(
+            partial.tests.truncation_reason.as_deref(),
+            Some("work_limit")
+        );
+        assert_eq!(partial.affected_components.total, None);
+        assert!(partial
+            .precision_notes
+            .iter()
+            .any(|note| note == "heuristic_work_limit"));
+        assert!(cursor.is_none());
+        drop(connection);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

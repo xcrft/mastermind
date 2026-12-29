@@ -170,7 +170,7 @@ pub fn add_anchor(
     crate::lessons::update_project_lessons_after_publish(
         repo_root,
         |body| {
-            let (edited, result) = edit_anchors(body, id, &anchor, &shown)
+            let (edited, result) = edit_anchors(repo_root, body, id, &anchor, &shown)
                 .map_err(|code| std::io::Error::new(std::io::ErrorKind::InvalidInput, code))?;
             outcome = Some(result);
             Ok(Some(edited))
@@ -260,6 +260,7 @@ fn edit_lesson(body: &str, id: &str, text: &str) -> Result<(String, LessonOutcom
 }
 
 fn edit_anchors(
+    repo_root: &Path,
     body: &str,
     id: &str,
     anchor: &Anchor,
@@ -276,9 +277,11 @@ fn edit_anchors(
     if entry.anchors.len() >= MAX_ANCHORS {
         return Err("engram_anchor_limit".into());
     }
+    let replaced = suggested_selector(repo_root, entry, anchor);
     let mut spans: Vec<String> = entry
         .anchors
         .iter()
+        .filter(|existing| Some(*existing) != replaced)
         .map(|anchor| format!("`{}`", anchor.render()))
         .collect();
     spans.push(format!("`{}`", anchor.render()));
@@ -314,6 +317,28 @@ fn edit_anchors(
             needs_accept: after.status == "active",
         },
     ))
+}
+
+fn suggested_selector<'a>(
+    repo_root: &Path,
+    entry: &'a Entry,
+    anchor: &Anchor,
+) -> Option<&'a Anchor> {
+    if entry.status != "candidate" || entry.kind != crate::lessons::CHECK_FIXED_KIND {
+        return None;
+    }
+    let path = match anchor {
+        Anchor::Lines { path, .. } | Anchor::Symbol { path, .. } => path,
+        Anchor::Selector { .. } => return None,
+    };
+    let selector = entry
+        .anchors
+        .iter()
+        .find(|existing| matches!(existing, Anchor::Selector { pattern } if pattern == path))?;
+    let repo = auto::local::repo_identity(repo_root)?;
+    auto::local::Provenance::under(super::controller_home().as_deref())
+        .contains(&repo, &auto::review_hash(entry))
+        .then_some(selector)
 }
 
 /// The entry `id` as terminal-safe text for a person to read before they

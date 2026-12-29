@@ -1319,6 +1319,50 @@ pub fn run_observing_fix(
     repo_root: &Path,
     check_id: &str,
 ) -> Result<(Receipt, Option<ObservedFix>), String> {
+    let (receipt, fixed) = run_with_bound_fix(spec_path, repo_root, check_id)?;
+    Ok((receipt, fixed.map(|(observed, _)| observed)))
+}
+
+#[cfg(not(unix))]
+pub fn run_recording_fix(
+    spec_path: &Path,
+    repo_root: &Path,
+    check_id: &str,
+) -> Result<(Receipt, Option<std::io::Error>), String> {
+    run(spec_path, repo_root, check_id).map(|receipt| (receipt, None))
+}
+
+/// The candidate uses the scope bound to the check. A lessons write failure
+/// is a separate warning because the receipt has already been published.
+#[cfg(unix)]
+pub fn run_recording_fix(
+    spec_path: &Path,
+    repo_root: &Path,
+    check_id: &str,
+) -> Result<(Receipt, Option<std::io::Error>), String> {
+    let (receipt, fixed) = run_with_bound_fix(spec_path, repo_root, check_id)?;
+    let warning = fixed.and_then(|((fixed, receipt_path), scope)| {
+        crate::lessons::append_scoped_check_fixed_candidate(
+            repo_root,
+            spec_path,
+            &receipt_path,
+            &fixed,
+            scope.as_ref(),
+        )
+        .err()
+    });
+    Ok((receipt, warning))
+}
+
+#[cfg(unix)]
+type BoundFix = (ObservedFix, Option<crate::spec::Frontmatter>);
+
+#[cfg(unix)]
+fn run_with_bound_fix(
+    spec_path: &Path,
+    repo_root: &Path,
+    check_id: &str,
+) -> Result<(Receipt, Option<BoundFix>), String> {
     static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _process_lock = RUNNING.try_lock().map_err(|_| "verification_busy")?;
     let _cancellation = Cancellation::install()?;
@@ -1449,15 +1493,19 @@ pub fn run_observing_fix(
     let fixed = previous
         .filter(|failed| fixed_after_failure(failed, &receipt))
         .map(|failed| {
-            (
-                crate::lessons::FixedCheck {
-                    check_id: check_id.into(),
-                    failed_attempt: failed.attempt,
-                    failed_exit_code: failed.exit_code,
-                    passed_attempt: receipt.attempt,
-                },
-                context.directory.join(format!("{check_id}.json")),
-            )
+            let fixed = crate::lessons::FixedCheck {
+                check_id: check_id.into(),
+                failed_attempt: failed.attempt,
+                failed_exit_code: failed.exit_code,
+                passed_attempt: receipt.attempt,
+            };
+            let path = context.directory.join(format!("{check_id}.json"));
+            let scope = context.spec.frontmatter.filter(|_| {
+                failed.binding.repository_identity == receipt.binding.repository_identity
+                    && failed.binding.spec_path == receipt.binding.spec_path
+                    && failed.binding.spec_sha256 == receipt.binding.spec_sha256
+            });
+            ((fixed, path), scope)
         });
     Ok((receipt, fixed))
 }

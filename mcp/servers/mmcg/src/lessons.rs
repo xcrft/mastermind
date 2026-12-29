@@ -54,16 +54,7 @@ pub fn append_audit_candidate(
     } else {
         repo_root.join(&audit)
     };
-    let audit_persisted = crate::bounded_fs::RootCapability::open(repo_root)
-        .and_then(|root| {
-            crate::bounded_fs::inspect_path_kind_with_capability(
-                &root,
-                &audit_resolved,
-                crate::bounded_fs::ReadControl::default(),
-            )
-        })
-        .is_ok_and(|kind| kind == crate::bounded_fs::BoundedPathKind::RegularFile);
-    let evidence = if audit_persisted {
+    let evidence = if regular_file(repo_root, &audit_resolved) {
         let audit = repository_relative_identity(repo_root, &audit)?;
         format!("{spec}; {}", markdown_path(&audit))
     } else {
@@ -132,11 +123,23 @@ pub fn append_check_fixed_candidate(
     receipt_path: &Path,
     fixed: &FixedCheck,
 ) -> std::io::Result<bool> {
+    append_scoped_check_fixed_candidate(repo_root, spec_path, receipt_path, fixed, None)
+}
+
+pub(crate) const CHECK_FIXED_KIND: &str = "check_failed_then_passed";
+
+pub(crate) fn append_scoped_check_fixed_candidate(
+    repo_root: &Path,
+    spec_path: &Path,
+    receipt_path: &Path,
+    fixed: &FixedCheck,
+    scope: Option<&crate::spec::Frontmatter>,
+) -> std::io::Result<bool> {
     let spec_identity = repository_relative_identity(repo_root, spec_path)?;
     let receipt_identity = repository_relative_identity(repo_root, receipt_path)?;
     let task_id = derive_task_id(spec_path);
-    let id = stable_id(&spec_identity, "check_failed_then_passed", &fixed.check_id);
-    let legacy_id = stable_id(&task_id, "check_failed_then_passed", &fixed.check_id);
+    let id = stable_id(&spec_identity, CHECK_FIXED_KIND, &fixed.check_id);
+    let legacy_id = stable_id(&task_id, CHECK_FIXED_KIND, &fixed.check_id);
     let exit = fixed
         .failed_exit_code
         .map_or_else(|| "no exit code".to_owned(), |code| format!("exit {code}"));
@@ -147,7 +150,7 @@ pub fn append_check_fixed_candidate(
             legacy_id,
             spec_identity: spec_identity.clone(),
             task_id,
-            kind: "check_failed_then_passed",
+            kind: CHECK_FIXED_KIND,
             observed: format!(
                 "check {} failed at attempt {} ({exit}) and passed at attempt {} after the worktree changed",
                 code_span(&fixed.check_id),
@@ -159,10 +162,49 @@ pub fn append_check_fixed_candidate(
                 markdown_path(&spec_identity),
                 markdown_path(&receipt_identity)
             ),
-            anchors: Vec::new(),
+            anchors: scope
+                .and_then(|scope| check_selector(repo_root, scope))
+                .into_iter()
+                .collect(),
             triggers: vec![format!("check:{}", fixed.check_id)],
         },
     )
+}
+
+fn check_selector(repo_root: &Path, scope: &crate::spec::Frontmatter) -> Option<String> {
+    let mut paths = scope.code_paths();
+    let path = paths.next()?;
+    if paths.next().is_some()
+        || scope
+            .touches
+            .iter()
+            .any(|touch| touch.scope == crate::spec::TouchScope::Delete)
+        || crate::engram::broad_selector(path)
+        || crate::secrets::secret_path(path)
+        || crate::text_safety::unsafe_text(path).is_some()
+    {
+        return None;
+    }
+    let crate::engram::Anchor::Selector { pattern } = crate::engram::parse_anchor(path).ok()?
+    else {
+        return None;
+    };
+    (pattern == path
+        && regular_file(repo_root, &repo_root.join(path))
+        && crate::engram::spelled_as_on_disk(repo_root, path))
+    .then_some(pattern)
+}
+
+fn regular_file(repo_root: &Path, path: &Path) -> bool {
+    crate::bounded_fs::RootCapability::open(repo_root)
+        .and_then(|root| {
+            crate::bounded_fs::inspect_path_kind_with_capability(
+                &root,
+                path,
+                crate::bounded_fs::ReadControl::default(),
+            )
+        })
+        .is_ok_and(|kind| kind == crate::bounded_fs::BoundedPathKind::RegularFile)
 }
 
 struct Candidate {
@@ -923,6 +965,84 @@ mod tests {
         let anchors: Vec<String> = entry.anchors.iter().map(|a| a.render()).collect();
         assert_eq!(anchors, ["docs/guide.md", "src/extra.rs"]);
         assert_eq!(entry.triggers, ["check:audit"]);
+    }
+
+    #[test]
+    fn fixed_check_uses_only_one_live_literal_file_from_the_bound_scope() {
+        use crate::engram::{parse, Scope};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("src")).unwrap();
+        for path in [
+            "src/new.rs",
+            "src/f[1].rs",
+            ".env.example",
+            "src/a.rs#L1@0123456789abcdef",
+        ] {
+            fs::write(root.join(path), "fn example() {}\n").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("new.rs", root.join("src/link.rs")).unwrap();
+        for (index, (scope, expected)) in [
+            (
+                json!({"creates": ["src/new.rs"], "expected_docs": ["README.md"]}),
+                Some("src/new.rs"),
+            ),
+            (json!({"expected_docs": ["src/new.rs"]}), None),
+            (
+                json!({"touches": [{"file":"src/new.rs"}], "creates":[".env.example"]}),
+                None,
+            ),
+            (
+                json!({"touches": [{"file":"src/new.rs","scope":"delete"}]}),
+                None,
+            ),
+            (json!({"creates": ["src/missing.rs"]}), None),
+            (json!({"creates": ["src"]}), None),
+            (json!({"creates": ["src/f[1].rs"]}), None),
+            (json!({"creates": [".env.example"]}), None),
+            (json!({"creates": ["src/a.rs#L1@0123456789abcdef"]}), None),
+            #[cfg(unix)]
+            (json!({"creates": ["src/link.rs"]}), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let spec = root.join(format!("task-{index}.md"));
+            fs::write(&spec, "---\ncreates: [src/new.rs]\n---\n").unwrap();
+            let scope = serde_json::from_value(scope).unwrap();
+            let fixed = FixedCheck {
+                check_id: "unit".into(),
+                failed_attempt: 1,
+                failed_exit_code: Some(1),
+                passed_attempt: 2,
+            };
+            append_scoped_check_fixed_candidate(
+                root,
+                &spec,
+                Path::new("unit.json"),
+                &fixed,
+                Some(&scope),
+            )
+            .unwrap();
+            let body = fs::read_to_string(root.join(".mastermind/tasks/_lessons.md")).unwrap();
+            let parsed = parse(&body, Scope::Project);
+            assert_eq!(parsed.entries.len(), index + 1);
+            let entry = &parsed.entries[index];
+            assert_eq!(entry.triggers, ["check:unit"]);
+            assert_eq!(
+                entry
+                    .anchors
+                    .iter()
+                    .map(|anchor| anchor.render())
+                    .collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{scope:?}"
+            );
+            assert!(!body.contains(".env.example"));
+        }
     }
 
     #[test]

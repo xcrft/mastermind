@@ -1362,6 +1362,16 @@ fn render_change_impact_text(response: ChangeImpactTextView<'_>) -> String {
                     safe_text(&seed.change)
                 ));
             }
+            if let Some(dispatch) = &evidence.dispatch {
+                output.push_str(&format!(
+                    " — {} {} -> {} at {}:{}",
+                    safe_text(&dispatch.binary),
+                    safe_text(&dispatch.command),
+                    safe_text(&dispatch.handler.name),
+                    safe_text(&dispatch.handler.file),
+                    dispatch.handler.line,
+                ));
+            }
             if let Some(component) = &evidence.component {
                 output.push_str(&format!(" — component {}", safe_text(component)));
             }
@@ -1436,6 +1446,11 @@ fn brief_is_partial(packet: &queries::BriefPacket) -> bool {
         || brief_collection_is_partial(&packet.api_crossings, &packet.omitted.api_crossings)
         || brief_collection_is_partial(&packet.tests, &packet.omitted.tests)
         || brief_collection_is_partial(&packet.citations, &packet.omitted.history_citations)
+        || packet
+            .engrams
+            .as_ref()
+            .zip(packet.omitted.engrams.as_ref())
+            .is_some_and(|(engrams, omitted)| brief_collection_is_partial(engrams, omitted))
 }
 
 fn brief_coverage_line<T>(
@@ -1526,6 +1541,18 @@ pub fn render_brief(
         &packet.citations,
         &packet.omitted.history_citations,
     ));
+    if let Some((engrams, omitted)) = packet.engrams.as_ref().zip(packet.omitted.engrams.as_ref()) {
+        output.push_str(&brief_coverage_line("project lessons", engrams, omitted));
+        for item in &engrams.items {
+            output.push_str(&format!(
+                "  {} — {}:{} ({})\n",
+                safe_text(&item.id),
+                safe_text(item.path),
+                item.line,
+                safe_text(item.status),
+            ));
+        }
+    }
     output.push_str("\nEvidence disciplines\n");
     output.push_str(&format!(
         "  classified scope — {} changed paths before brief budget admission\n",
@@ -2170,6 +2197,7 @@ mod map_tests {
             minimum_depth: Some(1),
             confidence: "medium".into(),
             evidence: vec![queries::TestEvidence {
+                dispatch: None,
                 kind: "graph_seed".into(),
                 seed: Some(seed),
                 component: None,
@@ -2337,6 +2365,16 @@ mod map_tests {
                 returned: 0,
             },
             citations: complete_brief_collection(Vec::new()),
+            engrams: Some(queries::BriefCollection {
+                total: Some(2),
+                returned: 1,
+                items: vec![queries::BriefEngram {
+                    id: "lesson-a".into(),
+                    path: mmcg::engram::PROJECT_LESSONS_PATH,
+                    line: 3,
+                    status: "verified",
+                }],
+            }),
             omitted: queries::BriefOmitted {
                 changed_files: queries::BriefOmissionCount {
                     source_limit: 2,
@@ -2349,6 +2387,10 @@ mod map_tests {
                 api_crossings: exact_brief_omission(),
                 tests: exact_brief_omission(),
                 history_citations: exact_brief_omission(),
+                engrams: Some(queries::BriefOmissionCount {
+                    budget: 1,
+                    ..exact_brief_omission()
+                }),
             },
             limits: queries::BriefLimits {
                 changed_files: 100,
@@ -2393,6 +2435,9 @@ mod map_tests {
             "performed: false\n  terms: none\n  empty reason: no_eligible_changed_terms"
         ));
         assert!(text.contains("history_index_incomplete"));
+        assert!(text.contains(
+            "project lessons: 1/2 · source omitted 0 · unsafe omitted 0 · budget omitted 1\n  lesson-a — .mastermind/tasks/_lessons.md:3 (verified)"
+        ));
     }
 
     #[test]

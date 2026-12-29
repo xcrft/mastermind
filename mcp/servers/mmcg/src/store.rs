@@ -827,6 +827,7 @@ pub const DEFAULT_CLI_BUDGET_MS: u64 = 60_000;
 /// reported as truncated ("incomplete and possibly inaccurate") without
 /// computing SCCs at all.
 pub const DEPENDENCY_CYCLE_PAIR_LIMIT: usize = 50_000;
+pub(crate) const HEURISTIC_SYMBOL_LIMIT: usize = 50_000;
 
 const DEPENDENCY_CYCLE_FILE_LIMIT: usize = DEPENDENCY_CYCLE_PAIR_LIMIT + 1;
 const DEPENDENCY_CYCLE_PATH_BYTES: usize = 8 * 1024 * 1024;
@@ -999,6 +1000,25 @@ pub struct SeedImpact {
     pub depth: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ImpactTarget<'a> {
+    pub name: &'a str,
+    pub definition: Option<(&'a str, u32, &'a str)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RustCrateBinding {
+    pub consumer: String,
+    pub name: String,
+    pub root: Option<String>,
+}
+
+pub(crate) struct ImpactHit {
+    pub seed_indices: Rc<[usize]>,
+    pub symbol: Symbol,
+    pub depth: u32,
+}
+
 /// Column list for every SELECT that hydrates a [`Symbol`] via [`Store::row_to_symbol`].
 /// Adding a column? Update both constants AND `row_to_symbol`.
 const SYMBOL_COLS: &str =
@@ -1073,6 +1093,260 @@ const EDGE_NAME_MATCH_SQL: &str = "e.target_kind IS NULL
 
 const EDGE_TYPE_MATCH_SQL: &str = "e.target_kind IS NULL OR target.kind IN
     ('struct', 'enum', 'trait', 'impl', 'type', 'type_alias', 'mod')";
+
+const RUST_IMPACT_BINDINGS_SQL: &str = "
+    rust_local_crates AS MATERIALIZED (
+        SELECT * FROM rust_crates WHERE root IS NOT NULL
+    ),
+    rust_foreign_crates AS MATERIALIZED (
+        SELECT NULL AS consumer, 'std' AS name
+        UNION ALL
+        SELECT consumer, name FROM rust_crates WHERE root IS NULL AND name IS NOT NULL
+    ),
+    rust_items AS NOT MATERIALIZED (
+        SELECT f.id, f.name, f.kind, f.parent_id,
+               substr(f.file_path, 1, instr('/' || f.file_path, '/src/') + 3) AS root,
+               substr(f.file_path, instr('/' || f.file_path, '/src/') + 4) AS relative,
+               (WITH RECURSIVE owners(id, path) AS (
+                   SELECT f.parent_id, ''
+                   UNION ALL
+                   SELECT m.parent_id, m.name || '::' || owners.path
+                   FROM owners JOIN symbols m ON m.id = owners.id
+                   WHERE m.kind = 'mod' LIMIT 32
+               )
+               SELECT owners.path FROM owners JOIN symbols m ON m.id = owners.id
+               WHERE m.kind = 'module') AS modules
+        FROM symbols f INDEXED BY idx_symbols_name
+        WHERE f.language = 'rust' AND f.kind IN ('function', 'impl', 'mod')
+          AND instr('/' || f.file_path, '/src/') > 0
+    ),
+    rust_item_paths AS NOT MATERIALIZED (
+        SELECT id, name, kind, parent_id, modules, root, relative,
+            'crate::' || CASE
+                WHEN relative IN ('lib.rs', 'main.rs') THEN ''
+                WHEN substr(relative, -7) = '/mod.rs' THEN replace(substr(relative, 1, length(relative)-7), '/', '::') || '::'
+                ELSE replace(substr(relative, 1, length(relative)-3), '/', '::') || '::' END
+            || modules || name AS path
+        FROM rust_items
+    ),
+    rust_paths AS NOT MATERIALIZED (
+        SELECT * FROM rust_item_paths WHERE kind = 'function'
+    ),
+    rust_modules AS MATERIALIZED (
+        SELECT id, parent_id, substr(path, 1, length(path)-length(name)-2) AS parent_path,
+               root || replace(substr(path, 8), '::', '/') AS stem
+        FROM rust_item_paths WHERE kind = 'mod' AND modules IS NOT NULL
+    ),
+    rust_parents AS MATERIALIZED (
+        SELECT id, parent_id, parent_path FROM rust_modules
+        UNION ALL
+        SELECT file.id, min(m.parent_id), min(m.parent_path)
+        FROM rust_modules m CROSS JOIN symbols file INDEXED BY idx_symbols_file
+          ON file.file_path IN (m.stem || '.rs', m.stem || '/mod.rs')
+        WHERE file.kind = 'module'
+        GROUP BY file.id HAVING count(*) = 1
+    ),
+    rust_external_paths AS NOT MATERIALIZED (
+        SELECT r.id, r.name, c.consumer, c.name AS crate_name, c.name || substr(r.path, 6) AS path
+        FROM rust_local_crates c CROSS JOIN rust_paths r ON r.root = c.root
+        WHERE r.relative = 'lib.rs' OR (r.relative != 'main.rs' AND EXISTS (
+            SELECT 1 FROM symbols m JOIN symbols parent ON parent.id = m.parent_id
+            WHERE m.file_path = r.root || 'lib.rs' AND m.kind = 'mod' AND parent.kind = 'module'
+              AND (r.relative = m.name || '.rs'
+                   OR substr(r.relative, 1, length(m.name)+1) = m.name || '/')
+        ))
+    ),
+    rust_locals AS NOT MATERIALIZED (
+        SELECT f.id, f.name, f.file_path,
+            CASE WHEN f.kind = 'method' THEN p.parent_id ELSE p.id END AS scope_id,
+            CASE WHEN f.kind = 'method' THEN p.name ELSE f.name END AS binding,
+            CASE WHEN f.kind = 'method' THEN p.name || '::' || f.name ELSE f.name END AS path
+        FROM symbols f INDEXED BY idx_symbols_name
+        JOIN symbols p ON p.id = f.parent_id
+        WHERE f.kind = 'function' OR (f.kind = 'method' AND p.kind = 'impl')
+    ),
+    rust_inherent AS MATERIALIZED (
+        SELECT m.id, m.name, m.parent_id, t.path, t.root
+        FROM symbols m LEFT JOIN rust_item_paths t ON t.id = m.id AND t.name = m.name
+        WHERE m.kind = 'impl' AND m.language = 'rust'
+          AND (substr(m.signature, -length(m.name)-5) = 'impl ' || m.name OR
+               (m.signature GLOB 'impl ' || m.name || '<*>'
+                AND substr(m.signature, length(m.name)+6) NOT GLOB '*[^a-zA-Z0-9_<>,'']*'))
+    ),
+    file_imports AS MATERIALIZED (
+        SELECT file.file_path, i.line, i.to_name, i.to_path
+        FROM edges i INDEXED BY idx_edges_kind JOIN symbols file ON file.id = i.from_id
+        WHERE i.kind = 'imports' AND file.kind = 'module' AND file.language = 'rust'
+    ),
+    rust_imports AS NOT MATERIALIZED (
+        SELECT scope.id AS scope_id, i.to_name AS name, i.to_path AS path
+        FROM symbols scope CROSS JOIN file_imports i ON i.file_path = scope.file_path
+        WHERE i.line BETWEEN scope.line_start AND scope.line_end
+          AND NOT EXISTS (SELECT 1 FROM symbols inner_scope INDEXED BY idx_symbols_parent
+                          WHERE inner_scope.parent_id = scope.id
+                            AND i.line BETWEEN inner_scope.line_start AND inner_scope.line_end)
+    )";
+
+const RUST_IMPACT_VISIBLE_SQL: &str = "
+    target.language IS NOT 'rust' OR s.language IS NOT 'rust'
+    OR s.file_path = target.file_path
+    OR (instr('/' || target.file_path, '/src/') = 0 AND instr('/' || target.file_path, '/tests/') = 0)
+    OR target.file_path GLOB '*/lib.rs' OR target.file_path GLOB '*/main.rs'
+    OR target.file_path GLOB '*/mod.rs'
+    OR substr(s.file_path, 1, length(target.file_path)-2)
+        = substr(target.file_path, 1, length(target.file_path)-3) || '/'
+    OR CASE
+        WHEN target.kind = 'method' AND target.signature GLOB 'fn *' THEN
+            NOT EXISTS (SELECT 1 FROM rust_inherent owner WHERE owner.id = target.parent_id)
+        WHEN target.kind = 'impl' THEN NOT EXISTS (
+            SELECT 1 FROM rust_inherent owner JOIN symbols t INDEXED BY idx_symbols_name
+              ON t.name = owner.name AND t.parent_id = owner.parent_id
+            WHERE owner.id = target.id AND t.kind IN ('struct', 'enum')
+              AND t.signature GLOB t.kind || ' *'
+        )
+        WHEN target.kind = 'function' AND target.signature GLOB 'fn *' THEN 0
+        ELSE 1
+    END";
+
+const RUST_IMPACT_METHOD_SQL: &str = "
+    target.kind NOT IN ('method', 'function') OR target.language IS NOT 'rust'
+    OR CASE
+        WHEN s.language != 'rust' THEN target.decorators IS NOT NULL
+            OR target.signature IS NULL OR instr(target.signature, 'extern') > 0
+        WHEN e.target_kind = 'method' AND target.signature GLOB '*fn *(*)*'
+             AND instr(target.signature, 'self') = 0 THEN
+            NOT EXISTS (SELECT 1 FROM rust_inherent owner WHERE owner.id = target.parent_id)
+        WHEN e.target_kind = 'scoped' AND e.to_type IS NOT NULL AND e.to_type != 'Self'
+             AND e.to_path NOT GLOB 'Self::*' THEN
+            NOT EXISTS (
+                WITH RECURSIVE visible(id, binding) AS (
+                    SELECT CASE WHEN m.kind = 'impl' THEN m.parent_id ELSE m.id END,
+                           substr(e.to_path, 1, instr(e.to_path, '::')-1)
+                    FROM symbols m WHERE m.id = s.parent_id
+                    UNION
+                    SELECT p.parent_id, v.binding
+                    FROM visible v JOIN rust_parents p ON p.id = v.id
+                    WHERE (SELECT count(*) = 1 AND min(i.scope_id) = v.id AND min(i.path) = 'super::*'
+                           FROM rust_imports i WHERE i.scope_id IN (s.id, v.id)
+                             AND i.name IN (v.binding, '*'))
+                      AND NOT EXISTS (SELECT 1 FROM symbols local INDEXED BY idx_symbols_parent
+                                      WHERE local.parent_id = v.id AND local.name = v.binding
+                                        AND local.kind IN ('struct', 'enum', 'trait', 'mod'))
+                )
+                SELECT 1 FROM rust_inherent other
+                JOIN symbols method INDEXED BY idx_symbols_parent ON method.parent_id = other.id
+                WHERE other.name = e.to_type
+                  AND (target.kind = 'function' OR EXISTS (
+                      SELECT 1 FROM rust_inherent owner
+                      WHERE owner.id = target.parent_id AND owner.name != other.name))
+                  AND method.kind = 'method' AND method.name = e.to_name
+                  AND ((e.to_path = other.path || '::' || e.to_name
+                        AND substr(s.file_path, 1, length(other.root)) = other.root)
+                    OR EXISTS (
+                        SELECT 1 FROM visible v LEFT JOIN rust_parents p ON p.id = v.id
+                        WHERE (
+                            SELECT CASE count(*)
+                                WHEN 0 THEN other.parent_id = v.id
+                                    AND e.to_path = other.name || '::' || e.to_name
+                                ELSE min(substr(s.file_path, 1, length(other.root)) = other.root
+                                    AND CASE WHEN i.path GLOB 'super::*' THEN p.parent_path || substr(i.path, 6)
+                                             ELSE i.path END || substr(e.to_path, length(i.name)+1)
+                                        = other.path || '::' || e.to_name)
+                            END
+                            FROM rust_imports i
+                            WHERE i.scope_id IN (s.id, v.id) AND i.name = v.binding
+                        )
+                    ))
+                UNION ALL
+                SELECT 1 FROM rust_inherent owner
+                CROSS JOIN (
+                    SELECT CASE count(*)
+                        WHEN 0 THEN e.to_path
+                        WHEN 1 THEN min(i.path) || '::' || e.to_name
+                    END AS path
+                    FROM visible v JOIN rust_imports i ON i.scope_id IN (s.id, v.id)
+                    WHERE i.name = e.to_type AND e.to_path = e.to_type || '::' || e.to_name
+                ) called
+                JOIN rust_foreign_crates c ON c.name = substr(called.path, 1, instr(called.path, '::')-1)
+                WHERE owner.id = target.parent_id AND owner.name != e.to_type
+                  AND substr(called.path, -length(e.to_type)-length(e.to_name)-4)
+                      = '::' || e.to_type || '::' || e.to_name
+                  AND (c.consumer IS NULL OR (owner.root = c.consumer || 'src/' AND (
+                      substr(s.file_path, 1, length(c.consumer)+6) = c.consumer || 'tests/'
+                      OR (called.path != e.to_path AND substr(s.file_path, 1, length(owner.root)) = owner.root)
+                  )))
+                  AND NOT EXISTS (SELECT 1 FROM symbols m INDEXED BY idx_symbols_name
+                                  WHERE m.file_path = s.file_path AND m.kind = 'mod' AND m.name = c.name)
+                  AND NOT EXISTS (SELECT 1 FROM file_imports i
+                                  WHERE i.file_path = s.file_path AND i.to_name = c.name)
+            )
+        ELSE 1
+    END";
+
+const RUST_IMPACT_TYPE_SQL: &str = "
+    target.kind != 'mod' OR target.language IS NOT 'rust' OR s.language IS NOT 'rust'
+    OR e.to_path NOT GLOB 'crate::*' OR e.to_path IS NULL
+    OR NOT EXISTS (
+        SELECT count(*) FROM rust_paths r WHERE r.name = e.to_name AND r.path = e.to_path
+          AND r.modules != '' AND substr(s.file_path, 1, length(r.root)) = r.root
+        HAVING count(DISTINCT r.parent_id) = 1 AND min(r.parent_id) != target.id
+    )";
+
+const RUST_IMPACT_NAME_SQL: &str = "
+    target.kind != 'function' OR target.language IS NOT 'rust' OR
+    CASE
+        WHEN s.language != 'rust' THEN target.decorators IS NOT NULL
+            OR target.signature IS NULL OR instr(target.signature, 'extern') > 0
+        WHEN e.target_kind = 'scoped' AND e.to_path GLOB 'crate::*' THEN NOT EXISTS (
+            SELECT count(*) FROM rust_paths r WHERE r.name = e.to_name AND r.path = e.to_path
+              AND substr(s.file_path, 1, length(r.root)) = r.root
+            HAVING count(*) = 1 AND min(r.id) != target.id
+        )
+        WHEN e.target_kind IN ('function', 'scoped') THEN
+          (EXISTS (SELECT 1 FROM rust_imports i WHERE i.scope_id = s.id
+                  AND i.name IN (e.to_name, e.to_type))
+          OR (NOT EXISTS (
+            SELECT count(*) FROM rust_locals local
+            JOIN symbols enclosing ON enclosing.id = s.parent_id
+            JOIN symbols scope ON scope.id = CASE WHEN enclosing.kind = 'impl'
+                                              THEN enclosing.parent_id ELSE enclosing.id END
+            WHERE local.name = e.to_name AND local.path = e.to_path
+              AND (local.scope_id IN (s.id, scope.id) OR (
+                local.scope_id = coalesce(scope.parent_id,
+                    (SELECT parent_id FROM rust_parents p WHERE p.id = scope.id))
+                AND (SELECT count(*) = 1 AND min(i.scope_id) = scope.id AND min(i.path) = 'super::*'
+                     FROM rust_imports i WHERE i.scope_id IN (s.id, scope.id)
+                       AND i.name IN (local.binding, '*'))
+              ))
+            HAVING max(local.id = target.id) = 0
+          ) AND NOT EXISTS (
+            SELECT count(*) FROM rust_imports i JOIN rust_paths r ON r.name = e.to_name AND r.path = i.path
+            WHERE e.to_path = e.to_name AND i.scope_id = s.parent_id AND i.name = e.to_name
+              AND substr(s.file_path, 1, length(r.root)) = r.root
+            HAVING count(*) = 1 AND min(r.id) != target.id
+          ))) AND NOT EXISTS (
+            WITH called(path) AS MATERIALIZED (
+                  SELECT CASE count(DISTINCT i.path)
+                      WHEN 0 THEN e.to_path
+                      WHEN 1 THEN min(i.path) || substr(e.to_path, length(i.name)+1)
+                  END
+                  FROM rust_imports i WHERE i.scope_id IN (s.id, s.parent_id)
+                    AND i.name = substr(e.to_path, 1, instr(e.to_path || '::', '::')-1)
+            )
+            SELECT count(*) FROM called CROSS JOIN rust_external_paths r
+            WHERE r.name = e.to_name
+              AND substr(called.path, 1, length(r.crate_name)+2) = r.crate_name || '::'
+              AND r.path = called.path
+              AND substr(s.file_path, 1, length(r.consumer)) = r.consumer
+              AND (substr(s.file_path, length(r.consumer)+1) GLOB 'src/*'
+                   OR substr(s.file_path, length(r.consumer)+1) GLOB 'tests/*')
+              AND NOT EXISTS (SELECT 1 FROM symbols m INDEXED BY idx_symbols_name
+                              WHERE m.file_path = s.file_path AND m.kind = 'mod'
+                                AND m.name = r.crate_name)
+            HAVING count(DISTINCT r.id) = 1 AND min(r.id) != target.id
+          )
+        ELSE 1
+    END";
 
 // Aggregate compatible target classes before expanding individual definitions.
 // A common method name must cost O(call sites + definitions), not their product.
@@ -3176,6 +3450,7 @@ pub struct Store {
     not_a_repository: bool,
     serve_refusal: Option<ServeRefusal>,
     source_read_receipts: crate::source_read::Receipts,
+    pub(crate) rust_cli_cache: crate::queries::RustCliCache,
     /// Files re-indexed by the current request because the index came from an
     /// older extractor contract. The MCP layer reports it with the answer.
     extractor_rebuild: Cell<Option<u32>>,
@@ -5136,11 +5411,16 @@ impl Store {
             not_a_repository: false,
             serve_refusal: None,
             source_read_receipts: crate::source_read::Receipts::default(),
+            rust_cli_cache: Default::default(),
             extractor_rebuild: Cell::new(None),
         };
         let handler = store.work_budget_handler();
         store.conn.progress_handler(1_000, Some(handler))?;
         Ok(store)
+    }
+
+    pub(crate) fn connection_changes(&self) -> u64 {
+        self.conn.total_changes()
     }
 
     pub(crate) fn note_extractor_rebuild(&self, files_indexed: u32) {
@@ -7321,6 +7601,17 @@ impl Store {
         rows.collect()
     }
 
+    pub(crate) fn rust_entrypoints(&self, limit: usize) -> SqlResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT path FROM files
+             WHERE path IN ('src/lib.rs', 'src/main.rs')
+                OR path GLOB '*/src/lib.rs' OR path GLOB '*/src/main.rs'
+             ORDER BY path LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| row.get(0))?;
+        rows.collect()
+    }
+
     pub(crate) fn indexed_paths_bounded(&self, limit: usize) -> SqlResult<(Vec<String>, bool)> {
         let requested = limit.saturating_add(1).min(1_000_001);
         let mut stmt = self
@@ -7785,10 +8076,9 @@ impl Store {
         })
     }
 
-    /// Transitive calls and syntactic references up to `max_depth` for seed names — the
-    /// guarded visited-set walk backing both `mmcg_impact` (single seed) and
-    /// `change_impact` (many seeds). Matches compatible name/type candidates;
-    /// subsequent steps retain the matched symbol's identity. A callback or
+    /// The bounded walk behind `mmcg_impact` and `change_impact` follows calls
+    /// and references up to `max_depth`. The first step matches seed names and types.
+    /// Subsequent steps retain the matched symbol's identity. A callback or
     /// macro reference is potential impact, not a proven runtime invocation.
     /// Bounded on three axes:
     /// seed count (≤ 200), `max_depth` (1..=10 — mirrors the `mmcg_impact`
@@ -7807,7 +8097,32 @@ impl Store {
         row_limit: usize,
         language: Option<&str>,
     ) -> SqlResult<(u32, Vec<SeedImpact>)> {
-        if names.is_empty() || names.len() > 200 {
+        let seeds = names.iter().map(|name| ImpactTarget {
+            name,
+            definition: None,
+        });
+        let (total, rows) = self.impact_from_seeds(seeds, max_depth, row_limit, language, &[])?;
+        Ok((
+            total,
+            rows.into_iter()
+                .map(|hit| SeedImpact {
+                    seed: names[hit.seed_indices[0]].clone(),
+                    symbol: hit.symbol,
+                    depth: hit.depth,
+                })
+                .collect(),
+        ))
+    }
+
+    pub(crate) fn impact_from_seeds<'a>(
+        &self,
+        seeds: impl ExactSizeIterator<Item = ImpactTarget<'a>>,
+        max_depth: u32,
+        row_limit: usize,
+        language: Option<&str>,
+        crates: &[RustCrateBinding],
+    ) -> SqlResult<(u32, Vec<ImpactHit>)> {
+        if !(1..=200).contains(&seeds.len()) {
             return Err(rusqlite::Error::InvalidParameterName(
                 "seed_count".to_string(),
             ));
@@ -7823,80 +8138,132 @@ impl Store {
             ));
         }
 
-        let placeholders = (1..=names.len())
-            .map(|index| format!("(?{index})"))
+        let mut groups = BTreeMap::new();
+        for (index, seed) in seeds.enumerate() {
+            groups.entry(seed).or_insert_with(Vec::new).push(index);
+        }
+        let mut values = Vec::with_capacity(4 * groups.len() + 3);
+        let mut sources: Vec<Rc<[usize]>> = Vec::with_capacity(groups.len());
+        let placeholders = groups
+            .into_iter()
+            .enumerate()
+            .map(|(index, (seed, indices))| {
+                sources.push(indices.into());
+                values.push(SqlValue::Text(seed.name.into()));
+                if let Some((file, line, kind)) = seed.definition {
+                    values.push(SqlValue::Text(file.into()));
+                    values.push(SqlValue::Integer(line.into()));
+                    values.push(SqlValue::Text(kind.into()));
+                    format!("({index}, ?, ?, ?, ?)")
+                } else {
+                    format!("({index}, ?, NULL, NULL, NULL)")
+                }
+            })
             .collect::<Vec<_>>()
             .join(",");
-        let depth_param = names.len() + 1;
-        let limit_param = names.len() + 2;
-        let lang_param = names.len() + 3;
+        let bindings = if crates.is_empty() {
+            "(NULL, NULL, NULL)".to_owned()
+        } else {
+            for binding in crates {
+                values.push(SqlValue::Text(binding.consumer.clone()));
+                values.push(SqlValue::Text(binding.name.clone()));
+                values.push(SqlValue::from(binding.root.clone()));
+            }
+            vec!["(?, ?, ?)"; crates.len()].join(",")
+        };
+        let depth_param = values.len() + 1;
+        let limit_param = values.len() + 2;
+        let lang_param = values.len() + 3;
+        let name_match = format!(
+            "({EDGE_NAME_MATCH_SQL}) AND ({RUST_IMPACT_VISIBLE_SQL})
+             AND ({RUST_IMPACT_METHOD_SQL}) AND ({RUST_IMPACT_NAME_SQL})"
+        );
+        let type_match = format!(
+            "({EDGE_TYPE_MATCH_SQL}) AND ({RUST_IMPACT_VISIBLE_SQL}) AND ({RUST_IMPACT_TYPE_SQL})"
+        );
+        // After the first hop, matching depends only on the target symbol. Share those
+        // links across seeds, then recover each seed's minimum depths without listing paths.
         let sql = format!(
-            "WITH RECURSIVE seed(seed) AS (VALUES {placeholders}),
+            "WITH RECURSIVE seed(idx, name, file, line, kind) AS (VALUES {placeholders}),
+             rust_crates(consumer, name, root) AS (VALUES {bindings}),
              seed_targets AS MATERIALIZED (
-                 SELECT DISTINCT target.name, target.kind
-                 FROM seed JOIN symbols target ON target.name = seed.seed
+                 SELECT seed.idx, target.id
+                 FROM seed JOIN symbols target ON target.name = seed.name
                  WHERE (?{lang_param} IS NULL OR target.language = ?{lang_param})
+                   AND (seed.file IS NULL OR (target.file_path = seed.file
+                        AND target.line_start = seed.line AND target.kind = seed.kind))
              ),
-             walk(seed, sym_id, name, depth, visited) AS (
-                 SELECT seed.seed, s.id, s.name, 1, ',' || s.id || ','
+             {RUST_IMPACT_BINDINGS_SQL},
+             direct(seed, sym_id) AS MATERIALIZED (
+                 SELECT seed.idx, s.id
                  FROM seed
                  JOIN edges e INDEXED BY idx_edges_impact_to_name
-                   ON e.to_name = seed.seed AND e.kind IN ('calls', 'references')
+                   ON e.to_name = seed.name AND e.kind IN ('calls', 'references')
                  JOIN symbols s ON s.id = e.from_id
                  WHERE (?{lang_param} IS NULL OR s.language = ?{lang_param})
                    AND (
-                       NOT EXISTS (SELECT 1 FROM seed_targets WHERE name = seed.seed)
-                       OR EXISTS (SELECT 1 FROM seed_targets target
-                                  WHERE target.name = seed.seed AND ({EDGE_NAME_MATCH_SQL}))
+                       NOT EXISTS (SELECT 1 FROM seed_targets WHERE idx = seed.idx)
+                       OR EXISTS (SELECT 1 FROM seed_targets st JOIN symbols target ON target.id = st.id
+                                  WHERE st.idx = seed.idx AND ({name_match}))
                    )
-               UNION ALL
-                 SELECT seed.seed, s.id, s.name, 1, ',' || s.id || ','
+               UNION
+                 SELECT seed.idx, s.id
                  FROM seed
                  JOIN edges e INDEXED BY idx_edges_impact_to_type
-                   ON e.to_type = seed.seed
+                   ON e.to_type = seed.name
                   AND e.kind IN ('calls', 'references')
                   AND e.to_type IS NOT NULL
                   AND e.to_type <> ''
                  JOIN symbols s ON s.id = e.from_id
                  WHERE (?{lang_param} IS NULL OR s.language = ?{lang_param})
                    AND (
-                       NOT EXISTS (SELECT 1 FROM seed_targets WHERE name = seed.seed)
-                       OR EXISTS (SELECT 1 FROM seed_targets target
-                                  WHERE target.name = seed.seed AND ({EDGE_TYPE_MATCH_SQL}))
+                       NOT EXISTS (SELECT 1 FROM seed_targets WHERE idx = seed.idx)
+                       OR EXISTS (SELECT 1 FROM seed_targets st JOIN symbols target ON target.id = st.id
+                                  WHERE st.idx = seed.idx AND ({type_match}))
                    )
-               UNION ALL
-                 SELECT walk.seed, s.id, s.name, walk.depth + 1,
-                        walk.visited || s.id || ','
-                 FROM walk
+             ),
+             expanded(caller_of, sym_id, depth) AS MATERIALIZED (
+                 SELECT NULL, sym_id, 1 FROM direct
+               UNION
+                 SELECT target.id, s.id, f.depth + 1
+                 FROM expanded f JOIN symbols target ON target.id = f.sym_id
                  JOIN edges e INDEXED BY idx_edges_impact_to_name
-                   ON e.to_name = walk.name AND e.kind IN ('calls', 'references')
-                 JOIN symbols target ON target.id = walk.sym_id
+                   ON e.to_name = target.name AND e.kind IN ('calls', 'references')
                  JOIN symbols s ON s.id = e.from_id
-                 WHERE walk.depth < ?{depth_param}
-                   AND instr(walk.visited, ',' || s.id || ',') = 0
+                 WHERE f.depth < ?{depth_param}
+                   AND (f.depth = 1 OR NOT EXISTS (SELECT 1 FROM direct d WHERE d.sym_id = f.sym_id))
                    AND (?{lang_param} IS NULL OR s.language = ?{lang_param})
-                   AND ({EDGE_NAME_MATCH_SQL})
-               UNION ALL
-                 SELECT walk.seed, s.id, s.name, walk.depth + 1,
-                        walk.visited || s.id || ','
-                 FROM walk
+                   AND ({name_match})
+               UNION
+                 SELECT target.id, s.id, f.depth + 1
+                 FROM expanded f JOIN symbols target ON target.id = f.sym_id
                  JOIN edges e INDEXED BY idx_edges_impact_to_type
-                   ON e.to_type = walk.name
+                   ON e.to_type = target.name
                   AND e.kind IN ('calls', 'references')
                   AND e.to_type IS NOT NULL
                   AND e.to_type <> ''
-                 JOIN symbols target ON target.id = walk.sym_id
                  JOIN symbols s ON s.id = e.from_id
-                 WHERE walk.depth < ?{depth_param}
-                   AND instr(walk.visited, ',' || s.id || ',') = 0
+                 WHERE f.depth < ?{depth_param}
+                   AND (f.depth = 1 OR NOT EXISTS (SELECT 1 FROM direct d WHERE d.sym_id = f.sym_id))
                    AND (?{lang_param} IS NULL OR s.language = ?{lang_param})
-                   AND ({EDGE_TYPE_MATCH_SQL})
-             ), minimum AS (
+                   AND ({type_match})
+             ),
+             links AS MATERIALIZED (
+                 SELECT DISTINCT caller_of, sym_id FROM expanded WHERE caller_of IS NOT NULL
+             ),
+             walk(seed, sym_id, depth) AS (
+                 SELECT seed, sym_id, 1 FROM direct
+               UNION
+                 SELECT walk.seed, links.sym_id, walk.depth + 1
+                 FROM walk JOIN links ON links.caller_of = walk.sym_id
+                 WHERE walk.depth < ?{depth_param}
+             ),
+             minimum AS (
                  SELECT seed, sym_id, MIN(depth) AS depth
                  FROM walk
                  GROUP BY seed, sym_id
              )
-             SELECT minimum.seed, {SYMBOL_COLS_S}, minimum.depth,
+             SELECT {SYMBOL_COLS_S}, minimum.seed, minimum.depth,
                     COUNT(*) OVER() AS total
              FROM minimum
              JOIN symbols s ON s.id = minimum.sym_id
@@ -7904,7 +8271,6 @@ impl Store {
                       s.name, s.kind, s.id
              LIMIT ?{limit_param}"
         );
-        let mut values: Vec<SqlValue> = names.iter().cloned().map(SqlValue::Text).collect();
         values.push(SqlValue::Integer(max_depth as i64));
         values.push(SqlValue::Integer(row_limit as i64));
         values.push(match language {
@@ -7917,19 +8283,9 @@ impl Store {
             let mut statement = self.conn.prepare(&sql)?;
             let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
                 Ok((
-                    SeedImpact {
-                        seed: row.get(0)?,
-                        symbol: Symbol {
-                            id: row.get(1)?,
-                            name: row.get(2)?,
-                            kind: row.get(3)?,
-                            file_path: row.get(4)?,
-                            line_start: row.get(5)?,
-                            line_end: row.get(6)?,
-                            signature: row.get(7)?,
-                            parent_id: row.get(8)?,
-                            decorators: row.get(9)?,
-                        },
+                    ImpactHit {
+                        seed_indices: sources[usize::from(row.get::<_, u16>(9)?)].clone(),
+                        symbol: Self::row_to_symbol(row)?,
                         depth: row.get(10)?,
                     },
                     row.get::<_, i64>(11)?,
@@ -7944,6 +8300,44 @@ impl Store {
             }
             Ok((total.clamp(0, i64::from(u32::MAX)) as u32, impact))
         })
+    }
+
+    pub(crate) fn rust_imported_method_calls(
+        &self,
+        main: &str,
+        library: &str,
+        limit: usize,
+    ) -> SqlResult<Vec<(String, Symbol)>> {
+        let sql = format!(
+            "WITH RECURSIVE {RUST_IMPACT_BINDINGS_SQL},
+             imports AS MATERIALIZED (
+                 SELECT i.name, min(i.path) AS path
+                 FROM symbols file JOIN rust_imports i ON i.scope_id = file.id
+                 WHERE file.file_path = ?1 AND file.kind = 'module'
+                   AND NOT EXISTS (SELECT 1 FROM symbols local WHERE local.parent_id = file.id
+                                   AND local.kind = 'mod' AND local.name = ?2)
+                 GROUP BY i.name HAVING count(DISTINCT i.path) = 1
+             )
+             SELECT {SYMBOL_COLS_S}, e.to_path
+             FROM imports i
+             CROSS JOIN rust_inherent owner ON i.path = ?2 || substr(owner.path, 6)
+             CROSS JOIN symbols s INDEXED BY idx_symbols_parent ON s.parent_id = owner.id
+             CROSS JOIN edges e INDEXED BY idx_edges_calls_to_name ON e.to_name = s.name
+             CROSS JOIN symbols caller ON caller.id = e.from_id
+             WHERE owner.root || 'main.rs' = ?1 AND s.file_path != ?1 AND s.kind = 'method'
+               AND caller.file_path = ?1 AND e.kind = 'calls' AND e.target_kind = 'scoped'
+               AND e.to_path = i.name || '::' || s.name
+               AND EXISTS (SELECT 1 FROM symbols ty INDEXED BY idx_symbols_name
+                           WHERE ty.name = owner.name AND ty.parent_id = owner.parent_id
+                             AND ty.kind IN ('struct', 'enum'))
+             GROUP BY e.to_path HAVING count(DISTINCT s.id) = 1
+             LIMIT ?3"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![main, library, limit as i64], |row| {
+            Ok((row.get(9)?, Self::row_to_symbol(row)?))
+        })?;
+        rows.collect()
     }
 
     pub fn scoped_paths_in_components(
@@ -7989,6 +8383,41 @@ impl Store {
         if components.is_empty() || row_limit == 0 || row_limit > 501 {
             return Ok(Vec::new());
         }
+        let mut rows = Vec::new();
+        self.visit_component_tests(components, row_limit, SYMBOL_COLS_S, |symbol| {
+            rows.push(symbol);
+            true
+        })?;
+        Ok(rows)
+    }
+
+    pub(crate) fn scan_component_tests(
+        &self,
+        components: &[String],
+        mut visit: impl FnMut(Symbol) -> bool,
+    ) -> SqlResult<bool> {
+        if components.is_empty() {
+            return Ok(true);
+        }
+        let mut count = 0;
+        self.visit_component_tests(
+            components,
+            HEURISTIC_SYMBOL_LIMIT + 1,
+            "s.id, s.name, s.kind, s.file_path, s.line_start, s.line_end, NULL, s.parent_id, s.decorators",
+            |symbol| {
+                count += 1;
+                count <= HEURISTIC_SYMBOL_LIMIT && visit(symbol)
+            },
+        )
+    }
+
+    fn visit_component_tests(
+        &self,
+        components: &[String],
+        row_limit: usize,
+        columns: &str,
+        mut visit: impl FnMut(Symbol) -> bool,
+    ) -> SqlResult<bool> {
         let placeholders = (1..=components.len())
             .map(|index| format!("(?{index})"))
             .collect::<Vec<_>>()
@@ -7996,7 +8425,7 @@ impl Store {
         let limit_param = components.len() + 1;
         let sql = format!(
             "WITH component(path) AS (VALUES {placeholders})
-             SELECT DISTINCT {SYMBOL_COLS_S}
+             SELECT {columns}
              FROM symbols s
              WHERE s.kind != 'module'
                AND EXISTS (
@@ -8047,7 +8476,12 @@ impl Store {
         values.push(SqlValue::Integer(row_limit as i64));
         let mut statement = self.conn.prepare(&sql)?;
         let rows = statement.query_map(rusqlite::params_from_iter(values), Self::row_to_symbol)?;
-        rows.collect()
+        for row in rows {
+            if !visit(row?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Incoming-edge count per file: for every defining file, how many
@@ -14412,10 +14846,10 @@ mod tests {
             .insert_edge(converged, None, "direct", "calls", 3)
             .unwrap();
 
-        let rows = store
-            .impact_of_many_bounded(&["beta".to_string(), "alpha".to_string()], 3, 5001, None)
-            .map(|(_, rows)| rows)
-            .unwrap();
+        let names = ["beta".to_string(), "alpha".to_string(), "beta".to_string()];
+        let (total, rows) = store.impact_of_many_bounded(&names, 3, 5001, None).unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(rows.len(), 4);
         assert!(rows
             .iter()
             .any(|row| { row.seed == "alpha" && row.symbol.name == "direct" && row.depth == 1 }));
@@ -14466,6 +14900,48 @@ mod tests {
             .map(|(_, rows)| rows)
             .is_ok());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn impact_of_many_collapses_repeated_edges_and_converging_cycles() {
+        let path = tmp_db("impact_diamond");
+        let store = Store::open(&path).unwrap();
+        for (i, (name, calls)) in [
+            ("left", ["alpha", "shared"]),
+            ("right", ["alpha", "beta"]),
+            ("shared", ["left", "right"]),
+            ("leaf", ["shared", "beta"]),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let line = i as u32 + 1;
+            let id = store
+                .insert_symbol(name, "function", "x.py", line, line, None, None)
+                .unwrap();
+            for call in calls {
+                for site in 1..=16 {
+                    store.insert_edge(id, None, call, "calls", site).unwrap();
+                }
+            }
+        }
+        let _budget = override_impact_precision_budget(WorkBudget {
+            deadline: None,
+            op_ticks: Some(200),
+        });
+        let (total, rows) = store
+            .impact_of_many_bounded(&["alpha".into(), "beta".into()], 5, 5001, None)
+            .unwrap();
+        assert_eq!(total, 8);
+        let depths: BTreeMap<_, _> = rows
+            .iter()
+            .map(|r| ((r.seed.as_str(), r.symbol.name.as_str()), r.depth))
+            .collect();
+        assert_eq!(depths.len(), 8);
+        assert_eq!(depths[&("alpha", "leaf")], 3);
+        assert_eq!(depths[&("beta", "leaf")], 1);
+        assert_eq!(depths[&("beta", "left")], 3);
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

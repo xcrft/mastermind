@@ -2,7 +2,7 @@
 name: mastermind-task-planning
 description: Use when starting or scoping non-trivial repository work. Not for executing an approved spec (use mastermind-task-executor). Picks the lightest workflow for the risk and writes a task contract when one is needed.
 metadata:
-  version: 0.17.12
+  version: 0.17.13
   authors: [mastermind]
   tags: [workflow, planning, delegation, mmcg, audit]
 ---
@@ -49,49 +49,44 @@ the spec. Do not silently choose an answer to an open product question.
 
 Use [[mastermind-codegraph-research]] for structural claims:
 
-1. At entry, call `mmcg_brief` once with `role: planner`, the intended baseline,
-   and `budget_tokens: 2000`. Use its aggregate `disciplines` to name the required frontend, QA, or migration
-   evidence in the contract. The classifier proposes scope, not behavior;
-   its omission counts and scope boundary decide whether narrower follow-up is
-   needed.
-2. `mmcg_search` for every existing symbol named by the contract but omitted
-   from the brief.
-3. `mmcg_callers` / `mmcg_impact` for omitted symbols or a specific unresolved
-   relationship.
-4. `mmcg_change_impact` and [[mastermind-test-impact]] only when the brief's
-   projection is omitted or insufficient for a concrete contract claim.
-5. `mmcg_history` when prior decisions, failed approaches, audits, or lessons can
-   affect the design. Use `mmcg_tasks` only when the task-spec-only view is useful.
+1. Call `mmcg_brief` once with `role: planner`, baseline and `budget_tokens: 2000`.
+   Route frontend, QA and migration by `disciplines` (paths only). Check scope
+   and omissions. Narrow the lookup for `work_limit`.
+2. Resolve a relevant lesson with `mmcg_engrams`, `scope: project` and the
+   changed path or symbol. Check ID, matching hash and code. For a missing ID,
+   unverified hash or `needs_reverify`, pass only the ID and gap. Otherwise
+   cite the match and supporting evidence.
+3. Use `mmcg_search` for missing contract symbols (batch up to eight `names`
+   when supported), `mmcg_callers` / `mmcg_impact` for unclear relationships.
+4. Use `mmcg_change_impact` and [[mastermind-test-impact]] for remaining gaps.
+5. Check decisions, failures, audits and lessons via `mmcg_history`, specs via
+   `mmcg_tasks`. Read sources and superseding records. Approval grants authority
+   without proving correctness.
 
-History retrieval is not current proof; read sources and active/superseding
-records. User approval records authority, not technical truth.
+Keep the syntactic graph's collision, precision, freshness and truncation
+caveats. Work inline for one or two lookups. Use [[mastermind-agent-handoff]]
+before every agent (researcher for bounded facts, investigator for diagnosis).
 
-The graph is syntactic evidence. Preserve collision, precision, stale-index and
-truncation notes. Work inline for one or two lookups. Use
-[[mastermind-agent-handoff]] before every new agent: researcher for bounded facts,
-investigator for unknown-cause bugs.
+Respect a delivery opt-out, denied access, changed sources or insufficient
+evidence. Proceed without personal advice in those cases. Never substitute
+`style.md` or unreviewed notes.
 
-Reuse a hook profile only for matching planner paths and mode. Otherwise call
-`mmcg_profile` with those paths, `role: planner` and the selected `workflow`.
-Use only returned reviewed preferences and
-observed habits that apply; the task, repository code, tooling and approved
-contract take precedence. Preserve claim IDs, review
-revisions, store/view revisions, source verification and omissions in the
-handoff. Missing or denied access means no personal context; do not substitute
-`style.md`, a local snapshot whose source checks may be older, or unreviewed notes.
-Git code-shape observations are diagnostic evidence, and Range records exposure.
-Neither establishes a personal habit. Commit voice is fallback-only when
-repository policy is silent.
+Reuse a verified planner profile for matching paths and mode. For missing or
+mismatched hooks, or `ok` packets with `context_budget` or budget cuts to
+`feedback` or `habits`, call `mmcg_profile` once with those paths,
+`role: planner` and `workflow` at the project budget. Replace the old slice.
+Use only applicable reviewed preferences and observed habits. Task,
+contract, code and tools take precedence. Keep claim IDs, review and store/view
+revisions, source verification and omissions. Git code shape and Range alone
+cannot establish habits. Use commit voice only when repository policy is silent.
 
-Compose four separate components: the code brief, relevant
-`mmcg_project_profile` and `mmcg_docs` results (task query, `top: 2`), and
-`mmcg_profile` (the project's budget). Keep each component's freshness,
-revisions, citations and caveats. Before handoff, cap the serialized JSON,
-including role/mode/paths and metadata, at an estimated 32,000 UTF-8
-bytes. If oversized, narrow queries, lower `top` or
-reduce brief/profile budgets and retrieve again. Omit a whole optional component only with its tool, verification status
-and reason; never cut a claim's exceptions, citations or JSON. Resolve missing
-task-critical evidence explicitly. Each receiving role retrieves its own slice.
+Keep the brief, `mmcg_project_profile`, `mmcg_docs` (task query, `top: 2`)
+and `mmcg_profile` separate with freshness, revisions, citations and caveats.
+Cap handoff JSON including role/mode/paths and metadata at 32,000 UTF-8 bytes.
+If oversized, narrow queries or reduce `top` and budgets, then fetch again.
+Omit optional components whole with tool, verification status and reason.
+Preserve exceptions, citations and valid JSON. Resolve critical gaps explicitly.
+Each receiving role retrieves its own slice.
 
 ## Design review
 
@@ -269,13 +264,11 @@ inputs, rerun the declared checks, audit, and prepare a fresh review.
 
 ### Step 9d — Report
 
-Tell the user: outcome, material changes, verification run, audit
-verdict, any unresolved limitation, and every lesson auto-accepted (id and
-lesson). Update `CONTEXT.md` only for durable
-project knowledge; never add a ceremonial “nothing changed” entry.
-
-Record durable decisions with provenance, evidence, status (`active` or
-`superseded`), `supersedes` links, rejected alternatives and lessons after review.
+Report the outcome, changes, checks, audit verdict, limitations and every
+auto-accepted lesson (ID and text). Update `CONTEXT.md` only for durable
+project knowledge. Record reviewed decisions with provenance, evidence,
+status (`active` or `superseded`),
+`supersedes` links, rejected alternatives and lessons.
 
 Typed decisions govern structured tasks; `history-review.md` is informational.
 With native review authorized, `mastermind run-task <spec> --auto-review` reviews
@@ -288,17 +281,19 @@ For legacy tasks, resolve `<task>/history-review.md` before completion:
 - replace the generated reason with the reviewed one and keep evidence paths;
 - retain the **Audit snapshot** binding to iteration, spec/report, implementation
   and audit outputs. Changed/missing evidence requires re-audit, which archives
-  the prior review. Never reuse an old marker to close new work;
-- if an audit created a `candidate` in `_lessons.md`, write its lesson with
-  `engram lesson <id> <text>` and set it to `resolved` or `superseded`, or
-  promote it: pass `engram review-packet <id>` output to
-  `mastermind-lesson-reviewer`, then run `engram accept <id> --auto --verdict
-  <its reply>`. Never set `active` by hand. Finding counts are not a
-  lesson.
+  the prior review. Never reuse an old marker to close new work.
 
-Repeating a mechanical event may refresh its occurrences, observation and latest
-event evidence. Preserve reviewer-written provenance, evidence, supersedes
-links, provisional lessons and notes; they are not controller-owned counters.
+Inspect the diff and evidence for a new `_lessons.md` candidate. Resolve or
+supersede inapplicable entries. For automatic review, write the supported rule with
+`engram lesson <id> <text>` and use `engram anchor <id> <path#fragment>` on
+inspected lines or a symbol. A suggested path supplies no hash. Send the
+output of `engram review-packet <id>` to `mastermind-lesson-reviewer` only if
+`gate_failures` is empty. Save its reply and run
+`engram accept <id> --auto --verdict <file>`.
+Never set `active` by hand.
+
+Repeats may refresh occurrences, observation and latest event evidence.
+Preserve review notes, provenance, evidence, supersedes links and draft lessons.
 
 Re-run `mastermind run-task <task>/spec.md` to record completion after standalone
 review. Structured pending reviews bind the exact presence and bytes of CONTEXT

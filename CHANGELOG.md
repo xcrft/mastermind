@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-12-29
+
+### Added
+
+- `mmcg_test_impact` now returns up to 500 tests per page. Pass `next_cursor` back as `cursor` to get the rest. For Rust integration tests that launch a CLI, the result can show the binary, command and handler that connect the test to a change.
+- A planner brief can link to accepted project lessons when their anchors match the changed code. Use `mmcg_engrams` to read the lesson. When a failed check passes after an edit, the candidate lesson can name the file if the task declares exactly one eligible path.
+
 ### Changed
 
 - Updated the C# and PHP grammars and other Rust dependencies. Run `mastermind index .` to rebuild an existing index with `mmcg-extractors-v14`.
@@ -14,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rust test selection uses Cargo dependencies, imports, method owners and call arguments to distinguish functions with the same name.
+- When a brief needs to fit a smaller budget, it trims the longer list of changed files or symbols first. `run-task --exec` keeps references to lessons that need rechecking and leaves out their text.
+- On Windows, writing a review package or runtime cache now preserves an existing destination directory even when it is empty.
 - Rust import queries keep the full path of wildcard imports and resolve grouped `self` imports to the enclosing module.
 - `query dependency-cycles` rejects `--min-size` below 2. `query centrality` rejects `--top 0`.
 - PHP imports separated by commas now produce individual edges. Grouped function and constant imports retain their paths and aliases.
@@ -1641,7 +1651,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give each Mastermind native hook an event-specific label in the client review
   screen. Re-running hook setup updates previous labels without duplicate hooks.
 
-[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.3.2...HEAD
+[Unreleased]: https://github.com/xcrft/mastermind/compare/npm-v5.4.0...HEAD
+[5.4.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.4.0
 [5.3.2]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.3.2
 [5.3.1]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.3.1
 [5.3.0]: https://github.com/xcrft/mastermind/releases/tag/npm-v5.3.0

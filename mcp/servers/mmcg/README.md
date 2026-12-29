@@ -2,7 +2,7 @@
 name: mmcg
 description: Index a local repository and query its symbols, calls, imports and documentation from the command line or an MCP client.
 metadata:
-  version: 5.3.2
+  version: 5.4.0
   authors:
     - mastermind
   tags:

@@ -1,6 +1,6 @@
 {
   "name": "@xcraftmind/mastermind",
-  "version": "5.3.2",
+  "version": "5.4.0",
   "description": "Index code and documentation locally, trace callers and review changes with Claude Code, Codex or another MCP client.",
   "license": "MIT",
   "author": "xcraftmind",
@@ -43,13 +43,13 @@
     "mastermind"
   ],
   "optionalDependencies": {
-    "@xcraftmind/mmcg-darwin-arm64": "5.3.2",
-    "@xcraftmind/mmcg-darwin-x64": "5.3.2",
-    "@xcraftmind/mmcg-linux-x64-gnu": "5.3.2",
-    "@xcraftmind/mmcg-linux-arm64-gnu": "5.3.2",
-    "@xcraftmind/mmcg-linux-x64-musl": "5.3.2",
-    "@xcraftmind/mmcg-linux-arm64-musl": "5.3.2",
-    "@xcraftmind/mmcg-win32-x64-msvc": "5.3.2",
-    "@xcraftmind/mmcg-win32-arm64-msvc": "5.3.2"
+    "@xcraftmind/mmcg-darwin-arm64": "5.4.0",
+    "@xcraftmind/mmcg-darwin-x64": "5.4.0",
+    "@xcraftmind/mmcg-linux-x64-gnu": "5.4.0",
+    "@xcraftmind/mmcg-linux-arm64-gnu": "5.4.0",
+    "@xcraftmind/mmcg-linux-x64-musl": "5.4.0",
+    "@xcraftmind/mmcg-linux-arm64-musl": "5.4.0",
+    "@xcraftmind/mmcg-win32-x64-msvc": "5.4.0",
+    "@xcraftmind/mmcg-win32-arm64-msvc": "5.4.0"
   }
 }

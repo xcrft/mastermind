@@ -1836,39 +1836,6 @@ fn foreground_worker_observes_new_and_revised_episodes_without_repeating_complet
 }
 
 #[test]
-fn foreground_worker_cancellation_during_fingerprinting_never_starts_the_provider() {
-    let f = Fixture::new();
-    f.capture("fingerprint-session", "fingerprint-turn");
-    let processor = f._temp.path().join("large-processor");
-    let marker = f._temp.path().join("provider-started");
-    fs::write(
-        &processor,
-        format!("#!/bin/sh\nprintf x > '{}'\nexit 1\n#", marker.display()),
-    )
-    .unwrap();
-    let file = fs::OpenOptions::new().write(true).open(&processor).unwrap();
-    // A sparse executable keeps hashing in flight long enough to interrupt it.
-    file.set_len(128 * 1024 * 1024).unwrap();
-    file.set_times(fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH))
-        .unwrap();
-    drop(file);
-    fs::set_permissions(&processor, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut worker = ForegroundWorker::start(&f, &processor);
-    wait_until("processor fingerprint read", || {
-        fs::metadata(&processor).unwrap().accessed().unwrap() > std::time::UNIX_EPOCH
-    });
-    worker.stop(libc::SIGINT);
-    assert!(!marker.exists(), "provider started after cancellation");
-    let db = rusqlite::Connection::open(f.home.join(".mastermind/persona-events.db")).unwrap();
-    assert_eq!(
-        db.query_row::<i64, _, _>("SELECT COUNT(*) FROM hook_analysis", [], |r| r.get(0))
-            .unwrap(),
-        0,
-        "cancellation before analysis must not claim an episode"
-    );
-}
-
-#[test]
 fn foreground_worker_cancellation_terminates_provider_and_releases_its_lease() {
     let f = Fixture::new();
     f.capture("cancel-session", "cancel-turn");

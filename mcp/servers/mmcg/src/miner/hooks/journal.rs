@@ -2168,14 +2168,95 @@ mod tests {
     }
 
     fn deliver(db: &mut Journal, root: &Path, event: Value) -> Value {
+        deliver_for_project(db, root, "project", event)
+    }
+
+    fn deliver_for_project(db: &mut Journal, root: &Path, project: &str, event: Value) -> Value {
         let grant = db.begin_capture("codex", root).unwrap().unwrap();
         db.receive(
             &grant,
             super::super::normalize(&event).unwrap(),
-            "project",
+            project,
             "repository",
         )
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_worker_cancellation_during_fingerprinting_never_starts_the_provider() {
+        use bounded_fs::AFTER_FIRST_COPY_CHUNK;
+
+        const CHILD: &str = "MMCG_FINGERPRINT_TEST_ROOT";
+        let Some(root) = std::env::var_os(CHILD) else {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let root = home.join("project");
+            std::fs::create_dir(&root).unwrap();
+            crate::test_executable::write_executable(
+                root.join("processor"),
+                format!(
+                    "#!/bin/sh\nprintf x > \"$0.started\"\nexit 1\n#{}",
+                    "x".repeat(128 * 1024)
+                ),
+            );
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "miner::hooks::journal::tests::foreground_worker_cancellation_during_fingerprinting_never_starts_the_provider",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &home)
+                .env(CHILD, &root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                !root.join("processor.started").try_exists().unwrap(),
+                "provider started after cancellation"
+            );
+            let db =
+                Journal::open_target(&home.join(".mastermind/persona-events.db"), false).unwrap();
+            assert_eq!(
+                db.conn
+                    .query_row::<i64, _, _>("SELECT COUNT(*) FROM hook_analysis", [], |r| r.get(0))
+                    .unwrap(),
+                0,
+                "cancellation before analysis must not claim an episode"
+            );
+            return;
+        };
+
+        // SAFETY: only this test runs in the child. Bound its lifetime if follow never stops.
+        unsafe { libc::alarm(10) };
+        let root = Path::new(&root);
+        let project = super::super::profile::persona_project_id(root).unwrap();
+        let mut db = Journal::open(true).unwrap();
+        db.configure("codex", root, true, None, false).unwrap();
+        for event in [
+            json!({"session_id":"s","hook_event_name":"SessionStart","source":"startup"}),
+            json!({"session_id":"s","turn_id":"t","hook_event_name":"UserPromptSubmit","prompt":"Check the callers."}),
+            json!({"session_id":"s","turn_id":"t","hook_event_name":"Stop","last_assistant_message":"Checked."}),
+        ] {
+            deliver_for_project(&mut db, root, &project, event);
+        }
+        drop(db);
+
+        AFTER_FIRST_COPY_CHUNK.set(Some(|path| {
+            if path.ends_with("processor") {
+                AFTER_FIRST_COPY_CHUNK.set(None);
+                // SAFETY: raise targets the current thread with the worker's handler installed.
+                assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+                assert!(super::super::worker::interrupted());
+            }
+        }));
+        super::super::follow(root, Some(&root.join("processor")), None, &[], 10, 1).unwrap();
+        assert!(
+            AFTER_FIRST_COPY_CHUNK.get().is_none(),
+            "fingerprint was never interrupted"
+        );
     }
 
     #[test]

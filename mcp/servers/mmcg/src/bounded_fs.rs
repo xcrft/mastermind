@@ -17,6 +17,12 @@ use std::time::{Instant, SystemTime};
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 static NEXT_ATOMIC_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(crate) static AFTER_FIRST_COPY_CHUNK: std::cell::Cell<Option<fn(&Path)>> =
+        const { std::cell::Cell::new(None) };
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ReadControl<'a> {
     pub deadline: Option<Instant>,
@@ -2051,6 +2057,12 @@ pub(crate) fn copy_regular_file_with_capability(
             .write_all(&buffer[..count])
             .map_err(BoundedReadError::Io)?;
         copied += count as u64;
+        #[cfg(all(test, unix))]
+        if copied == count as u64 && copied < metadata.len() {
+            if let Some(notify) = AFTER_FIRST_COPY_CHUNK.get() {
+                notify(path);
+            }
+        }
     }
     control.check()?;
     if file.read(&mut buffer[..1]).map_err(BoundedReadError::Io)? != 0 {

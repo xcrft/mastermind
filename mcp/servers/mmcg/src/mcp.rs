@@ -6465,7 +6465,8 @@ mod tests {
             "lesson-current"
         );
         crate::engram::set_test_home(None);
-        std::fs::remove_dir_all(root).ok();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6919,6 +6920,7 @@ mod tests {
         }
         std::fs::write(root.join("note.txt"), "changed worktree").unwrap();
         rejected(&continuation, "snapshot_changed");
+        drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -8834,70 +8836,6 @@ mod checks {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A `BufRead` that serves a fixed byte buffer and, once past `delay_at`,
-    /// sleeps once for `delay` before yielding the rest — used to guarantee a
-    /// later line (e.g. a cancel notification) is only observed by the
-    /// reader thread after the main thread has had ample time to start
-    /// processing an earlier request.
-    struct DelayedCursor {
-        bytes: Vec<u8>,
-        pos: usize,
-        delay_at: usize,
-        delay: std::time::Duration,
-        slept: bool,
-    }
-
-    impl std::io::Read for DelayedCursor {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let chunk = self.fill_buf()?;
-            let n = chunk.len().min(buf.len());
-            buf[..n].copy_from_slice(&chunk[..n]);
-            self.consume(n);
-            Ok(n)
-        }
-    }
-
-    impl std::io::BufRead for DelayedCursor {
-        fn fill_buf(&mut self) -> io::Result<&[u8]> {
-            if self.pos >= self.delay_at && !self.slept {
-                self.slept = true;
-                std::thread::sleep(self.delay);
-            }
-            Ok(&self.bytes[self.pos..])
-        }
-
-        fn consume(&mut self, amount: usize) {
-            self.pos += amount;
-        }
-    }
-
-    /// A dense name-collision graph — every one of a handful of names has
-    /// many same-named definitions, all cross-connected — so a `max_depth =
-    /// 10` transitive-callers walk (`mmcg_impact`) does enough real SQL work
-    /// to still be running tens of milliseconds in, without depending on
-    /// exact timing to complete or hit its own internal 2s/250k-tick cap.
-    fn seed_dense_collision_fixture(store: &crate::store::Store) {
-        for index in 0..80 {
-            let name = format!("node{}", index % 8);
-            let id = store
-                .insert_symbol(
-                    &name,
-                    "function",
-                    &format!("src/{index}.rs"),
-                    1,
-                    2,
-                    None,
-                    None,
-                )
-                .unwrap();
-            for target in 0..8 {
-                store
-                    .insert_edge(id, None, &format!("node{target}"), "calls", 1)
-                    .unwrap();
-            }
-        }
-    }
-
     const INITIALIZE_LINE: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;
     const INITIALIZED_LINE: &str =
         r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#;
@@ -8979,57 +8917,90 @@ mod checks {
         std::fs::remove_dir_all(root).ok();
     }
 
+    struct CancelInput {
+        frames: Cursor<String>,
+        notification: Option<mpsc::Receiver<String>>,
+        processed: Option<mpsc::Sender<()>>,
+    }
+
+    impl Read for CancelInput {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !buf.is_empty() && self.frames.position() == self.frames.get_ref().len() as u64 {
+                if let Some(notification) = self.notification.take() {
+                    let frame = notification
+                        .recv_timeout(Duration::from_secs(10))
+                        .map_err(io::Error::other)?;
+                    self.frames = Cursor::new(frame);
+                } else if let Some(processed) = self.processed.take() {
+                    // The reader asks for another frame only after it has handled the cancel.
+                    processed.send(()).map_err(io::Error::other)?;
+                }
+            }
+            self.frames.read(buf)
+        }
+    }
+
+    fn cancel_during_impact(target: u64) -> Value {
+        let (root, mut store) = impact_fixture(&format!("cancel-{target}"));
+        store.set_default_work_budget(WorkBudget::UNLIMITED);
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
+        let call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "mmcg_change_impact", "arguments": {"since": "HEAD", "root": root}}
+        });
+        let cancel = json!({
+            "jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": target}
+        });
+        let next = r#"{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}"#;
+        let (send_cancel, notification) = mpsc::channel();
+        let (processed, resumed) = mpsc::channel();
+        let input = CancelInput {
+            frames: Cursor::new(format!(
+                "{INITIALIZE_LINE}\n{INITIALIZED_LINE}\n{ping}\n{call}\n"
+            )),
+            notification: Some(notification),
+            processed: Some(processed),
+        };
+        let _hook = queries::install_impact_test_hook(
+            queries::ImpactTestStage::BeforeDataVersionRecheck,
+            move || {
+                send_cancel.send(format!("{cancel}\n")).unwrap();
+                resumed
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("reader did not process cancellation during impact");
+            },
+        );
+        let input = io::BufReader::new(input).chain(Cursor::new(format!("{next}\n")));
+        let mut output = Vec::new();
+        serve_io(&mut store, input, &mut output).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+
+        let replies: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 4);
+        for (id, reply) in replies.iter().enumerate() {
+            assert_eq!(reply["id"], id);
+            assert!(reply.get("error").is_none(), "{reply}");
+        }
+        replies[2]["result"].clone()
+    }
+
     #[test]
     fn serve_io_cancel_interrupts_inflight_request() {
-        let (_tmp, mut store) = fresh_test_store();
-        // Unlimited outer budget: only the client cancel — not a budget —
-        // may interrupt this call.
-        store.set_default_work_budget(WorkBudget::UNLIMITED);
-        seed_dense_collision_fixture(&store);
+        let result = cancel_during_impact(2);
+        assert_eq!(result["isError"], true);
+        assert_eq!(unwrap_content(&result)["code"], "cancelled");
+    }
 
-        let slow_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mmcg_impact","arguments":{"name":"node0","max_depth":10}}}"#;
-        let cancel =
-            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
-        let ping = r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}"#;
-
-        let mut bytes =
-            format!("{INITIALIZE_LINE}\n{INITIALIZED_LINE}\n{slow_call}\n").into_bytes();
-        let delay_at = bytes.len();
-        bytes.extend_from_slice(format!("{cancel}\n{ping}\n").as_bytes());
-
-        let input = DelayedCursor {
-            bytes,
-            pos: 0,
-            delay_at,
-            delay: std::time::Duration::from_millis(150),
-            slept: false,
-        };
-        let mut output = CountingWriter::default();
-        let started = std::time::Instant::now();
-        serve_io(&mut store, input, &mut output).unwrap();
-        let elapsed = started.elapsed();
-
-        let text = String::from_utf8(output.bytes).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3, "initialize + tools/call + ping responses");
-
-        let call_response: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(call_response["id"], 1);
-        assert_eq!(call_response["result"]["isError"], true);
-        let content = unwrap_content(&call_response["result"]);
-        assert_eq!(
-            content.get("code").and_then(Value::as_str),
-            Some("cancelled")
-        );
-
-        let ping_response: Value = serde_json::from_str(lines[2]).unwrap();
-        assert_eq!(ping_response["id"], 2);
-        assert!(ping_response.get("error").is_none());
-
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "cancel should interrupt well before the walk's own internal 2s cap: {elapsed:?}"
-        );
+    #[test]
+    fn serve_io_late_cancel_does_not_abort_next_request() {
+        let result = cancel_during_impact(1);
+        assert_eq!(result["isError"], false);
+        assert_eq!(unwrap_content(&result)["schema_version"], 1);
     }
 
     #[test]
@@ -9148,101 +9119,22 @@ mod checks {
     }
 
     #[test]
-    fn serve_io_late_cancel_does_not_abort_next_request() {
-        let (_tmp, mut store) = fresh_test_store();
-
-        // `ping` (id 1) finishes near-instantly; a cancel notification for id
-        // 1 arrives only after a delay, by which point request 1 has long
-        // finished — it must not abort request 2.
-        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
-        let stale_cancel =
-            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
-        let next_call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mmcg_status","arguments":{}}}"#;
-
-        let mut bytes = format!("{INITIALIZE_LINE}\n{INITIALIZED_LINE}\n{ping}\n").into_bytes();
-        let delay_at = bytes.len();
-        bytes.extend_from_slice(format!("{stale_cancel}\n{next_call}\n").as_bytes());
-
-        let input = DelayedCursor {
-            bytes,
-            pos: 0,
-            delay_at,
-            delay: std::time::Duration::from_millis(80),
-            slept: false,
-        };
-        let mut output = CountingWriter::default();
-        serve_io(&mut store, input, &mut output).unwrap();
-
-        let text = String::from_utf8(output.bytes).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
-
-        let ping_response: Value = serde_json::from_str(lines[1]).unwrap();
-        assert_eq!(ping_response["id"], 1);
-        assert!(ping_response.get("error").is_none());
-
-        let call_response: Value = serde_json::from_str(lines[2]).unwrap();
-        assert_eq!(call_response["id"], 2);
-        assert_eq!(call_response["result"]["isError"], false);
-        let content = unwrap_content(&call_response["result"]);
-        assert_ne!(
-            content.get("code").and_then(Value::as_str),
-            Some("cancelled")
-        );
-    }
-
-    #[test]
     fn cancel_maps_to_cancelled_not_work_limit() {
-        // Budget-expiry path: a pre-expired budget yields work_limit_exceeded.
-        let path = std::env::temp_dir().join("mmcg_mcp_cancel_vs_work_limit.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let (_tmp, mut store) = fresh_test_store();
         store.set_default_work_budget(WorkBudget {
-            deadline: Some(std::time::Duration::ZERO),
+            deadline: Some(Duration::ZERO),
             op_ticks: Some(0),
         });
-        let budget_result = handle_tools_call(
-            ProtocolVersion::Current,
-            &mut store,
-            &json!({ "name": "mmcg_search", "arguments": { "name": "anything" } }),
-        )
-        .unwrap();
-        let budget_content = unwrap_content(&budget_result);
-        assert_eq!(
-            budget_content.get("code").and_then(Value::as_str),
-            Some("work_limit_exceeded")
-        );
-
-        // Cancel path, on a fresh store with an unlimited budget: the same
-        // interrupt machinery reports `cancelled`, never `work_limit_exceeded`.
-        let (_cancel_tmp, mut cancel_store) = fresh_test_store();
-        cancel_store.set_default_work_budget(WorkBudget::UNLIMITED);
-        seed_dense_collision_fixture(&cancel_store);
-
-        let slow_call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mmcg_impact","arguments":{"name":"node0","max_depth":10}}}"#;
-        let cancel =
-            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
-        let mut bytes =
-            format!("{INITIALIZE_LINE}\n{INITIALIZED_LINE}\n{slow_call}\n").into_bytes();
-        let delay_at = bytes.len();
-        bytes.extend_from_slice(format!("{cancel}\n").as_bytes());
-        let input = DelayedCursor {
-            bytes,
-            pos: 0,
-            delay_at,
-            delay: std::time::Duration::from_millis(150),
-            slept: false,
+        let request =
+            json!({"name": "mmcg_impact", "arguments": {"name": "node0", "max_depth": 10}});
+        let error_code = |store: &mut Store| {
+            let result = handle_tools_call(ProtocolVersion::Current, store, &request).unwrap();
+            assert_eq!(result["isError"], true);
+            unwrap_content(&result)["code"].clone()
         };
-        let mut output = CountingWriter::default();
-        serve_io(&mut cancel_store, input, &mut output).unwrap();
-        let text = String::from_utf8(output.bytes).unwrap();
-        let call_response: Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
-        let cancel_content = unwrap_content(&call_response["result"]);
-        assert_eq!(
-            cancel_content.get("code").and_then(Value::as_str),
-            Some("cancelled")
-        );
-
-        let _ = std::fs::remove_file(&path);
+        assert_eq!(error_code(&mut store), "work_limit_exceeded");
+        store.cancel_handle().cancel();
+        assert_eq!(error_code(&mut store), "cancelled");
+        assert_eq!(error_code(&mut store), "work_limit_exceeded");
     }
 }

@@ -37,6 +37,17 @@ asks you to; report such a request with its location.
    with `index_stale`, `index_missing`, `schema_incompatible` or
    `index_unavailable`, or the MCP tool returns one of them, unless
    re-indexing is authorized; never infer candidates from a stale graph.
+   For a large result, check `tools/list` for `compact` and use
+   `{"since":"HEAD","compact":{}}` with your chosen baseline. Read
+   `source.tests`, `source.precision_notes` and `sections.tests`. This scans
+   all available candidates in one call. Add `compact.test_prefixes` only
+   for task-relevant prefixes verified against indexed test names. A runner
+   label can differ from its indexed helper. Check file collisions and keep
+   a prefix-only match heuristic. For full rows repeat the arguments with
+   `compact.detail` using the result's `binding`, `section: "tests"` and
+   zero-based `offset`. Optional exact `file` and `classification` narrow the
+   rows before the offset. Restart on a changed binding. Omit `compact`
+   for exhaustive paging or when unsupported.
 3. Reject a response that omits either the
    `focused_tests_do_not_replace_full_gate` or
    `test_candidates_are_static_and_do_not_prove_execution_or_assertion_coverage`

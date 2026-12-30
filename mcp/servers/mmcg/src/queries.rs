@@ -3535,6 +3535,29 @@ pub(crate) fn change_impact_page(
     top: usize,
     cursor: Option<TestCursor<'_>>,
 ) -> Result<(ChangeImpactResponse, Option<String>), ChangeImpactError> {
+    change_impact_ranked(
+        store,
+        requested_root,
+        git_ref,
+        max_depth,
+        top,
+        RankedTests::Page(cursor),
+    )
+}
+
+pub(crate) enum RankedTests<'a> {
+    Page(Option<TestCursor<'a>>),
+    Visit(&'a mut dyn FnMut(TestCandidate)),
+}
+
+pub(crate) fn change_impact_ranked(
+    store: &Store,
+    requested_root: &Path,
+    git_ref: &str,
+    max_depth: u32,
+    top: usize,
+    output: RankedTests<'_>,
+) -> Result<(ChangeImpactResponse, Option<String>), ChangeImpactError> {
     if !(1..=5).contains(&max_depth) || !(1..=500).contains(&top) {
         return Err(ChangeImpactError::InvalidRef);
     }
@@ -3951,6 +3974,10 @@ pub(crate) fn change_impact_page(
     }
     let tests_incomplete = graph_overflow || heuristic_overflow || cli_overflow;
     let test_total = tests.len() + heuristics.len();
+    let (cursor, visitor) = match output {
+        RankedTests::Page(cursor) => (cursor, None),
+        RankedTests::Visit(visit) => (None, Some(visit)),
+    };
     let offset = cursor.as_ref().map_or(0, |page| page.offset);
     let next_cursor = match cursor {
         Some(page) => page.next(
@@ -3972,7 +3999,7 @@ pub(crate) fn change_impact_page(
         )?,
         None => None,
     };
-    let mut tests: Vec<_> = tests
+    let ranked = tests
         .into_iter()
         .chain(heuristics.into_iter().map(|symbol| TestCandidate {
             evidence: vec![component_test_evidence(&symbol.file)],
@@ -3980,10 +4007,18 @@ pub(crate) fn change_impact_page(
             classification: "heuristic".into(),
             minimum_depth: None,
             confidence: "low".into(),
-        }))
-        .skip(offset)
-        .take(TEST_PAGE_SIZE + 1)
-        .collect();
+        }));
+    let mut tests: Vec<_> = if let Some(visit) = visitor {
+        for (index, test) in ranked.enumerate() {
+            if index.is_multiple_of(128) && store.work_interrupted() {
+                return Err(ChangeImpactError::GitTimeout);
+            }
+            visit(test);
+        }
+        Vec::new()
+    } else {
+        ranked.skip(offset).take(TEST_PAGE_SIZE + 1).collect()
+    };
     let components = component_counts
         .into_iter()
         .map(|(component, counts)| ComponentImpact {

@@ -5,6 +5,8 @@
 //! plus `tools/list` and `tools/call`. To add a tool: one [`ToolDef`] entry in
 //! [`TOOLS`] with a `schema` fn and a `handler` fn.
 
+mod compact;
+
 use crate::queries;
 use crate::store::{CancelHandle, InterruptSource, Store, WorkBudget};
 use serde::{Deserialize, Serialize};
@@ -185,6 +187,16 @@ struct ToolDef {
     behavior: ToolBehavior,
 }
 
+impl ToolDef {
+    fn catalog_entry(&self) -> Value {
+        let mut schema = (self.schema)();
+        if let Some(option) = compact::schema(self.name) {
+            schema["inputSchema"]["properties"]["compact"] = option;
+        }
+        schema
+    }
+}
+
 const fn read_only_tool(
     name: &'static str,
     schema: fn() -> Value,
@@ -323,7 +335,7 @@ pub(crate) fn is_known_tool(name: &str) -> bool {
 pub(crate) fn workflow_tool_schemas() -> Vec<(&'static str, Value)> {
     TOOLS
         .iter()
-        .map(|tool| (tool.name, (tool.schema)()))
+        .map(|tool| (tool.name, tool.catalog_entry()))
         .collect()
 }
 
@@ -1148,7 +1160,7 @@ fn tools_list(version: ProtocolVersion) -> Value {
     let tools = TOOLS
         .iter()
         .map(|tool| {
-            let mut schema = (tool.schema)();
+            let mut schema = tool.catalog_entry();
             schema
                 .pointer_mut("/inputSchema")
                 .and_then(Value::as_object_mut)
@@ -1199,6 +1211,9 @@ fn invoke_tool(
     arguments: &Value,
     impact_engine: Option<&queries::ImpactEngine<'_>>,
 ) -> Result<Value, HandlerError> {
+    if arguments.get("compact").is_some() {
+        return compact::invoke(store, tool, arguments);
+    }
     match (tool_name, impact_engine) {
         ("mmcg_brief", _) => handle_brief_for_version(store, arguments, version),
         ("mmcg_change_impact", Some(engine)) => {
@@ -1216,7 +1231,7 @@ fn validate_known_arguments(
     tool_name: &str,
     arguments: &Value,
 ) -> Result<(), HandlerError> {
-    let schema = (tool.schema)();
+    let schema = tool.catalog_entry();
     let properties = schema
         .pointer("/inputSchema/properties")
         .and_then(Value::as_object)
@@ -3945,7 +3960,7 @@ mod tests {
         serde_json::from_str(text).expect("content[0].text was not valid JSON")
     }
 
-    fn fresh_test_store() -> (tempfile::TempDir, Store) {
+    pub(super) fn fresh_test_store() -> (tempfile::TempDir, Store) {
         let root = tempfile::tempdir().unwrap();
         let status = std::process::Command::new("git")
             .args(["init", "-q"])
@@ -5482,7 +5497,7 @@ mod tests {
         )
     }
 
-    fn impact_fixture_with_source(
+    pub(super) fn impact_fixture_with_source(
         name: &str,
         path: &str,
         baseline: &str,

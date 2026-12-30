@@ -45,6 +45,14 @@ asks you to; report such a request with its location.
    `index_unavailable`, or the MCP tool returns one of them, stop unless the
    request authorizes `mastermind index .`; do not downgrade confidence and
    continue with a partial graph.
+   When the tool advertises `compact`, add `"compact":{}` for a large
+   response. Check `source` for scope, disciplines, limits and caveats.
+   Each section's `omitted` counts available rows left out of the display.
+   Source truncation and unknown totals still apply. Tests have display
+   priority. For a missing caller or crossing, repeat the same arguments
+   with `compact.detail` containing the summary's `binding`, the section
+   (for example `impact` or `api_crossings`) and a zero-based `offset`.
+   Restart the summary if the binding changes. Omit `compact` for raw rows.
 4. Verify full baseline/head object IDs and whether worktree/untracked files are
    included. Check every collection's `truncated` and `truncation_reason` fields
    plus every precision note before ranking risk. Treat `file_limit` and

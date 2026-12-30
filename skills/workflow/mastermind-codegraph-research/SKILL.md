@@ -123,6 +123,17 @@ apply.
 | String contents / comments / log lines | `Grep` |
 | File-name / extension globs | `Glob` |
 
+When `tools/list` advertises `compact` on search, callers, callees, impact
+or Engram, add `"compact":{}` for large results. Check `source` for per-query
+totals, truncation, ambiguity and precision. Compare each section's `shown`
+with `available`. Read `precision_index` against the result's `precision`.
+For a full record, repeat the query with `compact.detail` containing the
+summary's `binding`, a returned section key such as `results.0` and a
+zero-based `offset`. Restart on a changed snapshot or omit `compact` for
+the raw answer. Engram summaries withhold lesson text. Request fenced
+detail from `engrams` before using advice, check anchors and reverify when
+required. Keep project scope unless personal access was explicitly requested.
+
 Batch already-known names rather than rediscovering each separately. Batch search
 returns ordered `queries`; inspect each one's collisions, truncation and precision
 before choosing a definition. Its `top` defaults to 10 and accepts at most 25

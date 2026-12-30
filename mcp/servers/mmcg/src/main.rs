@@ -2828,6 +2828,7 @@ fn run_cli_inner(
                     })?,
                 },
             )?;
+            drop(store);
             match format {
                 PolicyFormat::Text => print!("{}", mmcg::policy::render_text(&report)),
                 PolicyFormat::Json => {

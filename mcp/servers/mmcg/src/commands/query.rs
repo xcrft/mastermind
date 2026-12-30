@@ -2676,9 +2676,8 @@ mod map_tests {
 
     #[test]
     fn mermaid_map_includes_boundaries_hotspots_and_cycles() {
-        let path = std::env::temp_dir().join(format!("mmcg-mermaid-map-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let store = Store::open(&path).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("map.db")).unwrap();
         for file in ["src/a.py", "src/b.py", "src/main.py", "outside.py"] {
             store.upsert_file(file, 1, 1).unwrap();
         }
@@ -2723,14 +2722,12 @@ mod map_tests {
         assert!(rendered.contains("cycle 1"));
         assert!(rendered.contains("diagram omits"));
         assert!(rendered.contains("hotspots"));
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn sarif_map_exports_cycles_with_stable_rules_and_relative_locations() {
-        let path = std::env::temp_dir().join(format!("mmcg-sarif-map-{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let store = Store::open(&path).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().join("map.db")).unwrap();
         for file in ["src/a file.py", "src/b.py"] {
             store.upsert_file(file, 1, 1).unwrap();
         }
@@ -2776,7 +2773,6 @@ mod map_tests {
             .unwrap()
             .iter()
             .any(|reason| reason == "entry_point_limit"));
-        std::fs::remove_file(path).ok();
     }
 }
 

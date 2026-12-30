@@ -265,7 +265,11 @@ fn doctor_outside_git_still_reports_and_does_not_print_a_foreign_map() {
     let db = state.join("mmcg.db");
     copy_index(&planted, &db);
 
+    let scratch = tempfile::tempdir().unwrap();
     let output = mmcg()
+        .env("TMPDIR", scratch.path())
+        .env("TMP", scratch.path())
+        .env("TEMP", scratch.path())
         .args(["doctor", "--json"])
         .current_dir(root.path())
         .output()
@@ -281,6 +285,17 @@ fn doctor_outside_git_still_reports_and_does_not_print_a_foreign_map() {
         .as_array()
         .unwrap_or_else(|| panic!("missing checks: {text}"));
     assert!(!checks.is_empty(), "{text}");
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        checks
+            .iter()
+            .any(|check| check["name"] == "MCP handshake" && check["status"] == "ok"),
+        "{text}"
+    );
+    assert!(
+        scratch.path().read_dir().unwrap().next().is_none(),
+        "doctor left temporary files"
+    );
     assert!(
         !text.contains("planted") && !text.contains("src/lib.rs"),
         "foreign map data leaked:\n{text}"

@@ -3,6 +3,7 @@
 
 use serde::Serialize;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::terminal::escape as escape_terminal;
 
@@ -1382,10 +1383,26 @@ fn check_mcp_handshake(index_path: &Path, binary: &Path, index: &DoctorIndex) ->
         }
     }
 
-    let mut child = match std::process::Command::new(binary)
-        .arg("--index")
-        .arg(index_path)
-        .arg("serve")
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let scratch = match builder.prefix("mastermind-doctor-").tempdir() {
+        Ok(scratch) => scratch,
+        Err(e) => return handshake_failure(format!("create server temporary directory: {e}")),
+    };
+    let mut command = std::process::Command::new(binary);
+    command.arg("--index").arg(index_path).arg("serve");
+    probe_server(command, scratch)
+}
+
+fn probe_server(mut command: std::process::Command, scratch: tempfile::TempDir) -> Check {
+    let mut child = match command
+        .env("TMPDIR", scratch.path())
+        .env("TMP", scratch.path())
+        .env("TEMP", scratch.path())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -1396,16 +1413,23 @@ fn check_mcp_handshake(index_path: &Path, binary: &Path, index: &DoctorIndex) ->
             return Check {
                 name: "MCP handshake",
                 status: Status::Fail,
-                message: format!("could not spawn `{}`: {e}", binary.display()),
+                message: format!(
+                    "could not spawn `{}`: {e}",
+                    Path::new(command.get_program()).display()
+                ),
                 hint: Some("ensure the mmcg binary is on PATH".into()),
             };
         }
     };
 
-    let result = perform_handshake(&mut child);
-    // Always kill — `mastermind serve` reads stdin forever otherwise.
-    let _ = child.kill();
-    let _ = child.wait();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let result = perform_handshake(&mut child, deadline);
+    if let Err(e) = stop_server(&mut child, result.is_ok().then_some(deadline)) {
+        return handshake_failure(format!("stop server: {e}"));
+    }
+    if let Err(e) = scratch.close() {
+        return handshake_failure(format!("remove server temporary directory: {e}"));
+    }
 
     match result {
         Ok(tool_count) => Check {
@@ -1416,15 +1440,36 @@ fn check_mcp_handshake(index_path: &Path, binary: &Path, index: &DoctorIndex) ->
             ),
             hint: None,
         },
-        Err(e) => Check {
-            name: "MCP handshake",
-            status: Status::Fail,
-            message: format!("handshake failed: {e}"),
-            hint: Some(
-                "re-run `mastermind index .` and try again; report bug if it persists".into(),
-            ),
-        },
+        Err(e) => handshake_failure(e),
     }
+}
+
+fn handshake_failure(error: String) -> Check {
+    Check {
+        name: "MCP handshake",
+        status: Status::Fail,
+        message: format!("handshake failed: {error}"),
+        hint: Some("re-run `mastermind index .` and try again; report bug if it persists".into()),
+    }
+}
+
+fn stop_server(child: &mut std::process::Child, deadline: Option<Instant>) -> std::io::Result<()> {
+    drop(child.stdin.take());
+    while let Some(remaining) = deadline.and_then(|end| end.checked_duration_since(Instant::now()))
+    {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => std::thread::sleep(remaining.min(Duration::from_millis(10))),
+            Err(_) => break,
+        }
+    }
+    if let Err(error) = child.kill() {
+        return match child.try_wait()? {
+            Some(_) => Ok(()),
+            None => Err(error),
+        };
+    }
+    child.wait().map(|_| ())
 }
 
 fn doctor_initialize_request() -> serde_json::Value {
@@ -1456,7 +1501,7 @@ fn doctor_ready_requests() -> (serde_json::Value, serde_json::Value) {
     )
 }
 
-fn perform_handshake(child: &mut std::process::Child) -> Result<usize, String> {
+fn perform_handshake(child: &mut std::process::Child, deadline: Instant) -> Result<usize, String> {
     use std::io::{BufRead, BufReader, Write};
 
     let stdin = child.stdin.as_mut().ok_or("no stdin pipe")?;
@@ -1469,7 +1514,7 @@ fn perform_handshake(child: &mut std::process::Child) -> Result<usize, String> {
     let stdout = child.stdout.take().ok_or("no stdout pipe")?;
     let mut reader = BufReader::new(stdout);
     let (tx, rx) = std::sync::mpsc::channel::<Result<Option<usize>, String>>();
-    std::thread::spawn(move || {
+    let read_responses = move || {
         let mut line = String::new();
         if let Err(e) = reader.read_line(&mut line) {
             let _ = tx.send(Err(format!("read initialize: {e}")));
@@ -1520,11 +1565,13 @@ fn perform_handshake(child: &mut std::process::Child) -> Result<usize, String> {
             .map(|a| a.len())
             .unwrap_or(0);
         let _ = tx.send(Ok(Some(tools)));
-    });
+    };
+    std::thread::Builder::new()
+        .spawn(read_responses)
+        .map_err(|e| format!("start MCP response reader: {e}"))?;
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     match rx
-        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| "timeout waiting for MCP server response (3s)".to_string())??
     {
         None => {}
@@ -1539,7 +1586,7 @@ fn perform_handshake(child: &mut std::process::Child) -> Result<usize, String> {
         .map_err(|e| format!("flush tools/list: {e}"))?;
 
     match rx
-        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .map_err(|_| "timeout waiting for MCP server response (3s)".to_string())??
     {
         Some(tool_count) => Ok(tool_count),
@@ -1742,6 +1789,33 @@ mod tests {
         assert!(initialized.get("id").is_none());
         assert_eq!(tools_list["method"], "tools/list");
         assert_eq!(tools_list["id"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_handshake_removes_only_the_server_scratch_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir_in(root.path()).unwrap();
+        let private = scratch.path().to_owned();
+        let unrelated = root.path().join("keep");
+        fs::write(&unrelated, "untouched").unwrap();
+        let script = r#"
+            read -r request
+            test "$TMPDIR" = "$1"
+            test "$TEMP" = "$1"
+            test "$TMP" = "$1"
+            echo snapshot > "$TMPDIR/index.db"
+            echo '{"error":"invalid handshake"}'
+            read -r request
+        "#;
+        let mut server = std::process::Command::new("sh");
+        server.args(["-ec", script, "server"]).arg(&private);
+
+        let check = probe_server(server, scratch);
+        assert_eq!(check.status, Status::Fail);
+        assert!(check.message.contains("invalid handshake"), "{check:?}");
+        assert!(!private.try_exists().unwrap());
+        assert_eq!(fs::read_to_string(unrelated).unwrap(), "untouched");
     }
 
     fn delivery_summary(

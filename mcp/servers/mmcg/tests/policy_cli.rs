@@ -47,6 +47,7 @@ fn policy_cli_emits_sarif_and_uses_exit_status_as_the_gate() {
         !failed.status.success(),
         "policy violation must exit non-zero"
     );
+    assert_eq!(failed.status.code(), Some(1));
     let failed: Value = serde_json::from_slice(&failed.stdout).unwrap();
     assert_eq!(failed["runs"][0]["properties"]["passed"], false);
     assert_eq!(failed["runs"][0]["properties"]["partial"], false);
@@ -55,11 +56,21 @@ fn policy_cli_emits_sarif_and_uses_exit_status_as_the_gate() {
 }
 
 fn policy(binary: &str, root: &Path) -> Output {
-    Command::new(binary)
+    let scratch = tempfile::tempdir().unwrap();
+    let output = Command::new(binary)
+        .env("TMPDIR", scratch.path())
+        .env("TMP", scratch.path())
+        .env("TEMP", scratch.path())
         .args(["policy", "check", "--since", "HEAD", "--format", "sarif"])
         .current_dir(root)
         .output()
-        .unwrap()
+        .unwrap();
+    assert!(
+        scratch.path().read_dir().unwrap().next().is_none(),
+        "policy left temporary files after {}",
+        output.status
+    );
+    output
 }
 
 fn git(root: &Path, args: &[&str]) {

@@ -78,7 +78,7 @@ validate:
 
 # Test the cross-client workflow installer and ownership manifest.
 npm-test:
-    npm test --prefix npm/mastermind
+    NODE_DISABLE_COMPILE_CACHE=1 npm test --prefix npm/mastermind
 
 # Exercise the dependency-free Lens DOM harness and accessibility contracts.
 lens-ui-test:

@@ -1,17 +1,19 @@
 use mmcg::{indexer::Indexer, store::Store};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
 
 struct Session {
     process: Child,
-    input: ChildStdin,
+    scratch: tempfile::TempDir,
     output: BufReader<ChildStdout>,
     id: u32,
 }
 
 impl Session {
     fn new(root: &std::path::Path) -> Self {
+        let scratch = tempfile::tempdir().unwrap();
         let mut process = Command::new(env!("CARGO_BIN_EXE_mmcg"))
             .args([
                 "--index",
@@ -22,39 +24,43 @@ impl Session {
             ])
             .current_dir(root)
             .env("MMCG_QUERY_BUDGET_MS", "0")
+            .env("TMPDIR", scratch.path())
+            .env("TMP", scratch.path())
+            .env("TEMP", scratch.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let input = process.stdin.take().unwrap();
         let output = BufReader::new(process.stdout.take().unwrap());
         let mut session = Self {
             process,
-            input,
+            scratch,
             output,
             id: 0,
         };
         session.request("initialize", json!({"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"source-test", "version":"1"}}));
+        let input = session.process.stdin.as_mut().unwrap();
         writeln!(
-            session.input,
+            input,
             "{}",
             json!({"jsonrpc":"2.0", "method":"notifications/initialized"})
         )
         .unwrap();
-        session.input.flush().unwrap();
+        input.flush().unwrap();
         session
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
+        let input = self.process.stdin.as_mut().unwrap();
         writeln!(
-            self.input,
+            input,
             "{}",
             json!({"jsonrpc":"2.0", "id":self.id, "method":method, "params":params})
         )
         .unwrap();
-        self.input.flush().unwrap();
+        input.flush().unwrap();
         let mut line = String::new();
         assert!(
             self.output.read_line(&mut line).unwrap() > 0,
@@ -75,8 +81,33 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        drop(self.process.stdin.take());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let status = loop {
+            match self.process.try_wait() {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Ok(Some(status)) => break status,
+                result => {
+                    let stopped = match self.process.kill() {
+                        Ok(()) => self.process.wait().map(Some),
+                        Err(_) => self.process.try_wait(),
+                    };
+                    if !std::thread::panicking() {
+                        panic!("serve failed to exit on EOF: {result:?}, cleanup: {stopped:?}");
+                    }
+                    return;
+                }
+            }
+        };
+        if !std::thread::panicking() {
+            assert!(status.success(), "serve exited with {status} on EOF");
+            assert!(
+                self.scratch.path().read_dir().unwrap().next().is_none(),
+                "serve left temporary files"
+            );
+        }
     }
 }
 

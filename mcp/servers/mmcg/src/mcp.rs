@@ -5,6 +5,7 @@
 //! plus `tools/list` and `tools/call`. To add a tool: one [`ToolDef`] entry in
 //! [`TOOLS`] with a `schema` fn and a `handler` fn.
 
+mod catalog;
 mod compact;
 
 use crate::queries;
@@ -990,7 +991,7 @@ fn handle_request(
         return err(id, SERVER_NOT_INITIALIZED, "Server not initialized".into());
     }
     match method {
-        "tools/list" => ok(id, tools_list(state.protocol().expect("ready protocol"))),
+        "tools/list" => catalog::list(state.protocol().expect("ready protocol"), params, id),
         "tools/call" => {
             match handle_tools_call(state.protocol().expect("ready protocol"), store, params) {
                 Ok(result) => ok(id, result),
@@ -1044,7 +1045,7 @@ fn handle_stateless_request(
 ) -> JsonRpcResponse {
     match method {
         "server/discover" => ok(id, server_discovery()),
-        "tools/list" => ok(id, tools_list(ProtocolVersion::Stateless)),
+        "tools/list" => catalog::list(ProtocolVersion::Stateless, params, id),
         "tools/call" => match handle_tools_call(ProtocolVersion::Stateless, store, params) {
             Ok(result) => ok(id, result),
             Err(ToolCallError::InvalidParams(message)) => err(id, -32602, message),
@@ -1120,7 +1121,7 @@ fn initialize_result(state: &mut SessionState, params: &Value) -> Result<Value, 
     *state = SessionState::Negotiated(version);
     Ok(json!({
         "protocolVersion": version.as_str(),
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": catalog::capabilities(),
         "serverInfo": { "name": "mmcg", "version": env!("CARGO_PKG_VERSION") }
     }))
 }
@@ -1150,15 +1151,18 @@ fn server_discovery() -> Value {
         // Discovery advertises only versions that use per-request metadata.
         // Stateful 2025/2024 clients retain their initialize fallback path.
         "supportedVersions": [STATELESS_PROTOCOL_VERSION],
-        "capabilities": { "tools": { "listChanged": false } }
+        "capabilities": catalog::capabilities()
     });
     finish_stateless_result(&mut result, true);
     result
 }
 
 fn tools_list(version: ProtocolVersion) -> Value {
-    let tools = TOOLS
-        .iter()
+    render_tools(version, TOOLS.iter())
+}
+
+fn render_tools<'a>(version: ProtocolVersion, tools: impl Iterator<Item = &'a ToolDef>) -> Value {
+    let tools = tools
         .map(|tool| {
             let mut schema = tool.catalog_entry();
             schema

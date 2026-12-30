@@ -10,6 +10,7 @@ describe behavior and grant no permissions. The server accepts neither
 arbitrary SQL nor executable plugins.
 
 - [Protocol contract](#protocol-contract)
+- [On-demand tool schemas](#on-demand-tool-schemas)
 - [Index refresh](#managed-index-refresh)
 - [MCP tools](#mcp-tools)
 - [Compact answers](#compact-answers)
@@ -39,6 +40,34 @@ call, uses the per-request lifecycle. So does any request with `_meta` before
 | Input frame | At most 1 MiB. A larger frame closes the connection |
 | Response | At most 8 MiB for the whole JSON-RPC response. A larger result asks the caller to narrow the query |
 | Budget and cancel | See [work budgets](mmcg.md#work-budgets-timeouts-and-cancellation) |
+
+## On-demand tool schemas
+
+Ordinary `tools/list` returns the full catalog. Clients can request just the
+schemas they need if `initialize` or `server/discover` reports
+`{"version":1}` under `result.capabilities.experimental["io.github.xcrft/mmcg-catalog"]`.
+The extension works with all three protocol revisions.
+
+| Location of `io.github.xcrft/mmcg-catalog` | Value |
+|---|---|
+| `tools/list` request, `params._meta` | `{"version":1,"names":[]}` for inventory only, or 1–8 distinct, exact tool names in the array |
+| `tools/list` response, `result._meta` | `{"version":1,"names":[…]}` with every name in registry order |
+
+`result.tools` contains only the requested definitions in request order, or
+`[]` for inventory only. Each definition has the same schema and protocol-specific
+annotations as in a full list. Include the usual protocol and client capabilities
+metadata on each 2026 request. Its response still includes server info,
+`resultType`, `ttlMs` and `cacheScope`.
+
+An unknown or repeated name, an invalid selection object or version, more than
+eight names, or a `cursor` alongside the selection returns `-32602`. Correct the
+request before retrying. No selection changes later listings, grants access
+or alters `tools/call`.
+
+If the extension is absent or advertises another positive integer version,
+send an ordinary list request. Reject malformed advertisements and incomplete
+or mismatched v1 replies. A client should verify the inventory, selected names,
+order and schemas before using them. See the [stdio example](../integrations/generic-mcp.md#request-selected-schemas).
 
 ## Managed index refresh
 

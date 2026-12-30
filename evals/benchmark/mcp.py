@@ -5,11 +5,58 @@ from __future__ import annotations
 from pathlib import Path
 from copy import deepcopy
 import os
+import re
 import selectors
 import subprocess
 import time
 
 from .artifacts import BenchmarkError, canonical, parse_json
+
+
+CATALOG_KEY = "io.github.xcrft/mmcg-catalog"
+CATALOG_VERSION = 1
+
+
+def _catalog_names(names):
+    return (isinstance(names, list)
+            and all(isinstance(name, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", name) for name in names)
+            and len(set(names)) == len(names))
+
+
+def _catalog_version(extension):
+    version = extension.get("version") if isinstance(extension, dict) else None
+    if type(version) is not int or version < 1:
+        raise BenchmarkError("mcp_protocol", "invalid native catalog version")
+    return version
+
+
+def _catalog_result(result, names, selective):
+    tools = result.get("tools")
+    if "nextCursor" in result or not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+        raise BenchmarkError("mcp_protocol", "invalid or partial native catalog")
+    listed = [tool.get("name") for tool in tools]
+    if not _catalog_names(listed):
+        raise BenchmarkError("mcp_protocol", "invalid native tool names")
+    if selective:
+        meta = result.get("_meta")
+        extension = meta.get(CATALOG_KEY) if isinstance(meta, dict) else None
+        if (_catalog_version(extension) != CATALOG_VERSION or set(extension) != {"version", "names"}
+                or set(result) != {"tools", "_meta"} or listed != names
+                or not _catalog_names(extension["names"]) or not extension["names"]):
+            raise BenchmarkError("mcp_protocol", "invalid selective catalog response")
+        inventory = set(extension["names"])
+    else:
+        inventory = set(listed)
+    if not set(names) <= inventory:
+        raise BenchmarkError("mcp_protocol", "native catalog lacks requested tools")
+    by_name = {tool["name"]: tool for tool in tools}
+    selected = {name: by_name[name] for name in names}
+    for tool in selected.values():
+        schema = tool.get("inputSchema")
+        if (not isinstance(schema, dict) or schema.get("type") != "object"
+                or not isinstance(schema.get("properties"), dict)):
+            raise BenchmarkError("mcp_protocol", "invalid native tool schema")
+    return inventory, selected
 
 
 def result_body(result):
@@ -140,6 +187,25 @@ class McpClient:
                     if received > self.output_limit:
                         raise BenchmarkError("mcp_output_limit", "MCP query output exceeded its byte cap")
                     self.pending.extend(chunk)
+
+    def catalog(self, names: list[str]) -> tuple[set[str], dict[str, dict]]:
+        if not isinstance(names, list) or len(names) > 8 or not _catalog_names(names):
+            raise BenchmarkError("invalid_arguments", "expected up to eight distinct tool names")
+        try:
+            capabilities = self._initialize_result.get("capabilities", {})
+            experimental = capabilities.get("experimental", {}) if isinstance(capabilities, dict) else None
+            if not isinstance(experimental, dict):
+                raise BenchmarkError("mcp_protocol", "invalid native capabilities")
+            selective = (CATALOG_KEY in experimental
+                         and _catalog_version(experimental[CATALOG_KEY]) == CATALOG_VERSION)
+            params = {"_meta": {CATALOG_KEY: {"version": CATALOG_VERSION, "names": names}}} if selective else {}
+            return _catalog_result(self.request("tools/list", params), names, selective)
+        except OSError as error:
+            self.close()
+            raise BenchmarkError("mcp_unavailable", "cannot read native tool catalog") from error
+        except BenchmarkError:
+            self.close()
+            raise
 
     def call(self, name: str, arguments: dict) -> dict:
         return self.request("tools/call", {"name": name, "arguments": arguments})

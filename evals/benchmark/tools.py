@@ -219,7 +219,6 @@ class SourceBroker:
         self.native_timeout = native_timeout
         self.native = None
         self.native_batch_search = None
-        self.native_source_read = None
         self.calls = 0
 
     def path(self, value):
@@ -365,31 +364,36 @@ class SourceBroker:
             self.native = McpClient(command,
                                     cwd=self.source, env=env, timeout=self.native_timeout)
 
+    def ensure_catalog(self):
+        if self.native_batch_search is not None:
+            return
+        self.ensure_native()
+        try:
+            inventory, selected = self.native.catalog(["mmcg_search"])
+            if not set(GRAPH_TOOLS) <= inventory:
+                raise artifact_io.BenchmarkError("mcp_protocol", "native catalog lacks the exposed graph tools")
+            properties = selected["mmcg_search"]["inputSchema"]["properties"]
+            batch = properties.get("names")
+            if "names" in properties and not (
+                isinstance(batch, dict) and batch.get("type") == "array"
+                and type(batch.get("minItems")) is int and batch["minItems"] == 1
+                and type(batch.get("maxItems")) is int and batch["maxItems"] == 8
+                and batch.get("uniqueItems") is True
+                and isinstance(batch.get("items"), dict) and batch["items"].get("type") == "string"
+            ):
+                raise artifact_io.BenchmarkError("mcp_protocol", "invalid native batch search capability")
+            if self.symbol_lookup == "batch" and batch is None:
+                raise artifact_io.BenchmarkError("tool_denied", "batch condition requires native batched search")
+            if self.source_delivery is not None and "mmcg_read" not in inventory:
+                raise artifact_io.BenchmarkError("tool_denied", "pinned native runtime lacks source delivery")
+            self.native_batch_search = batch is not None
+        except artifact_io.BenchmarkError:
+            self.close()
+            raise
+
     def definitions(self):
-        if self.graph and self.native_batch_search is None:
-            self.ensure_native()
-            try:
-                catalog = self.native.request("tools/list", {}).get("tools")
-                if not isinstance(catalog, list) or any(not isinstance(tool, dict) for tool in catalog):
-                    raise artifact_io.BenchmarkError("mcp_protocol", "invalid native tool catalog")
-                by_name = {tool.get("name"): tool for tool in catalog if isinstance(tool.get("name"), str)}
-                if len(by_name) != len(catalog) or not set(GRAPH_TOOLS) <= set(by_name):
-                    raise artifact_io.BenchmarkError("mcp_protocol", "native catalog lacks the exposed graph tools")
-                properties = by_name["mmcg_search"].get("inputSchema", {}).get("properties", {})
-                batch = properties.get("names", {})
-                self.native_batch_search = (batch.get("type") == "array" and batch.get("maxItems") == 8
-                                            and batch.get("uniqueItems") is True)
-                self.native_source_read = "mmcg_read" in by_name
-                if self.source_delivery is not None and not self.native_source_read:
-                    raise artifact_io.BenchmarkError("tool_denied", "pinned native runtime lacks source delivery")
-            except artifact_io.BenchmarkError:
-                self.close()
-                raise
-            except AttributeError:
-                self.close()
-                raise artifact_io.BenchmarkError("mcp_protocol", "cannot verify native tool capabilities")
-        if self.symbol_lookup == "batch" and self.native_batch_search is not True:
-            raise artifact_io.BenchmarkError("tool_denied", "batch condition requires native batched search")
+        if self.graph:
+            self.ensure_catalog()
         return tool_definitions(self.graph, batch_search=self.native_batch_search is True
                                 and self.symbol_lookup != "single", source_delivery=self.source_delivery)
 
@@ -405,7 +409,7 @@ class SourceBroker:
                 or re.fullmatch("[0-9a-f]{32}", args["previous_receipt"]) is None):
             raise artifact_io.BenchmarkError("invalid_arguments", "invalid source receipt")
         native_args.update(file=path, task=self.request["task"]["id"])
-        self.ensure_native()
+        self.ensure_catalog()
         try:
             result = self.native.call("mmcg_read", native_args)
             if result.get("isError") is not True:
@@ -423,15 +427,11 @@ class SourceBroker:
 
     def query_graph(self, name, args):
         args = self.graph_arguments(name, args)
-        if self.symbol_lookup == "batch":
-            self.definitions()
-        if "names" in args:
-            if self.symbol_lookup == "single":
-                raise artifact_io.BenchmarkError("tool_denied", "batched search is excluded by this condition")
-            self.definitions()
-            if self.native_batch_search is not True:
-                raise artifact_io.BenchmarkError("tool_denied", "pinned native runtime does not support batched search")
-        self.ensure_native()
+        if "names" in args and self.symbol_lookup == "single":
+            raise artifact_io.BenchmarkError("tool_denied", "batched search is excluded by this condition")
+        self.ensure_catalog()
+        if "names" in args and not self.native_batch_search:
+            raise artifact_io.BenchmarkError("tool_denied", "pinned native runtime does not support batched search")
         try:
             result = self.native.call(name, args)
             if (not isinstance(result.get("content"), list) or type(result.get("isError", False)) is not bool):
@@ -469,7 +469,6 @@ class SourceBroker:
             self.native.close()
             self.native = None
         self.native_batch_search = None
-        self.native_source_read = None
 
 
 def serve(broker: SourceBroker, input_stream, output_stream) -> None:

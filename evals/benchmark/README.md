@@ -177,6 +177,21 @@ You can declare 2 to 8 arms. Instruction files come from `tool_revision`, join w
 
 A `batch` lookup on a binary without batch support fails instead of falling back. A missing native reader fails `source_delivery` the same way. The recorded effort is the requested one, and the served effort is unknown.
 
+### Native tool discovery
+
+For mmcg conditions the source broker checks the native catalog once per
+connection, before listing graph tools or forwarding the first native call.
+With [on-demand tool schemas](../../docs/reference/mcp.md#on-demand-tool-schemas)
+it asks for the inventory and only the `mmcg_search` definition. The names
+identify the six required graph tools and optional `mmcg_read`. The search
+schema determines batch support. Older servers and servers advertising an
+unsupported version get an ordinary full list. A malformed catalog or missing
+required capability closes the session. A later request negotiates again.
+
+The broker still exposes its own restricted tool definitions and arguments.
+Measure native catalog bytes separately from model-visible tokens, billed
+usage and answer quality. Selecting schemas does not enable compact answers.
+
 ### Calibrate a role prompt or effort
 
 Declare the axis and give every condition a `role` and an effort:

@@ -79,6 +79,39 @@ are in the [protocol contract](../reference/mcp.md#protocol-contract). Graph
 queries may refresh the derived index, and `mmcg_mining_submit` is the only
 other local write.
 
+## Request selected schemas
+
+If you control the client, start `mastermind serve` in the indexed repository
+and exchange one JSON object per line. First send the handshake.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}
+```
+
+Wait for the reply, check the negotiated protocol and send
+`{"jsonrpc":"2.0","method":"notifications/initialized"}`. When
+`result.capabilities.experimental["io.github.xcrft/mmcg-catalog"].version`
+is `1`, these requests fetch the inventory and then one schema.
+
+```jsonl
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.github.xcrft/mmcg-catalog":{"version":1,"names":[]}}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"_meta":{"io.github.xcrft/mmcg-catalog":{"version":1,"names":["mmcg_search"]}}}}
+```
+
+Both replies include all names in
+`result._meta["io.github.xcrft/mmcg-catalog"].names`. Skip request 2 when
+you know the name. Check that request 3 returned exactly the search definition
+in `result.tools` and apply your normal permissions and input validation.
+Call the tool by its original name.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"mmcg_search","arguments":{"name":"main"}}}
+```
+
+Clients without [extension support](../reference/mcp.md#on-demand-tool-schemas)
+keep using a full `tools/list`. Server registration alone cannot change what
+your client sends to the model.
+
 ## Give the client your profile
 
 Personal context needs a read grant for this repository and a client ID that

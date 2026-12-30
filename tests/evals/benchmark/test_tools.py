@@ -9,6 +9,15 @@ from evals.benchmark import artifacts, tools
 from tests.evals.support.benchmark import BenchmarkFixture
 
 
+def native_catalog(*, batch=False, read=False):
+    search = next(tool for tool in tools.tool_definitions(True, batch_search=batch)
+                  if tool["name"] == "mmcg_search")
+    inventory = set(tools.GRAPH_TOOLS)
+    if read:
+        inventory.add("mmcg_read")
+    return inventory, {"mmcg_search": search}
+
+
 class SourceReadTests(unittest.TestCase):
     def test_native_delivery_forwards_task_binding_and_rejects_changed_source(self):
         fixture = BenchmarkFixture()
@@ -20,6 +29,7 @@ class SourceReadTests(unittest.TestCase):
         self.addCleanup(broker.close)
         client = Mock()
         broker.native = client
+        client.catalog.return_value = native_catalog(read=True)
         path = next(iter(broker.bodies))
         lines = broker.lines(path)
         body = {"path":path, "source_sha256":hashlib.sha256(broker.bodies[path]).hexdigest(),
@@ -54,7 +64,7 @@ class SourceReadTests(unittest.TestCase):
                 broker.call("source_read", {"path":path, "previous_receipt":"a"*32})
             start.assert_not_called()
         client = Mock()
-        client.request.return_value = {"tools":tools.tool_definitions(True)}
+        client.catalog.return_value = native_catalog()
         broker.native = client
         with patch.object(broker, "ensure_native"), self.assertRaises(artifacts.BenchmarkError) as caught:
             broker.definitions()
@@ -137,7 +147,7 @@ class SearchBatchTests(unittest.TestCase):
         broker = tools.SourceBroker(request)
         self.addCleanup(broker.close)
         client = Mock()
-        client.request.return_value = {"tools": tools.tool_definitions(True, batch_search=True)}
+        client.catalog.return_value = native_catalog(batch=True)
         response = {"content": [], "isError": False}
         client.call.return_value = response
         with patch.object(tools, "McpClient", return_value=client):
@@ -155,7 +165,7 @@ class SearchBatchTests(unittest.TestCase):
         broker = tools.SourceBroker(request)
         self.addCleanup(broker.close)
         client = Mock()
-        client.request.return_value = {"tools": tools.tool_definitions(True)}
+        client.catalog.return_value = native_catalog()
         with patch.object(tools, "McpClient", return_value=client):
             for operation in (broker.definitions, lambda: broker.call("mmcg_search", {"name": "value"})):
                 with self.assertRaises(artifacts.BenchmarkError) as denied:
@@ -169,9 +179,7 @@ class SearchBatchTests(unittest.TestCase):
                 broker = tools.SourceBroker(self.request)
                 self.addCleanup(broker.close)
                 client = Mock()
-                catalog = [row for row in tools.tool_definitions(True, batch_search=supported)
-                           if row["name"] in tools.GRAPH_TOOLS]
-                client.request.return_value = {"tools": catalog}
+                client.catalog.return_value = native_catalog(batch=supported)
                 response = {"content": [], "structuredContent": {"queries": [
                     {"query": "value", "truncated": True, "total": None,
                      "precision_notes": ["name_based"], "raw_work_limit": 500}]}, "isError": False}
@@ -181,7 +189,7 @@ class SearchBatchTests(unittest.TestCase):
                     schema = next(row["inputSchema"] for row in definitions if row["name"] == "mmcg_search")
                     self.assertEqual("names" in schema["properties"], supported)
                     broker.definitions()
-                    client.request.assert_called_once_with("tools/list", {})
+                    client.catalog.assert_called_once_with(["mmcg_search"])
                     args = {"names": ["value", "missing"], "top": 1}
                     if supported:
                         self.assertIs(broker.call("mmcg_search", args), response)
@@ -192,6 +200,49 @@ class SearchBatchTests(unittest.TestCase):
                         self.assertEqual(denied.exception.code, "tool_denied")
                         client.call.assert_not_called()
                         self.assertIs(broker.call("mmcg_search", {"name": "value"}), response)
+
+    def test_native_inventory_and_schema_cannot_expand_outer_grants(self):
+        broker = tools.SourceBroker(self.request)
+        self.addCleanup(broker.close)
+        client = Mock()
+        inventory, selected = native_catalog(read=True)
+        inventory.update(("mmcg_mining_submit", "mmcg_profile"))
+        selected["mmcg_search"]["inputSchema"]["properties"]["compact"] = {"type": "object"}
+        client.catalog.return_value = inventory, selected
+        with patch.object(tools, "McpClient", return_value=client):
+            self.assertEqual(broker.definitions(), tools.tool_definitions(True))
+            for name in ("mmcg_mining_submit", "mmcg_profile", "mmcg_read"):
+                with self.subTest(name=name), self.assertRaises(artifacts.BenchmarkError) as error:
+                    broker.call(name, {})
+                self.assertEqual(error.exception.code, "tool_denied")
+            with self.assertRaises(artifacts.BenchmarkError) as error:
+                broker.call("mmcg_search", {"name": "value", "compact": {}})
+            self.assertEqual(error.exception.code, "invalid_arguments")
+        client.catalog.assert_called_once_with(["mmcg_search"])
+        client.call.assert_not_called()
+
+    def test_direct_call_rejects_missing_graph_tools_or_malformed_batch_before_renegotiating(self):
+        broker = tools.SourceBroker(self.request)
+        self.addCleanup(broker.close)
+        missing, malformed, recovered = Mock(), Mock(), Mock()
+        inventory, selected = native_catalog(batch=True)
+        missing.catalog.return_value = inventory - {"mmcg_outline"}, selected
+        _, bad = native_catalog(batch=True)
+        bad["mmcg_search"]["inputSchema"]["properties"]["names"]["items"] = {"type": "integer"}
+        malformed.catalog.return_value = inventory, bad
+        recovered.catalog.return_value = inventory, selected
+        recovered.call.return_value = {"content": [], "isError": False}
+        with patch.object(tools, "McpClient", side_effect=[missing, malformed, recovered]):
+            for refused in (missing, malformed):
+                with self.assertRaises(artifacts.BenchmarkError) as error:
+                    broker.call("mmcg_search", {"name": "value"})
+                self.assertEqual(error.exception.code, "mcp_protocol")
+                refused.call.assert_not_called()
+                refused.close.assert_called_once()
+                self.assertIsNone(broker.native)
+                self.assertIsNone(broker.native_batch_search)
+            self.assertIs(broker.call("mmcg_search", {"names": ["value"]}), recovered.call.return_value)
+            recovered.catalog.assert_called_once_with(["mmcg_search"])
 
     def test_invalid_batch_arguments_do_not_start_or_refresh_native_runtime(self):
         broker = tools.SourceBroker(self.request)
@@ -211,7 +262,7 @@ class SearchBatchTests(unittest.TestCase):
         broker = tools.SourceBroker(self.request)
         self.addCleanup(broker.close)
         client = Mock()
-        client.request.side_effect = artifacts.BenchmarkError("mcp_timeout", "catalog timeout")
+        client.catalog.side_effect = artifacts.BenchmarkError("mcp_timeout", "catalog timeout")
         with patch.object(tools, "McpClient", return_value=client):
             with self.assertRaises(artifacts.BenchmarkError) as error:
                 broker.definitions()

@@ -3158,13 +3158,25 @@ fn analyze_workflow_components(
                         );
                     }
                 }
-                if component.tools.iter().any(|tool| tool == "Bash")
-                    && !suppresses_readonly_bash(workflow, component)
-                {
+                if component.tools.iter().any(|tool| tool == "Bash") {
+                    let (code, severity, message) = if suppresses_readonly_bash(workflow, component)
+                    {
+                        (
+                            "readonly_bash_declared",
+                            "info",
+                            "bundled read-only role declares Bash access, host enforcement unknown",
+                        )
+                    } else {
+                        (
+                            "readonly_bash_capability",
+                            "warning",
+                            "read-only role grants broad Bash capability",
+                        )
+                    };
                     builder.diagnostic(
-                        "readonly_bash_capability",
-                        "warning",
-                        "read-only role grants broad Bash capability",
+                        code,
+                        severity,
+                        message,
                         Some(&component.id),
                         Some(&component.path),
                         Some("role_grants_capability"),
@@ -4427,6 +4439,32 @@ mod tests {
     }
 
     #[test]
+    fn bundled_read_only_shell_roles_report_declarations_without_claiming_enforcement() {
+        let root = source_fixture();
+        let roles = [
+            "mastermind-auditor",
+            "mastermind-feedback-collector",
+            "mastermind-investigator",
+            "mastermind-security-auditor",
+            "mastermind-test-auditor",
+        ];
+        for id in roles {
+            write_agent(root.path(), id, &official_bundled_agent(id));
+        }
+        let report = audit_workflow(root.path());
+        let declared = diagnostic_codes(&report, "readonly_bash_declared");
+        assert_eq!(declared.len(), roles.len());
+        for id in roles {
+            assert!(declared
+                .iter()
+                .any(|d| d.component_id.as_deref() == Some(id)
+                    && d.severity == "info"
+                    && d.message.contains("enforcement unknown")));
+            assert!(!bash_warning_for(&report, id));
+        }
+    }
+
+    #[test]
     fn consumer_read_only_agent_with_declared_shell_is_still_warned() {
         let root = source_fixture();
         let with_shell = bounded_agent(
@@ -4478,6 +4516,7 @@ mod tests {
     fn bash_warning_for(report: &WorkflowAuditReport, id: &str) -> bool {
         report.diagnostics.iter().any(|diagnostic| {
             diagnostic.code == "readonly_bash_capability"
+                && diagnostic.severity == "warning"
                 && diagnostic.component_id.as_deref() == Some(id)
         })
     }

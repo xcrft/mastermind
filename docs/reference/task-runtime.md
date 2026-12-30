@@ -266,6 +266,27 @@ File scope is audited after execution, and completion still needs the report,
 verification, acceptance and review gates. [Lens](lens.md) shows the recorded
 delivery next to the current [context preview](persona.md#private-lens-view).
 
+### Reading executor permissions
+
+Each native attempt prints an `Executor permissions` line before the controller
+handles success or failure. Read the fields separately.
+
+| Field | What it shows |
+|---|---|
+| `requested`, `tools` | Permission mode and built-in tools requested by the controller |
+| `advertised` | Number of tools in a validated client initialization. This can include inherited tools in default mode |
+| `reported_denials` | Length of the terminal denial array. Missing result or missing array means `unknown`, even when the receipt format records an omitted array as zero |
+| `guard` | `off` for the default executor or `requested` for guarded execution |
+| `observed`, `allowed`, `denied` | Guarded tool calls seen in the stream and decisions in the bound ledger. Unavailable counts stay `unknown` |
+| `reconciliation` | `matched` for calls with matching allow decisions, `no_calls` for an empty match, `incomplete` for missing, denied or conflicting mediation, or `unknown` without observations |
+| `host_access` | Always `unknown`. These counts cannot establish effective host permissions or model use |
+
+An empty match exercises no permissions. A denial count of zero can coexist
+with a missing guard decision. If the controller cannot save the final
+receipt, the attempt fails and the line still shows observations from memory.
+The on-disk `invocation.json` may be stale. Review the receipt and changed
+files before retrying a failed attempt.
+
 ### Guarded execution
 
 ```bash
@@ -297,6 +318,50 @@ If the native hook fails, the client can fall back to its own permissions (see
 blocks success but cannot undo an effect. An allowed verification process runs
 with normal file system and network access, and there is no OS containment
 after a path check.
+
+### Recovering the executor after compaction
+
+Start a guarded run as above. The controller adds a versioned task reference
+to the prompt and registers a private [SessionStart hook](https://code.claude.com/docs/en/hooks#sessionstart)
+for `compact` in this Claude Code process. No global installation is needed.
+If the client delivers the event, the hook returns the same reference in
+`hookSpecificOutput.additionalContext`. It includes the repository-relative
+spec path, SHA-256, baseline, iteration, role, phase and recovery instructions.
+The reference is limited to 8 KiB and contains no spec text, prompt history,
+tool arguments or commands. The full prompt and hook input each have a
+128 KiB limit.
+
+The hook checks the live executor, session, repository, pending invocation,
+guard manifest and current task. A mismatched, expired or late event returns
+no reference. Recovery never grants tools or records a tool decision.
+`PreToolUse` and reconciliation still apply.
+
+Discard stale read receipts and re-read the approved scope, acceptance
+criteria and current sources. Preserve all repair or follow-up instructions.
+Stop if the binding differs or you lack any required instructions or exact
+controller-issued check commands. If delivery fails, inspect the task's
+`state.json`, `invocation.json` and worktree before restarting the original
+guarded run. Never reconstruct a check command from memory.
+
+Default execution, ordinary Codex sessions and other clients without this
+binding need manual recovery. Identify the approved task explicitly and
+re-read its spec and state. If the task or current obligations are unclear,
+stop and confirm them before continuing.
+
+### Replaying the hooks offline
+
+From a repository checkout on Linux or macOS with Rust, Git and Python 3,
+run the CLI suites with a test binary below the hook runner limit.
+
+```bash
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --manifest-path mcp/servers/mmcg/Cargo.toml --locked --test invocation_guard_cli --test invocation_cli
+```
+
+The scripted client uses temporary repositories and the generated hook
+arguments. It reads and hashes the recovered spec under the guard, runs a
+controller-issued check and writes the report. The suites also exercise
+refusals and missing evidence. They require no model and cannot establish
+whether a live client delivers a compact event.
 
 ## Native semantic reviewer
 

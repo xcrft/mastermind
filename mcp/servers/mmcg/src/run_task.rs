@@ -2012,8 +2012,9 @@ fn run_native_loop(
             &executing,
             &opts.invocation,
             feedback.as_ref(),
-        )
-        .and_then(|receipt| {
+        );
+        let receipt_published = invocation.is_ok();
+        let invocation = invocation.and_then(|receipt| {
             if receipt.success() {
                 Ok(receipt)
             } else {
@@ -2025,6 +2026,11 @@ fn run_native_loop(
         let invocation = match invocation {
             Ok(receipt) => receipt,
             Err(reason) => {
+                if receipt_published {
+                    eprintln!("Review invocation.json and the worktree for this attempt.");
+                } else {
+                    eprintln!("invocation.json may be missing, incomplete or stale. Review the current permission summary and worktree.");
+                }
                 if bounded_retry {
                     return stop_auto_repair(
                         repo_root,
@@ -2037,7 +2043,7 @@ fn run_native_loop(
                 if let Err(error) = save_state_in_repository(repo_root, state_path, &executing) {
                     eprintln!("error: persisting invocation failure: {error}");
                 }
-                eprintln!("Executor failed: {reason}. Review invocation.json before repeating the original --exec command.");
+                eprintln!("Executor failed: {reason}. Resolve the blocker before repeating the original --exec command.");
                 return Outcome::ExecFailed;
             }
         };

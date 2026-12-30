@@ -28,7 +28,7 @@ esac
 "#;
 
 const FAKE: &str = r#"#!/usr/bin/python3
-import json, os, pathlib, subprocess, sys
+import hashlib, json, os, pathlib, subprocess, sys
 args = sys.argv[1:]
 h = pathlib.Path(os.environ['HARNESS'])
 mode = (h / 'mode').read_text()
@@ -41,8 +41,31 @@ handler = settings['hooks']['PreToolUse'][0]['hooks'][0]
 hook = [handler['command']] + handler['args']
 root = pathlib.Path.cwd()
 manifest_path = pathlib.Path(hook[-1])
-manifest = json.loads(manifest_path.read_text())
-verify_command = next(iter(manifest['commands']))
+def prompt_block(tag):
+    return raw.split('<mastermind-' + tag + '-json>\n', 1)[1].split('\n</mastermind-' + tag + '-json>', 1)[0]
+verify_command = next(iter(json.loads(prompt_block('guard-commands'))))
+registration = settings['hooks']['SessionStart'][0]
+assert registration['matcher'] == 'compact'
+restore = registration['hooks'][0]
+restore_hook = [restore['command']] + restore['args']
+event = dict(hook_event_name='SessionStart', source='compact', session_id=session, cwd=str(root),
+             permission_mode='dontAsk', transcript_path='PRIVATE_TRANSCRIPT', session_title='PRIVATE_TITLE',
+             model='PRIVATE_MODEL')
+def compact(payload):
+    return subprocess.run(restore_hook, input=payload, text=True, capture_output=True, timeout=10)
+def refuse(payload):
+    p = compact(payload)
+    assert p.returncode == 2 and not p.stdout and p.stderr.strip() == 'invocation_restore_unavailable'
+def recover():
+    p = compact(json.dumps(event))
+    assert p.returncode == 0 and not p.stderr
+    output = json.loads(p.stdout)
+    context = output['hookSpecificOutput']['additionalContext']
+    assert output == {'hookSpecificOutput': {'hookEventName':'SessionStart', 'additionalContext':context}}
+    assert context == prompt_block('task-reference') and len(context.encode()) <= 8192
+    for secret in [str(root), session, 'PRIVATE_', 'Guard fixture', 'service.py', 'check.sh', verify_command]:
+        assert secret not in context
+    return json.loads(context)
 tools = ['Read', 'Edit', 'Write', 'Grep', 'Glob', 'Bash']
 def emit(v):
     print(json.dumps(v), flush=True)
@@ -64,7 +87,35 @@ def authorize(i, name, data, alter=None, emit_call=True):
 
 body = 'def keep():\n    return 2  # PRIVATE_TOOL_PAYLOAD\n'
 write = dict(file_path=str(root / 'service.py'), content=body)
-if mode in ['protected', 'outside', 'shell', 'shell_suffix', 'background', 'unknown_mcp', 'bad_session', 'stale_state', 'symlink', 'hardlink', 'duplicate_conflict', 'missing_hook', 'input_mismatch', 'missing_ledger']:
+if mode == 'refusals':
+    ledger = manifest_path.with_name('invocation.guard-decisions.json')
+    before = ledger.read_bytes()
+    for change in [dict(session_id='wrong'), dict(cwd=str(h)), dict(source='resume'), dict(hook_event_name='PreToolUse'),
+                   dict(agent_id='child'), dict(agent_type='reviewer'), dict(permission_mode='acceptEdits'),
+                   dict(transcript_path={}), dict(tool_input={})]:
+        refuse(json.dumps(dict(event, **change)))
+    refuse('{')
+    refuse('{"source":"startup",' + json.dumps(event)[1:])
+    refuse(json.dumps(dict(event, transcript_path='X' * 131072)))
+    state_path = manifest_path.with_name('state.json')
+    spec_path = manifest_path.with_name('spec.md')
+    receipt_path = manifest_path.with_name('invocation.json')
+    for path, patch in [(manifest_path, {'expires_at':0}), (manifest_path, {'commands':{}}),
+                        (state_path, {'status':'approved'}), (state_path, {'iteration':99}),
+                        (spec_path, None), (receipt_path, {'status':'passed'})]:
+        original = path.read_bytes()
+        path.write_bytes(original + b'changed' if patch is None else json.dumps(dict(json.loads(original), **patch)).encode())
+        refuse(json.dumps(event))
+        path.write_bytes(original)
+    receipt = json.loads(receipt_path.read_text())
+    receipt['agent']['role'] = 'reviewer'
+    receipt_path.write_text(json.dumps(receipt))
+    refuse(json.dumps(event))
+    assert ledger.read_bytes() == before
+    (h / 'refused').write_text('yes')
+elif mode == 'no_calls':
+    pass
+elif mode in ['protected', 'outside', 'shell', 'shell_suffix', 'background', 'unknown_mcp', 'bad_session', 'stale_state', 'symlink', 'hardlink', 'duplicate_conflict', 'missing_hook', 'input_mismatch', 'missing_ledger']:
     if mode == 'protected':
         data = dict(file_path=str(root / '.mastermind/tasks/001-guard/spec.md'), content='REPLACED')
         if authorize('blocked', 'Write', data): pathlib.Path(data['file_path']).write_text(data['content'])
@@ -108,7 +159,14 @@ if mode in ['protected', 'outside', 'shell', 'shell_suffix', 'background', 'unkn
         authorize('write', 'Write', write)
         (root / '.mastermind/tasks/001-guard/invocation.guard-decisions.json').unlink()
 else:
-    assert authorize('read', 'Read', dict(file_path=str(root / '.mastermind/tasks/001-guard/spec.md')))
+    reference = recover() if mode == 'recovery' else json.loads(prompt_block('task-reference'))
+    spec = root / reference['spec_path']
+    assert authorize('read', 'Read', dict(file_path=str(spec)))
+    assert hashlib.sha256(spec.read_bytes()).hexdigest() == reference['spec_sha256']
+    if mode == 'recovery':
+        assert recover() == reference
+        (h / 'reference.json').write_text(json.dumps(reference))
+        (h / 'compact.json').write_text(json.dumps(event))
     if authorize('write', 'Write', write): (root / 'service.py').write_text(body)
     if mode == 'duplicate_delivery': assert authorize('write', 'Write', write, emit_call=False)
     code = 99
@@ -116,8 +174,8 @@ else:
         p = subprocess.run(verify_command, shell=True, text=True, capture_output=True)
         (h / 'verification.json').write_text(p.stdout + p.stderr)
         code = p.returncode
-    report = dict(schema_version=1, spec='.mastermind/tasks/001-guard/spec.md', status='complete' if code == 0 else 'partial', phases=[], files_modified=['service.py'], claims=[], defects=[], verifications=[dict(cmd='./.mastermind/check.sh', result='pass' if code == 0 else 'fail', observed=dict(exit_code=code))])
-    data = dict(file_path=str(root / '.mastermind/tasks/001-guard/executor-report.md'), content=json.dumps(report))
+    report = dict(schema_version=1, spec=reference['spec_path'], status='complete' if code == 0 else 'partial', phases=[], files_modified=['service.py'], claims=[], defects=[], verifications=[dict(cmd='./.mastermind/check.sh', result='pass' if code == 0 else 'fail', observed=dict(exit_code=code))])
+    data = dict(file_path=str(spec.with_name('executor-report.md')), content=json.dumps(report))
     if authorize('report', 'Write', data): pathlib.Path(data['file_path']).write_text(data['content'])
 emit(dict(type='result', subtype='success', is_error=False, session_id=session, permission_denials=denials, result='PRIVATE_NATIVE_RESULT'))
 "#;
@@ -227,12 +285,16 @@ impl Fixture {
         command
     }
     fn execute(&self) -> Output {
+        self.execute_spec(SPEC)
+    }
+
+    fn execute_spec(&self, spec: &str) -> Output {
         // Each hook pins the test executable. Debug musl builds are much slower
         // on shared CI runners, especially with several fixtures in parallel.
         // Timeout behavior has its own invocation regression.
         self.cli(&[
             "run-task",
-            SPEC,
+            spec,
             "--exec",
             "--guarded-exec",
             "--exec-timeout",
@@ -279,6 +341,79 @@ impl Fixture {
 }
 
 #[test]
+fn compact_restores_the_bound_spec_and_replays_without_extra_tool_decisions() {
+    let f = Fixture::new("recovery");
+    let task = ".mastermind/tasks/013-other";
+    let spec = format!("{task}/spec.md");
+    fs::rename(
+        f.root.join(".mastermind/tasks/001-guard"),
+        f.root.join(task),
+    )
+    .unwrap();
+    let output = f.execute_spec(&spec);
+    success(&output);
+    let reference: Value =
+        serde_json::from_slice(&fs::read(f.harness.join("reference.json")).unwrap()).unwrap();
+    assert_eq!(reference["schema_version"], 1);
+    assert_eq!(reference["role"], "executor");
+    assert_eq!(reference["phase"], "executing");
+    assert_eq!(reference["spec_path"], spec);
+    let receipt = f.json(&format!("{task}/invocation.json"));
+    for key in ["baseline_oid", "iteration", "spec_sha256"] {
+        assert_eq!(reference[key], receipt["binding"][key]);
+    }
+    assert_eq!(receipt["mediation"]["allowed_calls"], 4);
+    assert_eq!(receipt["mediation"]["reconciled"], true);
+    assert_eq!(f.json(&format!("{task}/executor-report.md"))["spec"], spec);
+    assert_eq!(
+        f.json(&format!("{task}/verification/unit.json"))["status"],
+        "passed"
+    );
+    assert!(fs::read_to_string(f.root.join("service.py"))
+        .unwrap()
+        .contains("return 2"));
+    let late = f
+        .cli(&["invocation", "restore", "--manifest"])
+        .arg(f.root.join(task).join("invocation.guard.json"))
+        .stdin(fs::File::open(f.harness.join("compact.json")).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(late.status.code(), Some(2));
+    assert!(late.stdout.is_empty());
+}
+
+#[test]
+fn compact_refuses_invalid_events_and_binding_drift_without_decisions() {
+    let f = Fixture::new("refusals");
+    let output = f.execute();
+    assert!(!output.status.success());
+    assert!(f.harness.join("refused").exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("invocation_receipt_write_failed"));
+    assert!(stderr.contains("invocation.json may be missing, incomplete or stale"));
+    assert!(stderr.contains("current permission summary and worktree"));
+    assert!(!stderr.contains("Review invocation.json"));
+    assert_eq!(f.json(RECEIPT)["agent"]["role"], "reviewer");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("Executor permissions ").count(), 1);
+    assert!(stdout.contains("advertised=6 reported_denials=0 host_access=unknown guard=requested observed=0 allowed=0 denied=0 reconciliation=no_calls"), "{stdout}");
+    assert_eq!(f.json(LEDGER)["decisions"], json!({}));
+    assert!(fs::read_to_string(f.root.join("service.py"))
+        .unwrap()
+        .contains("return 1"));
+}
+
+#[test]
+fn an_empty_guard_ledger_does_not_demonstrate_mediation() {
+    let f = Fixture::new("no_calls");
+    let output = f.execute();
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("guard=requested observed=0 allowed=0 denied=0 reconciliation=no_calls"));
+    assert_eq!(f.json(RECEIPT)["status"], "passed");
+    assert!(!output.status.success());
+}
+
+#[test]
 fn guarded_executor_refuses_oversized_runner_before_native_effects() {
     let f = Fixture::new("positive");
     let binary = f._temp.path().join("oversized-mmcg");
@@ -305,6 +440,12 @@ fn guarded_executor_refuses_oversized_runner_before_native_effects() {
     let receipt = f.json(RECEIPT);
     assert_eq!(receipt["status"], "failed");
     assert_eq!(receipt["reason"], "invocation_guard_runner_too_large");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Review invocation.json"));
+    assert!(!stderr.contains("invocation.json may be missing"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.matches("Executor permissions ").count(), 1);
+    assert!(stdout.contains("advertised=unknown reported_denials=unknown host_access=unknown guard=requested observed=unknown allowed=unknown denied=unknown reconciliation=unknown"));
     assert_eq!(receipt["native"]["events"], 0);
     assert!(!f.harness.join("argv.json").exists());
     assert!(!f.root.join(MANIFEST).exists());
@@ -320,6 +461,13 @@ fn guarded_executor_reconciles_exact_calls_and_keeps_payloads_private() {
         let f = Fixture::new(mode);
         let output = f.execute();
         f.assert_success(&output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("requested=dontAsk"));
+        assert!(stdout.contains("advertised=6 reported_denials=0 host_access=unknown"));
+        assert!(
+            stdout.contains("guard=requested observed=4 allowed=4 denied=0 reconciliation=matched")
+        );
+        assert!(!stdout.contains("PRIVATE_"));
         let receipt = f.json(RECEIPT);
         assert_eq!(receipt["schema_version"], 2);
         assert_eq!(receipt["status"], "passed");
@@ -407,6 +555,11 @@ fn guarded_executor_denies_protected_outside_alias_and_unknown_actions_before_ef
             "{mode}: {receipt}"
         );
         assert_eq!(receipt["mediation"]["denied_calls"], 1, "{mode}: {receipt}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout
+            .contains("guard=requested observed=1 allowed=0 denied=1 reconciliation=incomplete"));
+        assert!(!stdout.contains("SHOULD_NOT_EXIST"));
+        assert!(!stdout.contains("mcp__unknown__write"));
         assert_eq!(
             receipt["mediation"]["allowed_calls"], 0,
             "{mode}: {receipt}"
@@ -437,10 +590,9 @@ fn guarded_executor_refuses_missing_mismatched_and_conflicting_mediation() {
         "missing_ledger",
     ] {
         let f = Fixture::new(mode);
-        assert!(
-            !f.execute().status.success(),
-            "unexpected success for {mode}"
-        );
+        let output = f.execute();
+        assert!(!output.status.success(), "unexpected success for {mode}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
         f.assert_started(mode);
         let receipt = f.json(RECEIPT);
         assert_ne!(receipt["status"], "passed", "{mode}");
@@ -450,6 +602,8 @@ fn guarded_executor_refuses_missing_mismatched_and_conflicting_mediation() {
             "{mode}: {receipt}"
         );
         if mode == "missing_ledger" {
+            assert!(stdout
+                .contains("observed=1 allowed=unknown denied=unknown reconciliation=incomplete"));
             assert!(receipt["mediation"]["allowed_calls"].is_null());
             assert!(receipt["mediation"]["denied_calls"].is_null());
         }
@@ -460,6 +614,7 @@ fn guarded_executor_refuses_missing_mismatched_and_conflicting_mediation() {
                 .unwrap()
                 .contains("return 2"));
             assert_eq!(receipt["reason"], "invocation_guard_mediation_incomplete");
+            assert!(stdout.contains("observed=1 allowed=0 denied=0 reconciliation=incomplete"));
             assert_eq!(receipt["mediation"]["allowed_calls"], 0);
             assert_eq!(receipt["mediation"]["denied_calls"], 0);
         }

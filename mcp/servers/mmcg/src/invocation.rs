@@ -24,6 +24,10 @@ pub fn guard_hook(manifest: &Path) -> Result<bool, String> {
     guard::hook(manifest)
 }
 
+pub fn restore_hook(manifest: &Path) -> Result<(), String> {
+    guard::restore(manifest)
+}
+
 pub(crate) fn require_native_runtime() -> Result<(), String> {
     if cfg!(unix) {
         Ok(())
@@ -1057,7 +1061,8 @@ pub(crate) fn execute_review_native(
                 input,
                 NativeRole::Reviewer,
                 None,
-            );
+            )
+            .terminal_result;
             if root.verify().is_err()
                 || resolve_executable(root.canonical_root()).ok().as_ref() != Some(&executable)
             {
@@ -1091,6 +1096,43 @@ pub(crate) fn execute_review_native(
     Err("invocation_runtime_unsupported_platform".into())
 }
 
+#[cfg(unix)]
+fn executor_permissions(
+    options: &InvocationOptions,
+    receipt: Option<&InvocationReceipt>,
+    reported_denials: Option<u64>,
+) -> String {
+    fn count(value: Option<usize>) -> String {
+        value.map_or_else(|| "unknown".into(), |n| n.to_string())
+    }
+
+    let init = receipt.and_then(|r| r.native.init.as_ref());
+    let denials = reported_denials.map_or_else(|| "unknown".into(), |n| n.to_string());
+    let mut line = format!(
+        "Executor permissions requested={} tools={} advertised={} reported_denials={denials} host_access=unknown",
+        executor_role(options).permission_mode(), TOOLS.join(","), count(init.map(|i| i.tools.len()))
+    );
+    if !options.guarded {
+        line.push_str(" guard=off");
+        return line;
+    }
+    let evidence = receipt.and_then(|r| r.mediation.as_ref());
+    let observed = init.and(evidence).map(|e| e.observed_calls);
+    let reconciliation = match (observed, evidence) {
+        (None, _) | (_, None) => "unknown",
+        (_, Some(e)) if !e.reconciled => "incomplete",
+        (Some(0), _) => "no_calls",
+        _ => "matched",
+    };
+    line.push_str(&format!(
+        " guard=requested observed={} allowed={} denied={} reconciliation={reconciliation}",
+        count(observed),
+        count(evidence.and_then(|e| e.allowed_calls)),
+        count(evidence.and_then(|e| e.denied_calls)),
+    ));
+    line
+}
+
 #[cfg(not(unix))]
 pub(crate) fn execute_with_feedback(
     _spec_path: &Path,
@@ -1112,17 +1154,24 @@ pub(crate) fn execute_with_feedback(
     options: &InvocationOptions,
     feedback: Option<&crate::auto_repair::Feedback>,
 ) -> Result<InvocationReceipt, String> {
-    let _local_lock = RUNNING.try_lock().map_err(|_| "invocation_busy")?;
-    let _cancellation = install_cancellation()?;
-    if !matches!(approved.status.as_str(), "approved" | "executing") {
-        return Err("invocation_preflight_required".into());
-    }
-    let task = task(spec_path, repo_root, approved)?;
-    let _lock = acquire_lock(&task, true)?;
     let role = executor_role(options);
-    let mut receipt = pending_receipt(&task.root, &task.binding, options, role)?;
+    let report_unobserved = |_: &String| println!("{}", executor_permissions(options, None, None));
+    let setup = || -> Result<_, String> {
+        let local_lock = RUNNING.try_lock().map_err(|_| "invocation_busy")?;
+        let cancellation = install_cancellation()?;
+        if !matches!(approved.status.as_str(), "approved" | "executing") {
+            return Err("invocation_preflight_required".into());
+        }
+        let task = task(spec_path, repo_root, approved)?;
+        let lock = acquire_lock(&task, true)?;
+        let receipt = pending_receipt(&task.root, &task.binding, options, role)?;
+        let expected = publish(&task, &receipt, expectation(&task)?)?;
+        Ok((local_lock, cancellation, task, lock, receipt, expected))
+    };
+    let (_local_lock, _cancellation, task, _lock, mut receipt, mut expected) =
+        setup().inspect_err(report_unobserved)?;
     let mut guarded = None;
-    let mut expected = publish(&task, &receipt, expectation(&task)?)?;
+    let mut reported_denials = None;
     let started = Instant::now();
     struct PreparedInput {
         executable: Executable,
@@ -1326,7 +1375,7 @@ pub(crate) fn execute_with_feedback(
             selection,
             context,
         }) => {
-            expected = publish(&task, &receipt, expected)?;
+            expected = publish(&task, &receipt, expected).inspect_err(report_unobserved)?;
             match crate::context::validate_delivery(
                 task.root.canonical_root(),
                 index_path,
@@ -1335,7 +1384,7 @@ pub(crate) fn execute_with_feedback(
                 &context,
             ) {
                 Ok(()) => {
-                    let _ = run_native(
+                    reported_denials = run_native(
                         &mut receipt,
                         &executable,
                         &version,
@@ -1343,7 +1392,8 @@ pub(crate) fn execute_with_feedback(
                         &input,
                         role,
                         guarded.as_ref(),
-                    );
+                    )
+                    .reported_denials;
                 }
                 Err(reason) => {
                     receipt.status = Status::InputChanged;
@@ -1365,8 +1415,20 @@ pub(crate) fn execute_with_feedback(
         receipt.reason = Some("invocation_interrupted".into());
     }
     receipt.duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    publish(&task, &receipt, expected)?;
+    let publication = publish(&task, &receipt, expected);
+    println!(
+        "{}",
+        executor_permissions(options, Some(&receipt), reported_denials)
+    );
+    publication?;
     Ok(receipt)
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct NativeOutput {
+    terminal_result: Option<String>,
+    reported_denials: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -1378,7 +1440,7 @@ fn run_native(
     input: &[u8],
     role: NativeRole,
     guarded: Option<&guard::Prepared>,
-) -> Option<String> {
+) -> NativeOutput {
     let mut args = native_args(receipt.options.max_turns, role);
     if let Some(guarded) = guarded {
         match guarded.args() {
@@ -1386,7 +1448,7 @@ fn run_native(
             Err(reason) => {
                 receipt.status = Status::Failed;
                 receipt.reason = Some(reason);
-                return None;
+                return NativeOutput::default();
             }
         }
     }
@@ -1455,11 +1517,10 @@ fn run_native(
             receipt.reason = Some(reason.into());
         }
     }
-    if receipt.success() {
-        protocol.terminal_result
-    } else {
-        None
+    if !receipt.success() {
+        protocol.output.terminal_result = None;
     }
+    protocol.output
 }
 
 /// Names a reviewer that stopped at its turn or schema-retry limit. Only the
@@ -1644,7 +1705,7 @@ struct Protocol {
     version: String,
     pending: Vec<u8>,
     observation: NativeObservation,
-    terminal_result: Option<String>,
+    output: NativeOutput,
     expected_session: Option<String>,
     guarded_calls: std::collections::BTreeMap<String, (String, String)>,
     reviewer_tools: ReviewerToolIds,
@@ -1694,7 +1755,7 @@ impl Protocol {
                 tool_errors: 0,
                 assistant_error: false,
             },
-            terminal_result: None,
+            output: NativeOutput::default(),
             expected_session: None,
             guarded_calls: std::collections::BTreeMap::new(),
             reviewer_tools: ReviewerToolIds::default(),
@@ -1894,19 +1955,19 @@ impl Protocol {
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .ok_or("invocation_native_result_invalid")?;
-                let denials = match event.get("permission_denials") {
-                    None => 0,
-                    Some(Value::Array(denials)) => denials.len() as u64,
+                self.output.reported_denials = match event.get("permission_denials") {
+                    None => None,
+                    Some(Value::Array(denials)) => Some(denials.len() as u64),
                     _ => return Err("invocation_native_result_invalid"),
                 };
                 if self.role == NativeRole::Reviewer && subtype == "success" {
-                    self.terminal_result = Some(reviewer_result(&event)?.into());
+                    self.output.terminal_result = Some(reviewer_result(&event)?.into());
                 }
                 self.observation.result = Some(NativeResult {
                     subtype: subtype.into(),
                     is_error,
                     session_id: session.into(),
-                    permission_denials: denials,
+                    permission_denials: self.output.reported_denials.unwrap_or_default(),
                     final_message_present: event
                         .get("result")
                         .and_then(Value::as_str)
@@ -2319,7 +2380,7 @@ mod tests {
         let report = "{\"status\":\"unsatisfied\",\"reason\":\"PRIVATE_TERMINAL_REVIEW\"}";
         event(&mut protocol, &terminal(report)).unwrap();
         protocol.finish().unwrap();
-        assert_eq!(protocol.terminal_result.as_deref(), Some(report));
+        assert_eq!(protocol.output.terminal_result.as_deref(), Some(report));
         let mut receipt = completed_receipt(NativeRole::Reviewer);
         // The semantic judgment is opaque to the native supervisor.
         assert!(review_receipt_valid(&receipt));
@@ -2780,7 +2841,7 @@ mod tests {
         let result = protocol.observation.result.as_ref().unwrap();
         assert_eq!(result.subtype, "error_max_turns");
         assert!(!result.final_message_present);
-        assert_eq!(protocol.terminal_result, None);
+        assert_eq!(protocol.output.terminal_result, None);
     }
 
     fn receipt_ending_with(subtype: &str, reason: Option<&str>) -> InvocationReceipt {

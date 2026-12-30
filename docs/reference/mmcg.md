@@ -866,11 +866,19 @@ be the installed binary with `["serve"]`, the `mastermind` launcher, or
 `--index`. `type` is absent or `stdio`, and `env` holds at most
 `MMCG_PROFILE_CLIENT`.
 
+A bundled read-only role that declares `capabilities.shell` and lists Bash
+gets `readonly_bash_declared` when its name and file bytes match the embedded
+role. This covers the auditor, feedback collector, investigator, security
+auditor and test auditor. The declaration explains the role's intended use.
+Host enforcement remains unknown. A custom or modified read-only role with
+Bash still gets `readonly_bash_capability`, even with a matching install
+manifest. Edit and Write remain errors on read-only roles.
+
 | Diagnostic codes | Kind |
 |---|---|
 | `layout_ambiguous`, `mmcg_server_scope_missing`, `mmcg_registration_missing`, `mcp_registration_entry_invalid`, `mmcg_wildcard_grant`, `mmcg_tool_unknown`, `mmcg_prompt_grant_missing`, `model_unsupported`, `effort_invalid`, `max_turns_invalid`, `tool_allowlist_invalid`, `required_skill_missing`, `readonly_mutation_capability`, `artifact_definition_conflict`, `workflow_declaration_limit_exceeded`, `writer_conflict` | Errors |
 | `installed_bundled_agent_stale`, `installed_manifest_missing`, `readonly_bash_capability` | Warnings |
-| `tool_grant_unreferenced`, `tools_unreachable`, `role_unconditional`, `official_bundled_agent_copy` | Informational |
+| `tool_grant_unreferenced`, `tools_unreachable`, `role_unconditional`, `official_bundled_agent_copy`, `readonly_bash_declared` | Informational |
 
 ## Optional SCIP semantic overlay
 

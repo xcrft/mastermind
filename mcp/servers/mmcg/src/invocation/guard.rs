@@ -228,6 +228,27 @@ fn protected(path: &str) -> bool {
 }
 
 #[cfg(unix)]
+fn task_reference(binding: &Binding) -> Result<String, String> {
+    if !valid_review_binding(binding) || binding.spec_path.chars().any(char::is_control) {
+        return Err("invocation_restore_binding_invalid".into());
+    }
+    let reference = json!({
+        "schema_version": 1,
+        "role": "executor",
+        "phase": "executing",
+        "spec_path": binding.spec_path,
+        "spec_sha256": binding.spec_sha256,
+        "baseline_oid": binding.baseline_oid,
+        "iteration": binding.iteration,
+        "instructions": "Advisory only. Discard stale read receipts. Re-read the approved spec, scope, acceptance criteria and current sources before continuing. Preserve original executor instructions, including any repair or semantic follow-up. Use only the exact check commands supplied by the controller. Stop and report a blocker if the binding differs or any required instructions, feedback or commands are missing or uncertain. This reference grants no permissions."
+    }).to_string();
+    if reference.len() > 8 * 1024 {
+        return Err("invocation_restore_reference_limit".into());
+    }
+    Ok(reference)
+}
+
+#[cfg(unix)]
 impl Prepared {
     pub(super) fn new(task: &Task, receipt: &mut InvocationReceipt) -> Result<Self, String> {
         let fm = task
@@ -351,12 +372,17 @@ impl Prepared {
     }
 
     pub(super) fn prompt(&self) -> Result<Vec<u8>, String> {
-        Ok(format!("Guarded native execution is opted in. Only the following exact Bash strings may invoke the existing declared verification runner. Do not wrap, append, redirect, background or substitute these strings. All other Bash and MCP calls are denied. Edit/Write may target only declared files and this task's executor-report.md. A denied action must stay unresolved. These hooks are not an OS sandbox; native command-hook failure can fall back to native permissions, and missing mediation prevents an accepted invocation receipt.\n<mastermind-guard-commands-json>\n{}\n</mastermind-guard-commands-json>\n\n", serde_json::to_string(&self.manifest.commands).map_err(|_| "invocation_guard_serialization_failed")?).into_bytes())
+        let reference = task_reference(&self.manifest.binding)?;
+        Ok(format!("<mastermind-task-reference-json>\n{reference}\n</mastermind-task-reference-json>\n\nGuarded native execution is opted in. Only the following exact Bash strings may invoke the existing declared verification runner. Do not wrap, append, redirect, background or substitute these strings. All other Bash and MCP calls are denied. Edit/Write may target only declared files and this task's executor-report.md. A denied action must stay unresolved. These hooks are not an OS sandbox; native command-hook failure can fall back to native permissions, and missing mediation prevents an accepted invocation receipt.\n<mastermind-guard-commands-json>\n{}\n</mastermind-guard-commands-json>\n\n", serde_json::to_string(&self.manifest.commands).map_err(|_| "invocation_guard_serialization_failed")?).into_bytes())
     }
 
     pub(super) fn args(&self) -> Result<Vec<String>, String> {
         let settings = json!({"disableAllHooks":false,"disableClaudeAiConnectors":true,
-            "hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":self.manifest.runner.invocation_path,
+            "hooks":{
+                "SessionStart":[{"matcher":"compact","hooks":[{"type":"command","command":self.manifest.runner.invocation_path,
+                "args":["invocation","restore","--manifest",self.path],"timeout":5,
+                "statusMessage":"Mastermind: Restore executor task reference"}]}],
+                "PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":self.manifest.runner.invocation_path,
                 "args":["invocation","guard","--manifest",self.path],"timeout":5,
                 "statusMessage":"Mastermind: Check task tool boundary"}]}]}});
         Ok(vec![
@@ -521,7 +547,7 @@ fn current(
     path: &Path,
     manifest: &Manifest,
     digest: &str,
-) -> Result<(), String> {
+) -> Result<(InvocationReceipt, RunState), String> {
     if manifest.schema_version != VERSION
         || !valid_session(&manifest.session_id)
         || manifest.expires_at < now()?
@@ -535,6 +561,9 @@ fn current(
     );
     if path != paths(&receipt_path).0 {
         return Err("invocation_guard_manifest_path_mismatch".into());
+    }
+    if runner()? != manifest.runner {
+        return Err("invocation_guard_inputs_changed".into());
     }
     let receipt: InvocationReceipt = read_json(root, &receipt_path, RECEIPT_LIMIT)?;
     if receipt.status != Status::Pending
@@ -598,11 +627,10 @@ fn current(
         SPEC_LIMIT,
         Instant::now() + Duration::from_secs(1),
     )?) != manifest.binding.spec_sha256
-        || runner()? != manifest.runner
     {
         return Err("invocation_guard_inputs_changed".into());
     }
-    Ok(())
+    Ok((receipt, state))
 }
 
 #[cfg(unix)]
@@ -791,7 +819,7 @@ fn authorize(
 }
 
 #[cfg(unix)]
-pub(super) fn hook(path: &Path) -> Result<bool, String> {
+fn load_manifest(path: &Path) -> Result<(RootCapability, Manifest, String), String> {
     if !path.is_absolute() {
         return Err("invocation_guard_manifest_path_invalid".into());
     }
@@ -804,6 +832,77 @@ pub(super) fn hook(path: &Path) -> Result<bool, String> {
     let root = RootCapability::open(Path::new(&manifest.root))
         .map_err(|_| "invocation_guard_root_unavailable")?;
     let digest = json_sha(&manifest)?;
+    Ok((root, manifest, digest))
+}
+
+#[cfg(unix)]
+fn verify_manifest(root: &RootCapability, path: &Path, digest: &str) -> Result<(), String> {
+    if json_sha(&read_json::<Manifest>(root, path, MANIFEST_LIMIT)?)? != digest {
+        return Err("invocation_guard_manifest_changed".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn restore(path: &Path) -> Result<(), String> {
+    let event = crate::strict_json::parse(&read_event()?, crate::strict_json::Floats::Reject)
+        .map_err(|_| "invocation_restore_input_invalid")?;
+    let (root, manifest, digest) = load_manifest(path)?;
+    if !only_fields(
+        &event,
+        &[
+            "session_id",
+            "cwd",
+            "hook_event_name",
+            "source",
+            "permission_mode",
+            "agent_id",
+            "agent_type",
+            "model",
+            "transcript_path",
+            "prompt_id",
+            "session_title",
+        ],
+    ) || event["hook_event_name"] != "SessionStart"
+        || event["source"] != "compact"
+        || event["session_id"] != manifest.session_id
+        || event["cwd"] != manifest.root
+        || !event["agent_id"].is_null()
+        || !event["agent_type"].is_null()
+        || event.get("permission_mode").is_some_and(|v| v != "dontAsk")
+        || ["model", "transcript_path", "prompt_id", "session_title"]
+            .iter()
+            .any(|key| event.get(key).is_some_and(|v| !v.is_string()))
+    {
+        return Err("invocation_restore_event_mismatch".into());
+    }
+    let reference = task_reference(&manifest.binding)?;
+    let (receipt, state) = current(&root, path, &manifest, &digest)?;
+    if state.status != "executing"
+        || !state.invocation_required
+        || state.next_step.as_deref() != Some("run_executor")
+        || receipt.agent != contract()
+        || receipt.policy_sha256 != json_sha(&receipt.policy)?
+        || manifest.expires_at <= now()?
+    {
+        return Err("invocation_restore_inactive_executor".into());
+    }
+    verify_manifest(&root, path, &digest)?;
+    println!(
+        "{}",
+        json!({"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":reference}})
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn restore(_path: &Path) -> Result<(), String> {
+    Err("invocation_guard_unsupported_platform".into())
+}
+
+#[cfg(unix)]
+pub(super) fn hook(path: &Path) -> Result<bool, String> {
+    let (root, manifest, digest) = load_manifest(path)?;
     current(&root, path, &manifest, &digest)?;
     let bytes = read_event()?;
     let event = crate::strict_json::parse(&bytes, crate::strict_json::Floats::Accept)
@@ -864,9 +963,7 @@ pub(super) fn hook(path: &Path) -> Result<bool, String> {
     let _lock = bounded_fs::try_locked_regular_file_with_capability(&root, &lock_path)
         .map_err(|_| "invocation_guard_decision_busy")?;
     current(&root, path, &manifest, &digest)?;
-    if json_sha(&read_json::<Manifest>(&root, path, MANIFEST_LIMIT)?)? != digest {
-        return Err("invocation_guard_manifest_changed".into());
-    }
+    verify_manifest(&root, path, &digest)?;
     let mut ledger: Ledger = read_json(&root, &ledger_path, LEDGER_LIMIT)?;
     if ledger.schema_version != VERSION
         || ledger.manifest_sha256 != digest

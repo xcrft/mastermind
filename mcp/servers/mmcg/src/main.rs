@@ -1001,6 +1001,10 @@ enum ReviewCmd {
 
 #[derive(Subcommand)]
 enum InvocationCmd {
+    Restore {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
     Guard {
         #[arg(long)]
         manifest: PathBuf,
@@ -3076,6 +3080,12 @@ fn run_cli_inner(
                 mmcg::setup::Outcome::Error | mmcg::setup::Outcome::RefusedOverwrite
             ) {
                 std::process::exit(1);
+            }
+        }
+        Cmd::Invocation(InvocationCmd::Restore { manifest }) => {
+            if mmcg::invocation::restore_hook(&manifest).is_err() {
+                eprintln!("invocation_restore_unavailable");
+                std::process::exit(2);
             }
         }
         Cmd::Invocation(InvocationCmd::Guard { manifest }) => {

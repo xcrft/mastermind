@@ -772,12 +772,17 @@ fn the_project_limits_are_the_executor_defaults_and_a_flag_wins() {
 fn successful_invocation_binds_exact_stdin_context_and_keeps_private_payloads_out_of_receipt() {
     let fixture = Fixture::new("repair");
     fixture.seed_private_preference();
-    assert_success(&fixture.execute(&[
+    let output = fixture.execute(&[
         "--profile-client",
         "invocation-test",
         "--exec-max-turns",
         "7",
-    ]));
+    ]);
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("requested=acceptEdits tools=Read,Edit,Write,Grep,Glob,Bash advertised=7 reported_denials=0 host_access=unknown guard=off"));
+    assert!(!stdout.contains("mcp__existing__reader"));
+    assert!(!stdout.contains("PRIVATE_"));
     let receipt = fixture.receipt();
     assert_eq!(receipt["status"], "passed", "{receipt}");
     assert_eq!(receipt["native"]["tool_errors"], 1);
@@ -1201,11 +1206,31 @@ fn native_denial_and_terminal_failures_cannot_enter_postflight_with_complete_rep
             "{next}"
         );
         if mode == "denial" {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("advertised=7 reported_denials=1 host_access=unknown guard=off")
+            );
+            assert!(!stdout.contains("PRIVATE_DENIED_COMMAND"));
+            assert!(!stdout.contains("private-denied-id"));
             assert_eq!(receipt["reason"], "invocation_native_permission_denied");
             assert_eq!(receipt["native"]["result"]["permission_denials"], 1);
             assert!(!receipt.to_string().contains("PRIVATE_DENIED_COMMAND"));
         }
     }
+}
+
+#[test]
+fn an_omitted_denial_array_is_unknown_even_on_a_successful_run() {
+    let fixture = Fixture::new("success");
+    fixture.stream(
+        "result.json",
+        json!({"type":"result", "subtype":"success", "is_error":false,
+        "session_id":"synthetic-native-session", "result":"PRIVATE_NATIVE_FINAL_MESSAGE"}),
+    );
+    let output = fixture.execute(&[]);
+    assert_success(&output);
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("advertised=7 reported_denials=unknown host_access=unknown guard=off"));
 }
 
 #[test]
@@ -1220,6 +1245,11 @@ fn malformed_missing_or_duplicate_native_protocol_never_counts_as_success() {
         let output = fixture.execute(&[]);
         assert!(!output.status.success(), "{mode}: {output:?}");
         assert_eq!(fixture.receipt()["status"], "protocol_error", "{mode}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("reported_denials=unknown"));
+        if mode == "missing_init" {
+            assert!(stdout.contains("advertised=unknown"));
+        }
     }
 }
 

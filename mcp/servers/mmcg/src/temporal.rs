@@ -2312,8 +2312,7 @@ mod tests {
 
     #[test]
     fn signature_drift_marks_exact_history_mentions_for_review() {
-        let path = tempfile::tempdir().unwrap().path().join("history.db");
-        let mut store = Store::open(path).unwrap();
+        let mut store = crate::store::test_support::TestStore::new();
         store
             .replace_project_history(&[crate::store::ProjectHistoryEntry {
                 path: ".mastermind/architecture/adr.md".to_string(),

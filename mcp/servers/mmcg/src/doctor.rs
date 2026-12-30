@@ -1832,8 +1832,8 @@ mod tests {
     #[test]
     fn profile_budget_check_is_ok_and_not_configured_without_a_grant() {
         // A fresh root has no settings or grant, so the check reads as not configured.
-        let root = tmp();
-        let check = check_profile_budget(&root);
+        let root = tempfile::tempdir().unwrap();
+        let check = check_profile_budget(root.path());
         assert_eq!(check.status, Status::Ok);
         assert!(check.message.contains("not configured"));
         assert!(check.hint.is_none());

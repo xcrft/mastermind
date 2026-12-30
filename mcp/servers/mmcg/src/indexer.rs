@@ -5186,16 +5186,52 @@ pub(crate) mod common {
         }
     }
 
-    /// Per-language temp file for extractor tests. `lang` keeps concurrently
-    /// running language suites from sharing a directory within one test binary.
     #[cfg(test)]
-    pub fn write_tmp(lang: &str, name: &str, content: &str) -> std::path::PathBuf {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!("mmcg-{lang}-test-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
+    pub struct TestSource {
+        path: std::path::PathBuf,
+        _directory: tempfile::TempDir,
+    }
+
+    #[cfg(test)]
+    impl std::ops::Deref for TestSource {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.path
+        }
+    }
+
+    #[cfg(test)]
+    pub fn write_tmp(lang: &str, name: &str, content: &str) -> TestSource {
+        let directory = tempfile::Builder::new().prefix(lang).tempdir().unwrap();
+        let path = directory.path().join(name);
         std::fs::write(&path, content).unwrap();
-        path
+        TestSource {
+            path,
+            _directory: directory,
+        }
+    }
+
+    #[test]
+    fn write_tmp_isolates_identical_names_and_cleans_up_on_return_and_unwind() {
+        let directory = {
+            let live = write_tmp("go", "main.go", "first");
+            assert_eq!(live.file_name().unwrap(), "main.go");
+
+            let panic = std::panic::catch_unwind(|| {
+                let other = write_tmp("go", "main.go", "second");
+                assert_eq!(std::fs::read_to_string(&*other).unwrap(), "second");
+                std::panic::panic_any(other.parent().unwrap().to_path_buf());
+            })
+            .unwrap_err();
+            let other_directory = panic
+                .downcast::<std::path::PathBuf>()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            assert!(!other_directory.try_exists().unwrap());
+            assert_eq!(std::fs::read_to_string(&*live).unwrap(), "first");
+            live.parent().unwrap().to_path_buf()
+        };
+        assert!(!directory.try_exists().unwrap());
     }
 }
 

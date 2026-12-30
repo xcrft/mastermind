@@ -3957,6 +3957,7 @@ mod tests {
         build_concept_current_with_tests, build_concept_review_current_with_contract,
         finish_concept_review_current,
     };
+    use crate::store::test_support::TestStore;
     use std::io::Cursor;
 
     fn unwrap_content(v: &serde_json::Value) -> serde_json::Value {
@@ -4200,9 +4201,7 @@ mod tests {
 
     #[test]
     fn malformed_json_gets_parse_error_with_null_id() {
-        let path = std::env::temp_dir().join("mmcg_mcp_parse_err.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let mut state = SessionState::Cold;
 
         let resp = handle_line(&mut state, &mut store, "{ not valid json")
@@ -4211,15 +4210,11 @@ mod tests {
         assert!(resp.result.is_none());
         let e = resp.error.expect("error payload present");
         assert_eq!(e.code, -32700);
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn notification_without_id_gets_no_reply() {
-        let path = std::env::temp_dir().join("mmcg_mcp_notif.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let mut state = SessionState::Cold;
 
         // Valid JSON-RPC notification (no `id`) — server stays silent.
@@ -4229,8 +4224,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"initialized"}"#,
         );
         assert!(none.is_none());
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -4474,9 +4467,7 @@ mod tests {
 
     #[test]
     fn lifecycle_rejects_side_effecting_notifications() {
-        let path = std::env::temp_dir().join("mmcg_mcp_lifecycle.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let mut state = SessionState::Cold;
 
         for line in [
@@ -4508,15 +4499,11 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"mmcg_status","arguments":{}}}"#,
         );
         assert!(none.is_none());
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn invalid_envelopes_have_stable_codes() {
-        let path = std::env::temp_dir().join("mmcg_mcp_invalid_envelopes.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let mut state = SessionState::Cold;
 
         let malformed = handle_line(&mut state, &mut store, "{raw repository data").unwrap();
@@ -4564,15 +4551,11 @@ mod tests {
             assert_eq!(error.code, -32602);
             assert!(!error.message.contains("private-repository-tool"));
         }
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn tool_errors_are_typed_and_sanitized() {
-        let path = std::env::temp_dir().join("mmcg_mcp_tool_errors.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let mut state = SessionState::Ready(ProtocolVersion::Current);
 
         let invalid = handle_request(
@@ -4602,16 +4585,11 @@ mod tests {
         assert!(!serde_json::to_string(&result)
             .unwrap()
             .contains("/path/that/does/not/exist"));
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn root_tools_without_an_index_say_index_missing() {
-        let path =
-            std::env::temp_dir().join(format!("mmcg_mcp_index_missing_{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         for (name, arguments) in [
             ("mmcg_change_impact", json!({ "since": "HEAD" })),
             ("mmcg_test_impact", json!({ "since": "HEAD" })),
@@ -4626,7 +4604,6 @@ mod tests {
             assert_eq!(result["isError"], true, "{name}");
             assert_eq!(unwrap_content(&result)["error"], "index_missing", "{name}");
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -4638,9 +4615,7 @@ mod tests {
         assert!(!handler_debug.contains(SENTINEL));
         assert!(!handler_debug.contains("downstream detail"));
 
-        let path = std::env::temp_dir().join("mmcg_mcp_raw_detail.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let params = json!({
             "name": "mmcg_symbols_changed_since",
             "arguments": { "git_ref": "HEAD", "root": SENTINEL }
@@ -4660,8 +4635,6 @@ mod tests {
             unwrap_content(&public_error.result.unwrap())["error"],
             "index_missing"
         );
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -5193,9 +5166,7 @@ mod tests {
 
     #[test]
     fn history_tool_returns_observed_retrieval_with_epistemic_contract() {
-        let path = std::env::temp_dir().join("mmcg_mcp_history.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         store
             .replace_project_history(&[crate::store::ProjectHistoryEntry {
                 path: "CONTEXT.md".into(),
@@ -5241,14 +5212,11 @@ mod tests {
             .iter()
             .any(|note| note == "zero_matches_do_not_prove_no_relevant_history"));
         assert!(result.get("document_graph").is_none());
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn task_tool_uses_history_inventory_and_reports_coverage() {
-        let path = std::env::temp_dir().join("mmcg_mcp_tasks.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         store
             .replace_project_history(&[
                 crate::store::ProjectHistoryEntry {
@@ -5295,7 +5263,6 @@ mod tests {
             .unwrap()
             .iter()
             .any(|note| note == "zero_matches_do_not_prove_no_relevant_history"));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -5377,9 +5344,7 @@ mod tests {
 
     #[test]
     fn serve_io_bounds_frames_and_flushes_once() {
-        let path = std::env::temp_dir().join("mmcg_mcp_serve_io.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let input = "\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"params\":{}}\n".to_string();
         let mut output = CountingWriter::default();
         serve_io(&mut store, Cursor::new(input.into_bytes()), &mut output).unwrap();
@@ -5405,8 +5370,6 @@ mod tests {
             oversized_output.bytes.split(|byte| *byte == b'\n').count() - 1,
             1
         );
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -5432,15 +5395,11 @@ mod tests {
 
         // End to end through `serve_io` (owned, `Send + 'static` source, as
         // the reader thread requires): exactly one flushed error response.
-        let path = std::env::temp_dir().join("mmcg_mcp_counting_reader.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let mut output = CountingWriter::default();
         serve_io(&mut store, Cursor::new(bytes), &mut output).unwrap();
         assert_eq!(output.flushes, 1);
         assert_eq!(output.bytes.split(|byte| *byte == b'\n').count() - 1, 1);
-
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -7150,9 +7109,7 @@ mod checks {
 
     #[test]
     fn impact_tools_validate_depth_top_and_root() {
-        let path = std::env::temp_dir().join("mmcg-mcp-impact-validation.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         for (argument, value) in [
             ("depth", json!(0)),
             ("depth", json!(6)),
@@ -7180,7 +7137,6 @@ mod checks {
         assert_eq!(order[map + 2], "mmcg_change_impact");
         assert_eq!(order[map + 3], "mmcg_brief");
         assert_eq!(order[map + 4], "mmcg_test_impact");
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -7250,9 +7206,7 @@ mod checks {
 
     #[test]
     fn map_tool_rejects_wrong_typed_optional_arguments() {
-        let path = std::env::temp_dir().join("mmcg_mcp_map_types.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let cases = [
             ("path", json!(null)),
             ("path", json!(true)),
@@ -7302,7 +7256,6 @@ mod checks {
                 }
             }
         }
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -8825,9 +8778,7 @@ mod checks {
 
     #[test]
     fn work_budget_zero_covers_every_graph_tool() {
-        let path = std::env::temp_dir().join("mmcg_mcp_zero_budget_coverage.db");
-        let _ = std::fs::remove_file(&path);
-        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         // A budget that is already exhausted at install time — short-circuits
         // before the handler runs at all, so this doesn't depend on any
         // particular tool's query being slow enough to trip mid-flight.
@@ -8852,7 +8803,6 @@ mod checks {
                 tool.name
             );
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     const INITIALIZE_LINE: &str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#;

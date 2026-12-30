@@ -1177,7 +1177,7 @@ mod tests {
     use crate::git::{
         validate_working_tree_snapshot_controlled, CHANGE_FILE_LIMIT, GIT_OUTPUT_LIMIT,
     };
-    use std::env;
+    use crate::store::test_support::TestStore;
     use std::fs;
 
     #[test]
@@ -1255,42 +1255,12 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    struct IndexedWorktree {
-        store: Option<Store>,
-        db: std::path::PathBuf,
-    }
-
-    impl IndexedWorktree {
-        fn store(&self) -> &Store {
-            self.store.as_ref().expect("fixture store")
-        }
-    }
-
-    impl Drop for IndexedWorktree {
-        fn drop(&mut self) {
-            drop(self.store.take());
-            let _ = fs::remove_file(&self.db);
-            let _ = fs::remove_file(format!("{}-wal", self.db.display()));
-            let _ = fs::remove_file(format!("{}-shm", self.db.display()));
-        }
-    }
-
-    fn indexed_worktree(dir: &Path) -> IndexedWorktree {
-        static NEXT_DB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let suffix = NEXT_DB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let db = env::temp_dir().join(format!(
-            "mmcg-diff-store-{}-{suffix}.db",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&db);
-        let mut store = Store::open(&db).unwrap();
+    fn indexed_worktree(dir: &Path) -> TestStore {
+        let mut store = TestStore::new();
         crate::indexer::Indexer::new(dir)
             .index_all(&mut store, true)
             .unwrap();
-        IndexedWorktree {
-            store: Some(store),
-            db,
-        }
+        store
     }
 
     #[test]
@@ -1305,7 +1275,7 @@ mod tests {
         write(&dir, "unstaged.py", "def unstaged():\n    return 2\n");
         write(&dir, "untracked.py", "def untracked():\n    return 3\n");
         let store = indexed_worktree(&dir);
-        let changed = symbols_changed_in_worktree(store.store(), &dir, "HEAD").unwrap();
+        let changed = symbols_changed_in_worktree(&store, &dir, "HEAD").unwrap();
         let paths: Vec<_> = changed
             .files
             .iter()
@@ -1337,14 +1307,14 @@ mod tests {
         let store = indexed_worktree(&dir);
 
         // The commit range is empty by construction — the trap this exists for.
-        let committed = symbols_changed_since(store.store(), &dir, "baseline").unwrap();
+        let committed = symbols_changed_since(&store, &dir, "baseline").unwrap();
         assert!(
             committed.files_in_diff.is_empty(),
             "baseline..HEAD must be empty here: {:?}",
             committed.files_in_diff
         );
 
-        let diff = symbols_changed_since_worktree(store.store(), &dir, "baseline").unwrap();
+        let diff = symbols_changed_since_worktree(&store, &dir, "baseline").unwrap();
         assert_eq!(
             diff.git_ref, "baseline",
             "label is the caller's ref, not an oid"
@@ -1376,8 +1346,8 @@ mod tests {
         run(&dir, &["commit", "-q", "-m", "baseline"]);
         write(&dir, "line\nbreak.py", "def unusual():\n    pass\n");
         let store = indexed_worktree(&dir);
-        let first = symbols_changed_in_worktree(store.store(), &dir, "HEAD").unwrap();
-        let second = symbols_changed_in_worktree(store.store(), &dir, "HEAD").unwrap();
+        let first = symbols_changed_in_worktree(&store, &dir, "HEAD").unwrap();
+        let second = symbols_changed_in_worktree(&store, &dir, "HEAD").unwrap();
         assert_eq!(first.files, second.files);
         assert_eq!(first.files[0].path, "line\nbreak.py");
         fs::remove_dir_all(&dir).ok();
@@ -1402,7 +1372,7 @@ mod tests {
             .unwrap();
 
         let store = indexed_worktree(&dir);
-        let changed = symbols_changed_in_worktree(store.store(), &dir, "HEAD").unwrap();
+        let changed = symbols_changed_in_worktree(&store, &dir, "HEAD").unwrap();
 
         assert_eq!(changed.files.len(), 1);
         assert_eq!(changed.files[0].path, "asset.bin");
@@ -1562,15 +1532,15 @@ fn stable() {}
                 assert_eq!(change.new_signature.as_deref(), Some(new));
             }
         };
-        let worktree = symbols_changed_in_worktree(indexed.store(), &dir, "baseline").unwrap();
+        let worktree = symbols_changed_in_worktree(&indexed, &dir, "baseline").unwrap();
         assert_changes(&worktree.diff);
         assert!(worktree.body_changed.is_empty());
         assert_eq!(worktree.files.len(), 1);
-        assert_changes(&symbols_changed_since_worktree(indexed.store(), &dir, "baseline").unwrap());
+        assert_changes(&symbols_changed_since_worktree(&indexed, &dir, "baseline").unwrap());
 
         run(&dir, &["add", "src/lib.rs"]);
         run(&dir, &["commit", "-q", "-m", "attributes only"]);
-        assert_changes(&symbols_changed_since(indexed.store(), &dir, "baseline").unwrap());
+        assert_changes(&symbols_changed_since(&indexed, &dir, "baseline").unwrap());
         drop(indexed);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1685,14 +1655,14 @@ def body_only(): return 2
                 assert_eq!(change.new_signature.as_deref(), Some(new), "{name}");
             }
         };
-        let worktree = symbols_changed_in_worktree(indexed.store(), &dir, "baseline").unwrap();
+        let worktree = symbols_changed_in_worktree(&indexed, &dir, "baseline").unwrap();
         assert_changes(&worktree.diff);
         assert_eq!(worktree.body_changed.len(), 1);
         assert_eq!(worktree.body_changed[0].name, "body_only");
-        assert_changes(&symbols_changed_since_worktree(indexed.store(), &dir, "baseline").unwrap());
+        assert_changes(&symbols_changed_since_worktree(&indexed, &dir, "baseline").unwrap());
         run(&dir, &["add", "tests/test_values.py"]);
         run(&dir, &["commit", "-q", "-m", "decorators and body"]);
-        assert_changes(&symbols_changed_since(indexed.store(), &dir, "baseline").unwrap());
+        assert_changes(&symbols_changed_since(&indexed, &dir, "baseline").unwrap());
         drop(indexed);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1728,7 +1698,7 @@ def body_only(): return 2
                     assert_eq!(change.new_signature.as_deref(), Some("def run(self, flag=False)"));
                 }
             };
-            let worktree = symbols_changed_in_worktree(indexed.store(), &dir, "baseline").unwrap();
+            let worktree = symbols_changed_in_worktree(&indexed, &dir, "baseline").unwrap();
             assert_diff(&worktree.diff);
             assert_eq!(worktree.body_changed.len(), usize::from(body_line.is_some()), "{label}: {worktree:?}");
             if let Some(line) = body_line {
@@ -1736,10 +1706,10 @@ def body_only(): return 2
                 assert_eq!(worktree.body_changed[0].kind, "method");
                 assert_eq!(worktree.body_changed[0].line, line);
             }
-            assert_diff(&symbols_changed_since_worktree(indexed.store(), &dir, "baseline").unwrap());
+            assert_diff(&symbols_changed_since_worktree(&indexed, &dir, "baseline").unwrap());
             run(&dir, &["add", "service.py"]);
             run(&dir, &["commit", "-q", "-m", "current"]);
-            assert_diff(&symbols_changed_since(indexed.store(), &dir, "baseline").unwrap());
+            assert_diff(&symbols_changed_since(&indexed, &dir, "baseline").unwrap());
             drop(indexed);
             fs::remove_dir_all(dir).unwrap();
         }
@@ -1827,7 +1797,7 @@ def body_only(): return 2
             &baseline.replace("return 2", "return 3"),
         );
         let indexed = indexed_worktree(&dir);
-        let changed = symbols_changed_in_worktree(indexed.store(), &dir, "HEAD").unwrap();
+        let changed = symbols_changed_in_worktree(&indexed, &dir, "HEAD").unwrap();
         assert!(changed.diff.signature_changed.is_empty());
         assert_eq!(changed.body_changed.len(), 1);
         assert_eq!(changed.body_changed[0].name, "helper");
@@ -1859,12 +1829,12 @@ def body_only(): return 2
             assert_eq!(change.old_signature.as_deref(), Some("class Service"));
             assert_eq!(change.new_signature.as_deref(), Some("class Service(Base)"));
         };
-        let worktree = symbols_changed_in_worktree(indexed.store(), &dir, "baseline").unwrap();
+        let worktree = symbols_changed_in_worktree(&indexed, &dir, "baseline").unwrap();
         assert_diff(&worktree.diff);
         assert!(worktree.body_changed.is_empty());
         run(&dir, &["add", "service.py"]);
         run(&dir, &["commit", "-q", "-m", "change parent header"]);
-        assert_diff(&symbols_changed_since(indexed.store(), &dir, "baseline").unwrap());
+        assert_diff(&symbols_changed_since(&indexed, &dir, "baseline").unwrap());
         drop(indexed);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1890,10 +1860,10 @@ def body_only(): return 2
             assert_eq!(diff.added[0].name, "run");
             assert_eq!(diff.added[0].line, 6);
         };
-        assert_diff(&symbols_changed_since_worktree(indexed.store(), &dir, "baseline").unwrap());
+        assert_diff(&symbols_changed_since_worktree(&indexed, &dir, "baseline").unwrap());
         run(&dir, &["add", "src/lib.rs"]);
         run(&dir, &["commit", "-q", "-m", "move override"]);
-        assert_diff(&symbols_changed_since(indexed.store(), &dir, "baseline").unwrap());
+        assert_diff(&symbols_changed_since(&indexed, &dir, "baseline").unwrap());
         drop(indexed);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1986,7 +1956,7 @@ def body_only(): return 2
         );
         let indexed = indexed_worktree(&dir);
 
-        let changed = symbols_changed_in_worktree(indexed.store(), &dir, "HEAD").unwrap();
+        let changed = symbols_changed_in_worktree(&indexed, &dir, "HEAD").unwrap();
         assert_eq!(changed.body_changed.len(), 1);
         assert_eq!(changed.body_changed[0].name, "method");
         assert_eq!(changed.body_changed[0].kind, "method");
@@ -1995,8 +1965,7 @@ def body_only(): return 2
             .iter()
             .any(|symbol| symbol.name == "Service"));
 
-        let response =
-            crate::queries::change_impact(indexed.store(), &dir, "HEAD", 3, 100).unwrap();
+        let response = crate::queries::change_impact(&indexed, &dir, "HEAD", 3, 100).unwrap();
         let body_seeds = response
             .changes
             .symbols
@@ -2054,8 +2023,8 @@ def body_only(): return 2
         run(&dir, &["add", "-A"]);
         run(&dir, &["commit", "-q", "-m", "baseline"]);
         let store = indexed_worktree(&dir);
-        let error = symbols_changed_in_worktree(store.store(), &dir, "missing-super-secret-ref")
-            .unwrap_err();
+        let error =
+            symbols_changed_in_worktree(&store, &dir, "missing-super-secret-ref").unwrap_err();
         assert_eq!(error.to_string(), "invalid_ref");
         assert!(!error.to_string().contains("secret-ref"));
         fs::remove_dir_all(&dir).ok();
@@ -2068,7 +2037,7 @@ def body_only(): return 2
         run(&dir, &["add", "-A"]);
         run(&dir, &["commit", "-q", "-m", "baseline"]);
         let store = indexed_worktree(&dir);
-        let error = symbols_changed_in_worktree(store.store(), &dir, "--help").unwrap_err();
+        let error = symbols_changed_in_worktree(&store, &dir, "--help").unwrap_err();
         assert_eq!(error, WorkingTreeDiffError::InvalidRef);
         fs::remove_dir_all(&dir).ok();
     }
@@ -2082,7 +2051,7 @@ def body_only(): return 2
         run(&dir, &["config", "diff.external", "/definitely/missing"]);
         write(&dir, "x.py", "def x():\n    return 2\n");
         let store = indexed_worktree(&dir);
-        let changed = symbols_changed_in_worktree(store.store(), &dir, "HEAD").unwrap();
+        let changed = symbols_changed_in_worktree(&store, &dir, "HEAD").unwrap();
         assert_eq!(changed.files.len(), 1);
         fs::remove_dir_all(&dir).ok();
     }

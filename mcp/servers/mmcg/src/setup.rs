@@ -3415,7 +3415,8 @@ mod tests {
 
     #[test]
     fn client_scope_matrix_rejects_invalid_combinations_before_io() {
-        let root = tmp("matrix").join("does-not-exist");
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("does-not-exist");
         let invalid = [
             Request {
                 client: Client::Codex,

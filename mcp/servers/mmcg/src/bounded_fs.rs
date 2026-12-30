@@ -2935,12 +2935,7 @@ mod tests {
                 let root = RootCapability::open(&path).unwrap();
                 root.verify().unwrap();
             }
-            let mut deep = parent.path().canonicalize().unwrap();
-            while deep.components().count() < 40 {
-                deep.push("d");
-            }
-            std::fs::create_dir_all(&deep).unwrap();
-            std::fs::write(deep.join("file.txt"), b"safe").unwrap();
+            let deep = std::env::current_dir().unwrap();
             unsafe {
                 let mut limit = std::mem::zeroed();
                 assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
@@ -2964,12 +2959,19 @@ mod tests {
             return;
         }
         use std::os::unix::process::CommandExt;
+        let parent = tempfile::tempdir().unwrap();
+        let mut deep = parent.path().canonicalize().unwrap();
+        while deep.components().count() < 40 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("file.txt"), b"safe").unwrap();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args([
             "--exact",
             "bounded_fs::tests::retained_root_capabilities_release_descriptors_on_drop",
         ]);
-        command.env(CHILD, "1");
+        command.current_dir(deep).env(CHILD, "1");
         unsafe {
             command.pre_exec(|| {
                 let mut limit = std::mem::zeroed();
@@ -2990,6 +2992,7 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        parent.close().unwrap();
     }
 
     #[cfg(unix)]

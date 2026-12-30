@@ -3594,25 +3594,42 @@ fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(value)
 }
 
+#[derive(Clone, Copy)]
+enum IndexOpen {
+    Writable,
+    ManagedServe,
+}
+
+impl IndexOpen {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Writable => "writable index",
+            Self::ManagedServe => "managed index",
+        }
+    }
+}
+
 fn validate_writable_sidecars(
     root: &crate::bounded_fs::RootCapability,
     db_path: &Path,
+    mode: IndexOpen,
 ) -> SqlResult<()> {
+    use crate::bounded_fs::{self, ReadControl};
+
     for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = sqlite_sidecar_path(db_path, suffix);
-        match crate::bounded_fs::inspect_direct_regular_file_identity_with_capability(
-            root,
-            &sidecar,
-            crate::bounded_fs::ReadControl::default(),
-        ) {
-            Ok(_) => {}
-            Err(error) => {
-                return Err(sqlite_bounded_error(
-                    "inspect writable index sidecar",
-                    error,
-                ));
+        let result = match (mode, suffix) {
+            (IndexOpen::ManagedServe, "-wal" | "-shm") => {
+                bounded_fs::validate_initializing_sidecar(root, &sidecar, ReadControl::default())
             }
-        }
+            _ => bounded_fs::inspect_direct_regular_file_identity_with_capability(
+                root,
+                &sidecar,
+                ReadControl::default(),
+            )
+            .map(|_| ()),
+        };
+        result.map_err(|error| sqlite_bounded_error("inspect writable index sidecar", error))?;
     }
     root.verify()
         .map_err(|error| sqlite_bounded_error("verify writable index sidecars", error))
@@ -3859,7 +3876,7 @@ fn copy_index_snapshot(
         database: source_file_state(&root, &absolute, control)?,
         wal: optional_source_file_state(&root, &sqlite_sidecar_path(&absolute, "-wal"), control)?,
     };
-    validate_writable_sidecars(&root, &absolute)?;
+    validate_writable_sidecars(&root, &absolute, IndexOpen::Writable)?;
     let expected_bytes = before
         .database
         .len
@@ -3937,7 +3954,7 @@ fn copy_index_snapshot(
         database: source_file_state(&root, &absolute, control)?,
         wal: optional_source_file_state(&root, &sqlite_sidecar_path(&absolute, "-wal"), control)?,
     };
-    validate_writable_sidecars(&root, &absolute)?;
+    validate_writable_sidecars(&root, &absolute, IndexOpen::Writable)?;
     verify_sqlite_main_file_identity(&source, before.database.identity)?;
     if after == before {
         return Ok((snapshot_dir, snapshot, before));
@@ -4791,9 +4808,10 @@ fn open_verified_index(
     parent: &crate::bounded_fs::RootCapability,
     path: &Path,
     existing: Option<crate::bounded_fs::StableFileIdentity>,
-    label: &str,
+    mode: IndexOpen,
 ) -> SqlResult<(Connection, crate::bounded_fs::StableFileIdentity)> {
-    validate_writable_sidecars(parent, path)?;
+    validate_writable_sidecars(parent, path, mode)?;
+    let label = mode.label();
     let expected = match existing {
         Some(identity) => identity,
         None => {
@@ -4829,13 +4847,13 @@ fn verify_opened_index(
     parent: &crate::bounded_fs::RootCapability,
     store: &Store,
     expected: crate::bounded_fs::StableFileIdentity,
-    label: &str,
+    mode: IndexOpen,
 ) -> SqlResult<()> {
-    if !inspect_opened_index(parent, store.db_path(), label)?.same_object(expected) {
+    if !inspect_opened_index(parent, store.db_path(), mode.label())?.same_object(expected) {
         return Err(sqlite_snapshot_changed());
     }
     verify_sqlite_main_file_identity(&store.conn, expected)?;
-    validate_writable_sidecars(parent, store.db_path())
+    validate_writable_sidecars(parent, store.db_path(), mode)
 }
 
 fn inspect_opened_index(
@@ -4948,25 +4966,7 @@ impl Store {
                 );
             }
         }
-        let (connection, expected_identity) =
-            open_verified_index(&state, &expected, existing_identity, "managed index")?;
-        root.verify()
-            .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
-        connection.execute_batch(WRITER_PRAGMAS)?;
-        let mut store = Self::from_connection(
-            connection,
-            expected,
-            None,
-            None,
-            Arc::new(AtomicU8::new(INTERRUPT_NONE)),
-        )?;
-        store.managed_root = Some(root.canonical_root().to_path_buf());
-        store.serve_root = Some(root.canonical_root().to_path_buf());
-        store.init_schema()?;
-        root.verify()
-            .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
-        verify_opened_index(&state, &store, expected_identity, "managed index")?;
-        Ok(store)
+        Self::open_managed_serve_index(root, state, existing_identity, expected)
     }
 
     fn open_managed_serve_index(
@@ -4975,8 +4975,12 @@ impl Store {
         existing_identity: Option<crate::bounded_fs::StableFileIdentity>,
         expected: PathBuf,
     ) -> SqlResult<Self> {
-        let (connection, expected_identity) =
-            open_verified_index(&state, &expected, existing_identity, "managed index")?;
+        let (connection, expected_identity) = open_verified_index(
+            &state,
+            &expected,
+            existing_identity,
+            IndexOpen::ManagedServe,
+        )?;
         root.verify()
             .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
         connection.execute_batch(WRITER_PRAGMAS)?;
@@ -4992,7 +4996,7 @@ impl Store {
         store.init_schema()?;
         root.verify()
             .map_err(|error| sqlite_bounded_error("verify managed repository root", error))?;
-        verify_opened_index(&state, &store, expected_identity, "managed index")?;
+        verify_opened_index(&state, &store, expected_identity, IndexOpen::ManagedServe)?;
         Ok(store)
     }
 
@@ -5110,7 +5114,7 @@ impl Store {
             .ok_or_else(sqlite_snapshot_changed)?;
         }
         let (conn, expected_identity) =
-            open_verified_index(&parent, &db_path, existing_identity, "writable index")?;
+            open_verified_index(&parent, &db_path, existing_identity, IndexOpen::Writable)?;
         conn.execute_batch(WRITER_PRAGMAS)?;
         let store = Self::from_connection(
             conn,
@@ -5124,7 +5128,7 @@ impl Store {
         } else {
             refuse_newer_index(&store.conn)?;
         }
-        verify_opened_index(&parent, &store, expected_identity, "writable index")?;
+        verify_opened_index(&parent, &store, expected_identity, IndexOpen::Writable)?;
         Ok(store)
     }
 
@@ -5285,7 +5289,7 @@ impl Store {
         )
         .map_err(|error| sqlite_bounded_error("inspect temporal index snapshot", error))?
         .identity;
-        validate_writable_sidecars(&snapshot_root, &snapshot_path)?;
+        validate_writable_sidecars(&snapshot_root, &snapshot_path, IndexOpen::Writable)?;
         let conn = Connection::open_with_flags(
             &snapshot_path,
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -5308,7 +5312,7 @@ impl Store {
             return Err(sqlite_snapshot_changed());
         }
         conn.execute_batch(WRITER_PRAGMAS)?;
-        validate_writable_sidecars(&snapshot_root, &snapshot_path)?;
+        validate_writable_sidecars(&snapshot_root, &snapshot_path, IndexOpen::Writable)?;
         // Sharing the marker lets the request's cancel handle stop work here.
         let snapshot = Self::from_connection(
             conn,

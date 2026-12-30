@@ -19,12 +19,15 @@ mod unix {
     const SPEC: &str = ".mastermind/tasks/001-receipts/spec.md";
     const REPORT: &str = ".mastermind/tasks/001-receipts/executor-report.md";
     const RECEIPT: &str = ".mastermind/tasks/001-receipts/verification/unit.json";
+    const FAILURE_LOG: &str = ".mastermind/tasks/001-receipts/verification/unit.failure.log";
     const STATE: &str = ".mastermind/tasks/001-receipts/state.json";
     const HISTORY: &str = ".mastermind/tasks/001-receipts/history-review.md";
     const PROBE: &str = r##"#!/bin/sh
 case "$1" in
   success) printf 'proof\n'; printf run > .mastermind/ran ;;
   fail) printf 'failed\n' >&2; exit 7 ;;
+  diagnostic) printf 'test parser ... FAILED\n'; printf 'token=synthetic-fixture-only\nwrong result\n' >&2; exit 7 ;;
+  fail-changing) printf 'changed\n' > service.py; printf 'inconsistent\n'; exit 7 ;;
   switch) if test -f .mastermind/block; then sleep 30 & printf '%s' "$!" > .mastermind/child; printf '%s' "$$" > .mastermind/started; wait; fi; if test -f .mastermind/fail; then exit 7; fi; printf 'proof\n' ;;
   args) shift; printf '%s\n' "$@" ;;
   sleep) sleep 30 & child=$!; printf '%s' "$child" > .mastermind/child; printf '%s' "$$" > .mastermind/started; wait ;;
@@ -136,7 +139,14 @@ esac
             self.refresh();
         }
         fn verify(&self) -> (Output, Value) {
-            let output = self.run(&["verification", "run", SPEC, "--id", "unit", "--json"]);
+            self.verify_with(&[])
+        }
+        fn verify_with(&self, options: &[&str]) -> (Output, Value) {
+            let output = self
+                .cli(&["verification", "run", SPEC, "--id", "unit", "--json"])
+                .args(options)
+                .output()
+                .unwrap();
             let receipt = serde_json::from_slice(&output.stdout)
                 .unwrap_or_else(|error| panic!("{error}: {output:?}"));
             (output, receipt)
@@ -596,6 +606,129 @@ exec /usr/bin/git "$@"
         assert_eq!(receipt["attempt"], 2);
         assert_receipt_broken(&fixture);
         assert!(!fixture.post().status.success());
+    }
+
+    #[test]
+    fn failure_log_is_private_opt_in_and_keeps_raw_streams_out_of_evidence() {
+        let fixture = Fixture::new("diagnostic", 10);
+        fixture.prepare();
+        let path = fixture.path(FAILURE_LOG);
+        let (_, default) = fixture.verify();
+        assert_eq!(default["status"], "failed");
+        assert!(!path.exists());
+
+        let (output, receipt) = fixture.verify_with(&["--failure-log"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(receipt["status"], "failed");
+        assert_eq!(receipt["exit_code"], 7);
+        assert_eq!(receipt["stdout"], default["stdout"]);
+        assert_eq!(receipt["stderr"], default["stderr"]);
+        assert_eq!(
+            receipt["stderr"]["sha256"],
+            mmcg::hex::sha256(b"token=synthetic-fixture-only\nwrong result\n")
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains(FAILURE_LOG));
+        for bytes in [
+            output.stdout,
+            output.stderr,
+            fs::read(fixture.path(RECEIPT)).unwrap(),
+        ] {
+            let text = String::from_utf8(bytes).unwrap();
+            for content in ["test parser", "wrong result", "synthetic-fixture-only"] {
+                assert!(!text.contains(content));
+            }
+        }
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("test parser ... FAILED"));
+        assert!(text.contains("wrong result"));
+        assert!(text.contains("[redacted]"));
+        assert!(!text.contains("synthetic-fixture-only"));
+
+        fs::remove_file(fixture.path(".mastermind/probe.sh")).unwrap();
+        let (_, blocked) = fixture.verify();
+        assert!(blocked["exit_code"].is_null());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failure_log_tracks_only_the_current_final_failure() {
+        let fixture = Fixture::new("switch", 10);
+        fixture.prepare();
+        let path = fixture.path(FAILURE_LOG);
+        fs::write(fixture.path(".mastermind/fail"), "fail").unwrap();
+        let (_, failed) = fixture.verify_with(&["--failure-log"]);
+        assert_eq!(failed["status"], "failed");
+        assert!(path.exists());
+        fs::remove_file(fixture.path(".mastermind/fail")).unwrap();
+        assert!(fixture.verify_with(&["--failure-log"]).0.status.success());
+        assert!(!path.exists());
+
+        let changed = Fixture::new("fail-changing", 10);
+        changed.prepare();
+        let (_, receipt) = changed.verify_with(&["--failure-log"]);
+        assert_eq!(receipt["exit_code"], 7);
+        assert_eq!(receipt["status"], "input_changed");
+        assert!(!changed.path(FAILURE_LOG).exists());
+    }
+
+    #[test]
+    fn failure_log_refuses_unowned_or_linked_files_and_preserves_the_failure() {
+        let fixture = Fixture::new("fail", 10);
+        fixture.prepare();
+        let path = fixture.path(FAILURE_LOG);
+        fixture.verify_with(&["--failure-log"]);
+        fs::write(&path, "original").unwrap();
+        let (output, receipt) = fixture.verify_with(&["--failure-log"]);
+        assert_eq!(receipt["exit_code"], 7);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("warning"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        fs::remove_file(&path).unwrap();
+        let target = fixture.path(".mastermind/unrelated");
+        fs::write(&target, "untouched").unwrap();
+        symlink(&target, &path).unwrap();
+        let (output, receipt) = fixture.verify_with(&["--failure-log"]);
+        assert_eq!(receipt["status"], "failed");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("warning"));
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(target).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn failure_log_requires_git_to_ignore_the_destination() {
+        let fixture = Fixture::new("fail", 10);
+        fs::write(
+            fixture.path(".gitignore"),
+            ".mastermind/**\n!.mastermind/**/\n!.mastermind/**/unit.failure.log\n",
+        )
+        .unwrap();
+        fixture.prepare();
+        let (output, receipt) = fixture.verify_with(&["--failure-log"]);
+        assert_eq!(receipt["exit_code"], 7);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("warning"));
+        assert!(!fixture.path(FAILURE_LOG).exists());
+    }
+
+    #[test]
+    fn failure_log_cannot_recreate_a_deleted_tracked_file_even_under_an_ignored_directory() {
+        let fixture = Fixture::new("fail", 10);
+        fixture.prepare();
+        let path = fixture.path(FAILURE_LOG);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "tracked").unwrap();
+        let add = Fixture::git_command(fixture.root())
+            .args(["add", "-f", "--", FAILURE_LOG])
+            .output()
+            .unwrap();
+        assert!(add.status.success(), "{add:?}");
+        fs::remove_file(&path).unwrap();
+        let (output, receipt) = fixture.verify_with(&["--failure-log"]);
+        assert_eq!(receipt["status"], "failed");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Git must ignore"));
+        assert!(!path.exists());
     }
 
     #[test]

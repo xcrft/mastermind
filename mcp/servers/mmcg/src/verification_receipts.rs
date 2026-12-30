@@ -13,6 +13,9 @@ use std::time::Instant;
 #[cfg(unix)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
+mod failure_log;
+
 const RECEIPT_LIMIT: u64 = 128 * 1024;
 const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 const SNAPSHOT_TOTAL_LIMIT: u64 = 512 * 1024 * 1024;
@@ -1346,7 +1349,7 @@ pub fn run_observing_fix(
     repo_root: &Path,
     check_id: &str,
 ) -> Result<(Receipt, Option<ObservedFix>), String> {
-    let (receipt, fixed) = run_with_bound_fix(spec_path, repo_root, check_id)?;
+    let (receipt, fixed) = run_with_bound_fix(spec_path, repo_root, check_id, false)?;
     Ok((receipt, fixed.map(|(observed, _)| observed)))
 }
 
@@ -1367,7 +1370,27 @@ pub fn run_recording_fix(
     repo_root: &Path,
     check_id: &str,
 ) -> Result<(Receipt, Option<std::io::Error>), String> {
-    let (receipt, fixed) = run_with_bound_fix(spec_path, repo_root, check_id)?;
+    run_recording_fix_with_log(spec_path, repo_root, check_id, false)
+}
+
+#[cfg(not(unix))]
+pub fn run_recording_fix_with_log(
+    spec_path: &Path,
+    repo_root: &Path,
+    check_id: &str,
+    _failure_log: bool,
+) -> Result<(Receipt, Option<std::io::Error>), String> {
+    run_recording_fix(spec_path, repo_root, check_id)
+}
+
+#[cfg(unix)]
+pub fn run_recording_fix_with_log(
+    spec_path: &Path,
+    repo_root: &Path,
+    check_id: &str,
+    failure_log: bool,
+) -> Result<(Receipt, Option<std::io::Error>), String> {
+    let (receipt, fixed) = run_with_bound_fix(spec_path, repo_root, check_id, failure_log)?;
     let warning = fixed.and_then(|((fixed, receipt_path), scope)| {
         crate::lessons::append_scoped_check_fixed_candidate(
             repo_root,
@@ -1389,11 +1412,12 @@ fn run_with_bound_fix(
     spec_path: &Path,
     repo_root: &Path,
     check_id: &str,
+    failure_log: bool,
 ) -> Result<(Receipt, Option<BoundFix>), String> {
     static RUNNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _process_lock = RUNNING.try_lock().map_err(|_| "verification_busy")?;
     let _cancellation = Cancellation::install()?;
-    let deadline = Instant::now() + crate::git::git_timeout();
+    let mut deadline = Instant::now() + crate::git::git_timeout();
     let context = context(spec_path, repo_root, deadline)?;
     let (command, declaration) = declarations(&context.spec)
         .into_iter()
@@ -1440,6 +1464,16 @@ fn run_with_bound_fix(
     };
     // Revoke the earlier success before preparation or spawn can fail/crash.
     write_receipt(&context, &receipt)?;
+    if let Some(previous) = &previous {
+        let cleanup = Instant::now();
+        if let Err(reason) = failure_log::remove_previous(&context, previous, check_id) {
+            eprintln!(
+                "warning: failure log for run {} not removed: {reason}",
+                previous.run_id
+            );
+        }
+        deadline += cleanup.elapsed();
+    }
     let prepare = || -> Result<(String, Executable, PathBuf), SnapshotFailure> {
         let snapshot = snapshot_with_check(
             &context.root,
@@ -1495,8 +1529,12 @@ fn run_with_bound_fix(
     receipt.exit_code = observation.exit_code;
     receipt.signal = observation.signal;
     receipt.duration_ms = observation.duration_ms;
-    receipt.stdout = observation.stdout;
-    receipt.stderr = observation.stderr;
+    receipt.stdout = observation.stdout.as_deref().map(stream_digest);
+    receipt.stderr = observation.stderr.as_deref().map(stream_digest);
+    let diagnostic = observation
+        .stdout
+        .zip(observation.stderr)
+        .filter(|_| failure_log);
     let deadline = Instant::now() + crate::git::git_timeout();
     let after = snapshot(
         &context.root,
@@ -1534,6 +1572,12 @@ fn run_with_bound_fix(
         }
     }
     publish_receipt(&context, &mut receipt, &interrupted)?;
+    if let Some((stdout, stderr)) = diagnostic.filter(|_| receipt.status == Status::Failed) {
+        match failure_log::write(&context, &receipt, &stdout, &stderr) {
+            Ok(path) => eprintln!("Local failure log (may contain sensitive data): {path}"),
+            Err(reason) => eprintln!("warning: failure log not saved: {reason}"),
+        }
+    }
     let fixed = previous
         .filter(|failed| fixed_after_failure(failed, &receipt))
         .map(|failed| {
@@ -1572,8 +1616,16 @@ struct Observation {
     exit_code: Option<i32>,
     signal: Option<i32>,
     duration_ms: u64,
-    stdout: Option<StreamDigest>,
-    stderr: Option<StreamDigest>,
+    stdout: Option<Vec<u8>>,
+    stderr: Option<Vec<u8>>,
+}
+
+#[cfg(unix)]
+fn stream_digest(bytes: &[u8]) -> StreamDigest {
+    StreamDigest {
+        bytes: bytes.len() as u64,
+        sha256: crate::hex::sha256(bytes),
+    }
 }
 
 #[cfg(unix)]
@@ -1635,7 +1687,7 @@ fn run_process(executable: &Executable, run: &RunDeclaration, cwd: &Path) -> Obs
         for index in 0..2 {
             if output[index].is_none() {
                 match pipes[index].try_recv() {
-                    Ok(Ok(digest)) => output[index] = Some(digest),
+                    Ok(Ok(bytes)) => output[index] = Some(bytes),
                     Ok(Err(error)) => pipe_error = Some(error),
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     Err(_) => pipe_error = Some((Status::IoFailed, "verification_pipe_failed")),
@@ -1666,7 +1718,7 @@ fn run_process(executable: &Executable, run: &RunDeclaration, cwd: &Path) -> Obs
             for index in 0..2 {
                 if output[index].is_none() {
                     match pipes[index].recv_timeout(Duration::from_millis(250)) {
-                        Ok(Ok(digest)) => output[index] = Some(digest),
+                        Ok(Ok(bytes)) => output[index] = Some(bytes),
                         Ok(Err((status, reason))) => {
                             observation.status = status;
                             observation.reason = Some(reason.into());
@@ -1693,25 +1745,16 @@ fn run_process(executable: &Executable, run: &RunDeclaration, cwd: &Path) -> Obs
 #[cfg(unix)]
 fn read_pipe<R: std::io::Read + Send + 'static>(
     reader: R,
-) -> std::sync::mpsc::Receiver<Result<StreamDigest, (Status, &'static str)>> {
+) -> std::sync::mpsc::Receiver<Result<Vec<u8>, (Status, &'static str)>> {
     use std::io::Read;
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let result = reader
-            .take(OUTPUT_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| (Status::IoFailed, "verification_pipe_failed"))
-            .and_then(|_| {
-                if bytes.len() > OUTPUT_LIMIT {
-                    Err((Status::OutputLimit, "verification_output_limit"))
-                } else {
-                    Ok(StreamDigest {
-                        bytes: bytes.len() as u64,
-                        sha256: crate::hex::sha256(&bytes),
-                    })
-                }
-            });
+        let result = match reader.take(OUTPUT_LIMIT as u64 + 1).read_to_end(&mut bytes) {
+            Err(_) => Err((Status::IoFailed, "verification_pipe_failed")),
+            Ok(n) if n > OUTPUT_LIMIT => Err((Status::OutputLimit, "verification_output_limit")),
+            Ok(_) => Ok(bytes),
+        };
         let _ = sender.send(result);
     });
     receiver

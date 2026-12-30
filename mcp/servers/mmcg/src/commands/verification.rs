@@ -6,10 +6,12 @@ pub fn dispatch(
     spec: &Path,
     root: PathBuf,
     id: &str,
+    failure_log: bool,
     json: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let (root, spec) = super::task_paths(spec, root)?;
-    let (receipt, warning) = mmcg::verification_receipts::run_recording_fix(&spec, &root, id)?;
+    let (receipt, warning) =
+        mmcg::verification_receipts::run_recording_fix_with_log(&spec, &root, id, failure_log)?;
     if let Some(error) = warning {
         eprintln!("warning: lesson candidate not recorded: {error}");
     }

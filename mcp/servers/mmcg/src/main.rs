@@ -1016,6 +1016,11 @@ enum VerificationCmd {
         root: PathBuf,
         #[arg(long)]
         id: String,
+        #[arg(
+            long,
+            help = "Save a private log of failed command output. May contain sensitive data"
+        )]
+        failure_log: bool,
         #[arg(long)]
         json: bool,
     },
@@ -3087,9 +3092,10 @@ fn run_cli_inner(
             spec,
             root,
             id,
+            failure_log,
             json,
         }) => {
-            if !commands::verification_run(&spec, root, &id, json)? {
+            if !commands::verification_run(&spec, root, &id, failure_log, json)? {
                 std::process::exit(1);
             }
         }

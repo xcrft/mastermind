@@ -140,6 +140,34 @@ A `verify` entry without `run` keeps the weaker reported-result contract.
 | Pass after a failure | When the previous attempt exited non-zero and the worktree changed since, a `check_failed_then_passed` lesson candidate is added to `_lessons.md`. See [engram memory](engram.md#writes) |
 | Postflight | Needs the latest receipt of every observed check to be a current success |
 
+### Diagnose a failed check locally
+
+The receipt keeps output hashes by default. To see which test failed, run the
+check again from the repository root with logging enabled for that attempt.
+
+```bash
+mastermind verification run .mastermind/tasks/001-feature/spec.md --id unit --failure-log --json
+```
+
+If the command finishes with `failed`, the runner prints the local path on
+stderr. Open `.mastermind/tasks/001-feature/verification/unit.failure.log` in
+a text editor. The log holds up to 32 KiB each from the end of stdout and
+stderr. It marks omitted output. JSON and the receipt keep their usual format.
+Timeouts, interruptions, output limits, changed inputs and errors before the
+command starts do not produce a log.
+
+Use this only for output you can keep locally. The runner escapes terminal
+controls, redacts recognized credentials and omits binary streams and streams
+with private key markers. Filtering can miss sensitive data. Remove the log
+before sharing or archiving a task, even when Git ignores it.
+
+Logs require an untracked, Git-ignored path under `.mastermind/`. The runner
+creates the file with mode `0600`. The next attempt of the same check removes
+its previous log when it records `pending`, even without the flag. If you see
+a cleanup warning, compare the run ID in the warning with the log header.
+Check the ignore rules and file ownership before cleaning up. The runner refuses to overwrite an
+existing file. A logging warning leaves the check result unchanged.
+
 ### Snapshot coverage and freshness
 
 The runner snapshots everything the check could read before and after the

@@ -1698,6 +1698,25 @@ pub(crate) fn inspect_direct_regular_file_identity_with_capability(
     path: &Path,
     control: ReadControl<'_>,
 ) -> Result<Option<StableFileIdentity>, BoundedReadError> {
+    inspect_direct_file(root, path, control, 0)
+}
+
+pub(crate) fn validate_initializing_sidecar(
+    root: &RootCapability,
+    path: &Path,
+    control: ReadControl<'_>,
+) -> Result<(), BoundedReadError> {
+    // Another SQLite connection can create the WAL and grow shared memory
+    // in several steps. Require two matching reads without losing the first inode.
+    inspect_direct_file(root, path, control, 8).map(|_| ())
+}
+
+fn inspect_direct_file(
+    root: &RootCapability,
+    path: &Path,
+    control: ReadControl<'_>,
+    extra_reads: usize,
+) -> Result<Option<StableFileIdentity>, BoundedReadError> {
     control.check()?;
     root.verify()?;
     let relative = root.relative(path)?;
@@ -1734,17 +1753,26 @@ pub(crate) fn inspect_direct_regular_file_identity_with_capability(
             Err(error) => Err(classify_nofollow_open_error(error)),
         }
     };
-    let before = inspect()?;
-    control.check()?;
-    root.verify()?;
-    let after = inspect()?;
-    control.check()?;
-    root.verify()?;
-    if before == after {
-        Ok(before)
-    } else {
-        Err(BoundedReadError::SnapshotChanged)
+    let read = || -> Result<_, BoundedReadError> {
+        let identity = inspect()?;
+        control.check()?;
+        root.verify()?;
+        Ok(identity)
+    };
+    let mut before = read()?;
+    for _ in 0..=extra_reads {
+        let after = read()?;
+        if before == after {
+            return Ok(after);
+        }
+        match (before, after) {
+            (None, Some(_)) => {}
+            (Some(a), Some(b)) if a.same_object(b) && a.attributes == b.attributes => {}
+            _ => break,
+        }
+        before = after;
     }
+    Err(BoundedReadError::SnapshotChanged)
 }
 
 pub(crate) fn inspect_path_receipt_with_capability(
@@ -2160,6 +2188,89 @@ pub(crate) fn read_directory_receipt_with_capability(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initializing_sidecar_can_appear_and_grow_while_snapshot_readers_stay_strict() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootCapability::open(directory.path()).unwrap();
+        let path = directory.path().join("index.db-shm");
+        let step = std::cell::Cell::new(0);
+        let advance = || {
+            step.set(step.get() + 1);
+            match step.get() {
+                2 => std::fs::write(&path, [0; 3]).unwrap(),
+                3 => std::fs::write(&path, [0; 12288]).unwrap(),
+                _ => {}
+            }
+            false
+        };
+        let control = ReadControl {
+            interrupted: Some(&advance),
+            deadline: None,
+        };
+        validate_initializing_sidecar(&root, &path, control).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 12288);
+
+        std::fs::remove_file(&path).unwrap();
+        step.set(0);
+        assert!(matches!(
+            inspect_direct_regular_file_identity_with_capability(&root, &path, control),
+            Err(BoundedReadError::SnapshotChanged)
+        ));
+    }
+
+    #[test]
+    fn initializing_sidecar_rejects_replacement_during_growth_and_bounds_churn() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = RootCapability::open(directory.path()).unwrap();
+        let path = directory.path().join("index.db-wal");
+        std::fs::write(&path, []).unwrap();
+        let step = std::cell::Cell::new(0);
+        let replace = || {
+            step.set(step.get() + 1);
+            match step.get() {
+                2 => std::fs::write(&path, "first").unwrap(),
+                3 => {
+                    std::fs::rename(&path, directory.path().join("previous")).unwrap();
+                    std::fs::write(&path, "other").unwrap();
+                }
+                _ => {}
+            }
+            false
+        };
+        assert!(matches!(
+            validate_initializing_sidecar(
+                &root,
+                &path,
+                ReadControl {
+                    interrupted: Some(&replace),
+                    deadline: None
+                }
+            ),
+            Err(BoundedReadError::SnapshotChanged)
+        ));
+        let grow = || {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"x")
+                .unwrap();
+            assert!(std::fs::metadata(&path).unwrap().len() < 32);
+            false
+        };
+        assert!(matches!(
+            validate_initializing_sidecar(
+                &root,
+                &path,
+                ReadControl {
+                    interrupted: Some(&grow),
+                    deadline: None
+                }
+            ),
+            Err(BoundedReadError::SnapshotChanged)
+        ));
+    }
 
     #[test]
     fn repository_file_reads_reject_non_relative_metadata_paths() {

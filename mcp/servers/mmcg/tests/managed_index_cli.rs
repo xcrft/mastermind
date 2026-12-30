@@ -176,6 +176,25 @@ fn assert_success(output: &Output) {
 }
 
 #[test]
+#[cfg(unix)]
+fn managed_startup_refuses_linked_shared_memory() {
+    let fixture = Fixture::new();
+    fixture.index(None);
+    let target = fixture.root.join("unrelated");
+    fs::write(&target, b"preserve").unwrap();
+    let sidecar = fixture.root.join(".mastermind/mmcg.db-shm");
+    std::os::unix::fs::symlink(&target, &sidecar).unwrap();
+    let output = fixture.command().arg("serve").output().unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("sidecar"),
+        "{output:?}"
+    );
+    assert!(sidecar.is_symlink());
+    assert_eq!(fs::read(target).unwrap(), b"preserve");
+}
+
+#[test]
 fn default_mcp_startup_refreshes_the_repository_index() {
     let fixture = Fixture::new();
     fixture.index(None);

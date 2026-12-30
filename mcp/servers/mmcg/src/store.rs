@@ -11038,7 +11038,51 @@ fn tarjan_scc(adj: &std::collections::BTreeMap<String, Vec<String>>) -> Vec<Vec<
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::Store;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    pub(crate) fn test_db_path() -> (TempDir, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("index.db");
+        (directory, path)
+    }
+
+    pub(crate) struct TestStore {
+        // Fields drop in declaration order. Close SQLite before removing its directory.
+        store: Store,
+        _directory: TempDir,
+    }
+
+    impl TestStore {
+        pub(crate) fn new() -> Self {
+            let (directory, path) = test_db_path();
+            Self {
+                store: Store::open(path).unwrap(),
+                _directory: directory,
+            }
+        }
+    }
+
+    impl std::ops::Deref for TestStore {
+        type Target = Store;
+
+        fn deref(&self) -> &Store {
+            &self.store
+        }
+    }
+
+    impl std::ops::DerefMut for TestStore {
+        fn deref_mut(&mut self) -> &mut Store {
+            &mut self.store
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::{test_db_path, TestStore};
     use super::*;
 
     #[test]
@@ -11124,16 +11168,38 @@ mod tests {
         assert!(result.is_err());
     }
     use std::collections::{BTreeMap, BTreeSet};
-    use std::env;
     #[cfg(unix)]
     use std::process::Command;
 
-    /// Unique path per test — parallel tests can't share the file.
-    fn tmp_db(test_name: &str) -> PathBuf {
-        let mut p = env::temp_dir();
-        p.push(format!("mmcg-test-{}-{}.db", std::process::id(), test_name));
-        let _ = std::fs::remove_file(&p);
-        p
+    #[test]
+    fn test_store_cleans_up_on_return_and_unwind_without_disturbing_a_live_database() {
+        let live_path = {
+            let live = TestStore::new();
+            live.set_meta("sentinel", "live").unwrap();
+
+            let panic = std::panic::catch_unwind(|| {
+                let other = TestStore::new();
+                other.set_meta("sentinel", "other").unwrap();
+                let path = other.db_path();
+                assert!(path.is_file());
+                assert!(sqlite_sidecar_path(path, "-wal").is_file());
+                assert!(sqlite_sidecar_path(path, "-shm").is_file());
+                std::panic::panic_any(path.to_path_buf());
+            })
+            .unwrap_err();
+            let other_path = panic
+                .downcast::<PathBuf>()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            assert!(!other_path.parent().unwrap().try_exists().unwrap());
+
+            let reader = Store::open_read_only(live.db_path()).unwrap();
+            assert_eq!(
+                reader.meta_value("sentinel").unwrap().as_deref(),
+                Some("live")
+            );
+            live.db_path().to_path_buf()
+        };
+        assert!(!live_path.parent().unwrap().try_exists().unwrap());
     }
 
     fn directory_bytes(path: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
@@ -11161,8 +11227,7 @@ mod tests {
 
     #[test]
     fn largest_files_rank_by_size_and_honor_production() {
-        let path = tmp_db("largest_files");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for f in ["src/god.rs", "src/small.rs", "tests/big_test.rs"] {
             store.upsert_file(f, 1, 1).unwrap();
         }
@@ -11192,13 +11257,11 @@ mod tests {
                 .len(),
             1
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn file_in_degrees_rank_by_incoming_edges_and_honor_production() {
-        let path = tmp_db("file_in_degrees");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for f in ["src/core.rs", "src/caller.rs", "tests/helper.rs"] {
             store.upsert_file(f, 1, 1).unwrap();
         }
@@ -11238,14 +11301,12 @@ mod tests {
                 .len(),
             1
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn file_in_degrees_preaggregation_matches_reference_semantics() {
         for seed in 0..12u64 {
-            let path = tmp_db(&format!("file_in_degrees_equiv_{seed}"));
-            let store = Store::open(&path).unwrap();
+            let store = TestStore::new();
             let (symbols, edges) = gen_calls_graph(seed, 24, 40);
             seed_calls_graph(&store, &symbols, &edges);
 
@@ -11281,21 +11342,18 @@ mod tests {
                     "seed {seed} production_only={production_only}"
                 );
             }
-            std::fs::remove_file(&path).ok();
         }
     }
 
     #[test]
     fn schema_initializes() {
-        let path = tmp_db("schema_initializes");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         assert_eq!(store.symbol_count().unwrap(), 0);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn read_only_legacy_semantic_source_fails_closed_without_identity_column() {
-        let path = tmp_db("legacy_semantic_source");
+        let (_directory, path) = test_db_path();
         {
             let connection = rusqlite::Connection::open(&path).unwrap();
             connection
@@ -11321,16 +11379,15 @@ mod tests {
         let store = Store::open_read_only(&path).unwrap();
         let source = store.semantic_source().unwrap().unwrap();
         assert!(!source.repository_verified);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn read_only_open_never_creates_or_mutates_an_index() {
-        let missing = tmp_db("read_only_missing");
+        let (_missing_directory, missing) = test_db_path();
         assert!(Store::open_read_only(&missing).is_err());
         assert!(!missing.exists());
 
-        let path = tmp_db("read_only_existing");
+        let (_directory, path) = test_db_path();
         {
             let store = Store::open(&path).unwrap();
             store
@@ -11349,7 +11406,6 @@ mod tests {
             .insert_symbol("forbidden", "function", "src/lib.rs", 3, 4, None, None)
             .is_err());
         assert_eq!(read_only.symbol_count().unwrap(), 1);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -12257,8 +12313,7 @@ mod tests {
 
     #[test]
     fn emptiness_does_not_treat_a_name_pattern_as_an_fts_shadow() {
-        let path = tmp_db("evil_fts_payload");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .conn
             .execute_batch(
@@ -12273,14 +12328,11 @@ mod tests {
             !shadows.contains("evil_fts_payload"),
             "a table whose name only looks like an FTS object is not a shadow: {shadows:?}"
         );
-        drop(store);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn emptiness_treats_a_planted_after_insert_trigger_as_data() {
-        let path = tmp_db("planted_after_insert");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .conn
             .execute_batch(
@@ -12291,14 +12343,11 @@ mod tests {
             )
             .unwrap();
         assert!(store.has_unbound_graph_data().unwrap());
-        drop(store);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn emptiness_treats_a_planted_view_as_data() {
-        let path = tmp_db("planted_view");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .conn
             .execute_batch(
@@ -12307,14 +12356,11 @@ mod tests {
             )
             .unwrap();
         assert!(store.has_unbound_graph_data().unwrap());
-        drop(store);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn emptiness_still_treats_a_fresh_unrooted_index_as_empty() {
-        let path = tmp_db("fresh_unrooted_empty");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .conn
             .execute("DELETE FROM meta WHERE key = 'index_root'", [])
@@ -12327,8 +12373,6 @@ mod tests {
                 .any(|name| name.starts_with("symbol_concepts_fts_")),
             "official FTS5 shadows must be discovered structurally: {shadows:?}"
         );
-        drop(store);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -12801,7 +12845,7 @@ mod tests {
 
     #[test]
     fn schema_rebuild_preserves_durable_state_and_removes_legacy_task_cache() {
-        let path = tmp_db("schema_rebuild_identity");
+        let (_directory, path) = test_db_path();
         {
             let mut store = Store::open(&path).unwrap();
             store.set_meta("index_root", "/tmp/example-repo").unwrap();
@@ -12852,13 +12896,11 @@ mod tests {
             )
             .unwrap();
         assert!(!legacy_task_cache_exists);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn insert_and_search() {
-        let path = tmp_db("insert_and_search");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let id = store
             .insert_symbol("foo", "function", "a.py", 1, 5, Some("def foo()"), None)
             .unwrap();
@@ -12871,13 +12913,11 @@ mod tests {
 
         let none = store.search_symbols("bar", None, None).unwrap();
         assert!(none.is_empty());
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn definition_count_counts_same_named_non_module_defs() {
-        let path = tmp_db("definition_count");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .insert_symbol("get", "method", "a.rs", 1, 2, None, None)
             .unwrap();
@@ -12890,13 +12930,11 @@ mod tests {
         assert_eq!(store.definition_count("get").unwrap(), 2);
         assert_eq!(store.definition_count("unique").unwrap(), 1);
         assert_eq!(store.definition_count("missing").unwrap(), 0);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn callers_and_callees() {
-        let path = tmp_db("callers_and_callees");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let foo = store
             .insert_symbol("foo", "function", "a.py", 1, 5, None, None)
             .unwrap();
@@ -12915,13 +12953,11 @@ mod tests {
         let callees = store.callees_of(foo, None).unwrap();
         assert_eq!(callees.len(), 1);
         assert_eq!(callees[0].0, "bar");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn edge_kind_filter() {
-        let path = tmp_db("edge_kind_filter");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let module = store
             .insert_symbol("<module>", "module", "x.py", 1, 1, None, None)
             .unwrap();
@@ -12958,14 +12994,11 @@ mod tests {
         // module has no 'calls' edges
         let module_calls = store.callees_of(module, None).unwrap();
         assert!(module_calls.is_empty());
-
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn unreferenced_excludes_known_entry_points_decorated_functions_and_tests() {
-        let path = tmp_db("unreferenced_excludes_decorated");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         // Direct insert — insert_symbol can't set the decorators column.
         // 3 functions, none called by anything.
         let conn = &store.conn;
@@ -13026,13 +13059,11 @@ mod tests {
         // Only a `test_` prefix in a test path marks a test, not substrings.
         assert!(names.contains(&"tested_total"), "{names:?}");
         assert!(names.contains(&"test_helper"), "{names:?}");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn incoming_aggregations_share_work_across_compatible_definitions() {
-        let path = tmp_db("incoming_compatible_groups");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store.conn.execute_batch("BEGIN").unwrap();
         for index in 0..300 {
             store
@@ -13094,8 +13125,7 @@ mod tests {
 
     #[test]
     fn unreferenced_excludes_called() {
-        let path = tmp_db("unreferenced_excludes_called");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let _module = store
             .insert_symbol("<module>", "module", "x.py", 1, 1, None, None)
             .unwrap();
@@ -13130,13 +13160,11 @@ mod tests {
         // Filter by kind
         let funcs_only = store.unreferenced(Some("function"), None).unwrap();
         assert_eq!(funcs_only.len(), 2); // foo, orphan
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn bounded_unreferenced_applies_scope_production_and_limit_in_sql() {
-        let path = tmp_db("bounded_unreferenced");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for (name, file) in [
             ("alpha", "src/core/a.rs"),
             ("beta", "src/core/b.rs"),
@@ -13170,13 +13198,11 @@ mod tests {
             .unwrap();
         assert_eq!(zero_limit_total, all_total);
         assert!(zero_limit_rows.is_empty());
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn api_surface_external_only() {
-        let path = tmp_db("api_surface_external_only");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         // pub_fn in src/api/, called from src/main.rs (OUTSIDE prefix).
         let main_mod = store
             .insert_symbol("<module>", "module", "src/main.rs", 1, 1, None, None)
@@ -13217,13 +13243,11 @@ mod tests {
             !names.contains(&"internal_fn"),
             "only called from inside src/api/"
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn impact_transitive() {
-        let path = tmp_db("impact_transitive");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         // a -> b -> c
         let a = store
             .insert_symbol("a", "function", "x.py", 1, 5, None, None)
@@ -13245,13 +13269,11 @@ mod tests {
         let names: Vec<&str> = imp.iter().map(|row| row.symbol.name.as_str()).collect();
         assert!(names.contains(&"b"));
         assert!(names.contains(&"a"));
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn centrality_ranks_by_in_degree() {
-        let path = tmp_db("centrality_basic");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         // popular has 3 distinct callers; medium has 1; lonely has 0.
         let popular = store
             .insert_symbol("popular", "function", "x.py", 1, 5, None, None)
@@ -13310,13 +13332,11 @@ mod tests {
         assert_eq!(total, 2);
         assert_eq!(bounded.len(), 1);
         assert_eq!(bounded[0].0.name, "popular");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_history_search_is_filterable_and_wholesale() {
-        let path = tmp_db("project_history_fts");
-        let mut store = Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let entries = vec![
             ProjectHistoryEntry {
                 path: "CONTEXT.md".into(),
@@ -13378,13 +13398,11 @@ mod tests {
             .search_project_history("clock skew", None, 10)
             .unwrap()
             .is_empty());
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn hyphenated_search_retains_counts_filters_and_context_candidates() {
-        let path = tmp_db("hyphenated_search_projections");
-        let mut store = Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         store
             .replace_project_history(&[
                 ProjectHistoryEntry {
@@ -13434,14 +13452,11 @@ mod tests {
         assert_eq!(claim_total, 1);
         assert_eq!(claims[0].statement, "Cold-load reserves memory.");
         assert_eq!(claims[0].review_status, "unknown");
-        drop(store);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn project_claim_replacement_rolls_back_history_and_token_on_failure() {
-        let path = tmp_db("project_claim_atomic");
-        let mut store = Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let entry = |statement: &str| ProjectHistoryEntry {
             path: "CONTEXT.md".into(),
             kind: "context".into(),
@@ -13488,7 +13503,6 @@ mod tests {
             .replace_project_history_snapshot(&[], 0, false, "third")
             .unwrap();
         assert_eq!(store.project_claim_candidates(None, 10).unwrap().0, 0);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -14048,8 +14062,7 @@ mod tests {
 
     #[test]
     fn dependency_cycles_end_to_end() {
-        let path = tmp_db("dep_cycles");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         // a.py imports `bar` (in b.py); b.py imports `foo` (in a.py) → cycle a.py ↔ b.py.
         // c.py is acyclic (only imports `bar`).
         let a_mod = store
@@ -14081,14 +14094,11 @@ mod tests {
         let (bigger, bigger_truncated) = store.dependency_cycles(None, 3).unwrap();
         assert!(!bigger_truncated);
         assert!(bigger.is_empty());
-
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn dependency_cycles_resolve_cpp_includes_to_header_files() {
-        let path = tmp_db("dep_cycles_cpp_includes");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let a_module = store
             .insert_symbol("<module>", "module", "src/a.h", 1, 10, None, None)
             .unwrap();
@@ -14126,13 +14136,11 @@ mod tests {
             cycles,
             vec![vec!["src/a.h".to_string(), "src/b.h".to_string()]]
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn centrality_filters_prefix_and_kind() {
-        let path = tmp_db("centrality_filters");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let api_fn = store
             .insert_symbol("api_target", "function", "src/api/x.py", 1, 5, None, None)
             .unwrap();
@@ -14166,13 +14174,11 @@ mod tests {
         let class_names: Vec<&str> = classes.iter().map(|(s, _, _)| s.name.as_str()).collect();
         assert!(class_names.contains(&"CoreClass"));
         assert!(!class_names.contains(&"api_target"));
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn prefix_queries_treat_sql_wildcards_as_path_characters() {
-        let path = tmp_db("literal_prefix_queries");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in [
             "src/%dir/lib.rs",
             "src/xdir/caller.rs",
@@ -14281,13 +14287,11 @@ mod tests {
         };
         assert_eq!(central("src/%dir"), vec![String::from("percent_target")]);
         assert_eq!(central("src/_dir"), vec![String::from("underscore_target")]);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn map_scoped_queries_treat_percent_and_underscore_literally() {
-        let path = tmp_db("map_literal_scope");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in [
             "src/%dir/a.rs",
             "src/%directory/b.rs",
@@ -14311,13 +14315,11 @@ mod tests {
             store.map_paths("src/%file.rs", "file", 10).unwrap(),
             vec!["src/%file.rs"]
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn production_classification_is_shared_by_files_and_symbols() {
-        let path = tmp_db("production_classification_shared");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in [
             "src/live.py",
             "src/test_helpers/service.py",
@@ -14343,13 +14345,11 @@ mod tests {
             .unwrap();
         assert_eq!(files, symbols);
         assert_eq!(files, vec!["src/live.py", "src/test_helpers/service.py"]);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn map_boundaries_are_deterministic_and_exact_external_scope() {
-        let path = tmp_db("map_boundaries");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let app_target = store
             .insert_symbol(
                 "app_target",
@@ -14431,13 +14431,11 @@ mod tests {
         assert_eq!(rows[0].symbol.name, "app_target");
         assert_eq!(rows[1].component, "src/core");
         assert_eq!(rows[1].symbol.name, "core_target");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn map_boundaries_do_not_scan_unrelated_call_edges() {
-        let path = tmp_db("map_boundary_target_indexes");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let target = store
             .insert_symbol("boundary", "function", "src/app/lib.rs", 1, 3, None, None)
             .unwrap();
@@ -14471,13 +14469,11 @@ mod tests {
             .expect("boundary lookup must use target indexes");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].symbol.name, "boundary");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn map_boundaries_deduplicate_scoped_names_before_edge_lookup() {
-        let path = tmp_db("map_boundary_duplicate_names");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store.conn.execute_batch("BEGIN").unwrap();
         for index in 0..5_000 {
             store
@@ -14516,13 +14512,11 @@ mod tests {
             .expect("duplicate definitions must share one boundary-name lookup");
         assert_eq!(rows.len(), 5);
         assert!(rows.iter().all(|row| row.symbol.name == "shared"));
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn map_queries_obey_probe_limits_and_name_tie_order() {
-        let path = tmp_db("map_probe_limits");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in ["src/a.rs", "src/b.rs", "src/c.rs"] {
             store.upsert_file(file, 1, 1).unwrap();
         }
@@ -14552,13 +14546,11 @@ mod tests {
             .unwrap();
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].symbol.name, "alpha");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn map_hotspots_rank_unambiguous_names_before_pooled_collisions() {
-        let path = tmp_db("map_hotspot_collision_confidence");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let unique = store
             .insert_symbol("unique", "function", "src/a.rs", 1, 2, None, None)
             .unwrap();
@@ -14590,13 +14582,11 @@ mod tests {
         assert_eq!(ranked.len(), 1);
         assert_eq!(ranked[0].symbol.name, "unique");
         assert_eq!(ranked[0].name_collision, 1);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn map_centrality_collision_work_is_seeded_by_scoped_names() {
-        let path = tmp_db("map_scoped_collision_work");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let target = store
             .insert_symbol("shared", "function", "src/app/lib.rs", 1, 3, None, None)
             .unwrap();
@@ -14663,13 +14653,11 @@ mod tests {
         assert!(plan
             .iter()
             .any(|detail| detail.contains("idx_symbols_name")));
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn map_centrality_does_not_scan_unrelated_call_edges() {
-        let path = tmp_db("map_scoped_degree_work");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let target = store
             .insert_symbol("needle", "function", "src/app/lib.rs", 1, 3, None, None)
             .unwrap();
@@ -14699,7 +14687,6 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].symbol.name, "needle");
         assert_eq!(rows[0].in_degree, 1);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -14755,8 +14742,8 @@ mod tests {
             (boundaries, centrality)
         }
 
-        let first_path = tmp_db("map_store_semantic_order_first");
-        let second_path = tmp_db("map_store_semantic_order_second");
+        let (_first_directory, first_path) = test_db_path();
+        let (_second_directory, second_path) = test_db_path();
         let first = snapshot(&first_path, false);
         let second_before = snapshot(&second_path, true);
         assert_eq!(first, second_before);
@@ -14798,14 +14785,11 @@ mod tests {
             (boundaries, centrality)
         };
         assert_eq!(first, second_after);
-        std::fs::remove_file(&first_path).ok();
-        std::fs::remove_file(&second_path).ok();
     }
 
     #[test]
     fn map_import_edges_are_scoped_before_fetch() {
-        let path = tmp_db("map_import_edges");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let inside_source = store
             .insert_symbol("<module>", "module", "src/app/a.rs", 1, 20, None, None)
             .unwrap();
@@ -14829,13 +14813,11 @@ mod tests {
             store.map_import_edges("src/app", "directory", 1).unwrap(),
             vec![("src/app/a.rs".into(), "src/app/b.rs".into())]
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn impact_of_many_preserves_seed_evidence_and_minimum_depth() {
-        let path = tmp_db("impact_many_evidence");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let direct = store
             .insert_symbol("direct", "function", "src/direct.rs", 1, 2, None, None)
             .unwrap();
@@ -14860,13 +14842,11 @@ mod tests {
         assert!(rows
             .iter()
             .any(|row| { row.seed == "beta" && row.symbol.name == "converged" && row.depth == 2 }));
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn impact_of_many_enforces_seed_and_row_limits() {
-        let path = tmp_db("impact_many_limits");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         assert!(store
             .impact_of_many_bounded(&[], 1, 1, None)
             .map(|(_, rows)| rows)
@@ -14887,13 +14867,11 @@ mod tests {
             .impact_of_many_bounded(&["seed".to_string()], 1, 5002, None)
             .map(|(_, rows)| rows)
             .is_err());
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn impact_of_many_accepts_widened_depth_up_to_ten() {
-        let path = tmp_db("impact_many_depth_ten");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .insert_symbol("seed", "function", "src/a.rs", 1, 2, None, None)
             .unwrap();
@@ -14903,13 +14881,11 @@ mod tests {
             .impact_of_many_bounded(&["seed".to_string()], 10, 5001, None)
             .map(|(_, rows)| rows)
             .is_ok());
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn impact_of_many_collapses_repeated_edges_and_converging_cycles() {
-        let path = tmp_db("impact_diamond");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for (i, (name, calls)) in [
             ("left", ["alpha", "shared"]),
             ("right", ["alpha", "beta"]),
@@ -14945,13 +14921,11 @@ mod tests {
         assert_eq!(depths[&("alpha", "leaf")], 3);
         assert_eq!(depths[&("beta", "leaf")], 1);
         assert_eq!(depths[&("beta", "left")], 3);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn impact_of_many_aborts_dense_collision_cycle_work() {
-        let path = tmp_db("impact_many_dense_cycle");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for index in 0..80 {
             let name = format!("node{}", index % 8);
             let id = store
@@ -14975,13 +14949,11 @@ mod tests {
             .impact_of_many_bounded(&["node0".to_string()], 5, 5001, None)
             .map(|(_, rows)| rows);
         assert!(result.is_err() || result.as_ref().is_ok_and(|rows| rows.len() <= 5001));
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn impact_of_many_uses_target_indexes_for_a_unique_seed() {
-        let path = tmp_db("impact_many_unique_seed_index");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let caller = store
             .insert_symbol("caller", "function", "src/caller.rs", 1, 2, None, None)
             .unwrap();
@@ -15011,13 +14983,11 @@ mod tests {
             .expect("unique target lookup must not scan every call edge");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].symbol.name, "caller");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn open_sets_busy_timeout_and_cache_size() {
-        let path = tmp_db("pragmas");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let busy_timeout: i64 = store
             .conn
             .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
@@ -15028,7 +14998,6 @@ mod tests {
             .query_row("PRAGMA cache_size", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cache_size, -65536);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -15043,13 +15012,11 @@ mod tests {
             WorkBudget::from_millis(5).deadline,
             Some(Duration::from_millis(5))
         );
-        let path = tmp_db("default_budget_wiring");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         assert_eq!(
             store.default_work_budget().deadline,
             Some(Duration::from_millis(DEFAULT_SERVE_BUDGET_MS))
         );
-        std::fs::remove_file(&path).ok();
     }
 
     fn assert_sqlite_interrupted(result: &SqlResult<i64>) {
@@ -15065,8 +15032,7 @@ mod tests {
 
     #[test]
     fn work_budget_interrupts_sqlite_at_a_deterministic_op_cap() {
-        let path = tmp_db("work_budget_op_cap");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let result = store.run_interrupt_probe(WorkBudget {
             deadline: None,
             op_ticks: Some(1),
@@ -15079,7 +15045,6 @@ mod tests {
             1,
             "the first 1,000-instruction progress tick must raise the interrupt"
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -15087,8 +15052,7 @@ mod tests {
         const BUDGET: Duration = Duration::from_millis(50);
         const SCHEDULER_TOLERANCE: Duration = Duration::from_secs(1);
 
-        let path = tmp_db("work_budget_deadline");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let budget = WorkBudget::from_millis(BUDGET.as_millis() as u64);
         assert_eq!(budget.deadline, Some(BUDGET));
         assert_eq!(budget.op_ticks, None);
@@ -15111,13 +15075,11 @@ mod tests {
             elapsed < BUDGET + SCHEDULER_TOLERANCE,
             "50ms deadline exceeded the 1s scheduler allowance: {elapsed:?}"
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn work_budget_nesting_takes_min() {
-        let path = tmp_db("work_budget_nesting");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
 
         // A budget composes with an already-installed parent via min — a
         // generous inner budget can never outlive a tighter outer one.
@@ -15156,7 +15118,6 @@ mod tests {
         );
         store.pop_work_budget();
         store.pop_work_budget();
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -15175,8 +15136,7 @@ mod tests {
                 .query_row([], |row| row.get(0))
         }
 
-        let path = tmp_db("local_precision_budget_marker");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
 
         assert!(!store.push_work_budget(WorkBudget {
             deadline: None,
@@ -15209,7 +15169,6 @@ mod tests {
         assert_eq!(store.interrupt_source(), Some(InterruptSource::Budget));
         store.pop_work_budget();
         assert_eq!(store.take_interrupt_source(), Some(InterruptSource::Budget));
-        std::fs::remove_file(&path).ok();
     }
 
     struct XorShift64(u64);
@@ -15367,8 +15326,7 @@ mod tests {
     #[test]
     fn centrality_equivalence_property() {
         for seed in 0..12u64 {
-            let path = tmp_db(&format!("centrality_equiv_{seed}"));
-            let store = Store::open(&path).unwrap();
+            let store = TestStore::new();
             let (symbols, edges) = gen_calls_graph(seed, 24, 40);
             seed_calls_graph(&store, &symbols, &edges);
 
@@ -15520,15 +15478,13 @@ mod tests {
                     "seed {seed} map_centrality_filtered production_only={production_only}"
                 );
             }
-            std::fs::remove_file(&path).ok();
         }
     }
 
     #[test]
     fn unreferenced_equivalence_property() {
         for seed in 0..12u64 {
-            let path = tmp_db(&format!("unreferenced_equiv_{seed}"));
-            let store = Store::open(&path).unwrap();
+            let store = TestStore::new();
             let (symbols, edges) = gen_calls_graph(seed, 24, 30);
             seed_calls_graph(&store, &symbols, &edges);
 
@@ -15574,15 +15530,13 @@ mod tests {
                     );
                 }
             }
-            std::fs::remove_file(&path).ok();
         }
     }
 
     #[test]
     fn api_surface_equivalence_property() {
         for seed in 0..12u64 {
-            let path = tmp_db(&format!("api_surface_equiv_{seed}"));
-            let store = Store::open(&path).unwrap();
+            let store = TestStore::new();
             let (symbols, edges) = gen_calls_graph(seed, 24, 40);
             seed_calls_graph(&store, &symbols, &edges);
 
@@ -15624,7 +15578,6 @@ mod tests {
                     .collect();
                 assert_eq!(actual_set, expected, "seed {seed} language {language:?}");
             }
-            std::fs::remove_file(&path).ok();
         }
     }
 
@@ -15703,8 +15656,7 @@ mod tests {
     #[test]
     fn import_edges_equivalence_property() {
         for seed in 0..12u64 {
-            let path = tmp_db(&format!("import_edges_equiv_{seed}"));
-            let store = Store::open(&path).unwrap();
+            let store = TestStore::new();
             let (symbols, edges) = gen_import_graph(seed, 24);
             seed_import_graph(&store, &symbols, &edges);
 
@@ -15734,7 +15686,6 @@ mod tests {
                     "seed {seed} production_only={production_only}"
                 );
             }
-            std::fs::remove_file(&path).ok();
         }
     }
 
@@ -15761,8 +15712,7 @@ mod tests {
     #[test]
     fn dependency_cycles_equivalence_and_cap() {
         for seed in 0..12u64 {
-            let path = tmp_db(&format!("dep_cycles_equiv_{seed}"));
-            let store = Store::open(&path).unwrap();
+            let store = TestStore::new();
             let (symbols, edges) = gen_import_graph(seed, 24);
             seed_import_graph(&store, &symbols, &edges);
             store
@@ -15797,14 +15747,12 @@ mod tests {
                 (members.into_iter().collect(), false),
                 "seed {seed} root membership"
             );
-            std::fs::remove_file(&path).ok();
         }
 
         // Above the pair cap, the truncation marker fires and Tarjan is
         // never run — capping a graph algorithm's input can split or hide
         // real cycles, so this must never look like "just more available".
-        let path = tmp_db("dep_cycles_cap");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let sources = 200;
         let targets = 250;
         assert_eq!(sources * targets, DEPENDENCY_CYCLE_PAIR_LIMIT);
@@ -15837,7 +15785,6 @@ mod tests {
         let (cycles, truncated) = store.dependency_cycles(None, 2).unwrap();
         assert!(truncated);
         assert!(cycles.is_empty());
-        std::fs::remove_file(&path).ok();
     }
 
     fn concept_signature_terms_for(path: &str, signature: &str) -> Vec<String> {
@@ -16168,8 +16115,7 @@ mod tests {
 
     #[test]
     fn concept_persisted_corpus_never_contains_signature_canaries() {
-        let path = tmp_db("concept_signature_canaries");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for (index, (source_path, signature)) in [
             (
                 "src/template.ts",
@@ -16229,8 +16175,6 @@ mod tests {
             .search_concepts("\"candidate\"", 50)
             .unwrap()
             .is_empty());
-
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -16351,8 +16295,7 @@ mod tests {
 
     #[test]
     fn concept_insert_symbol_savepoint_nests_and_rolls_back_both_rows() {
-        let path = tmp_db("concept_nested_savepoint");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .insert_symbol(
                 "firstHandler",
@@ -16388,13 +16331,11 @@ mod tests {
         assert_eq!(store.symbol_count().unwrap(), 1);
         assert_eq!(store.concept_count().unwrap(), 1);
         assert!(store.concept_contract_current().unwrap());
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn concept_old_writer_dirty_marker_blocks_incomplete_finalization() {
-        let path = tmp_db("concept_old_writer_dirty");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .insert_symbol("ready", "function", "src/ready.rs", 1, 2, None, None)
             .unwrap();
@@ -16419,13 +16360,11 @@ mod tests {
             .unwrap();
         store.finalize_index_contracts_current().unwrap();
         assert!(store.concept_contract_current().unwrap());
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn concept_documentation_legacy_file_writer_cannot_finalize_current() {
-        let path = tmp_db("concept_documentation_legacy_file_writer");
-        let mut store = Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         store
             .commit_file(PendingFile {
                 path: "src/legacy.rs".to_string(),
@@ -16448,13 +16387,11 @@ mod tests {
         assert!(!store.concept_contract_current().unwrap());
         assert!(store.finalize_index_contracts_current().is_err());
         assert!(!store.concept_contract_current().unwrap());
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn concept_schema_object_drift_repairs_additively_and_stays_dirty() {
-        let path = tmp_db("concept_schema_object_drift");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store.finalize_index_contracts_current().unwrap();
         assert!(store.concept_contract_current().unwrap());
         store
@@ -16507,14 +16444,12 @@ mod tests {
         assert!(!store.concept_schema_objects_current().unwrap());
         store.ensure_concept_schema().unwrap();
         assert!(store.concept_schema_objects_current().unwrap());
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn concept_schema_contract_checks_and_repairs_every_fts_shadow_table() {
         for shadow in ["config", "data", "docsize", "idx"] {
-            let path = tmp_db(&format!("concept_shadow_{shadow}"));
-            let store = Store::open(&path).unwrap();
+            let store = TestStore::new();
             store.finalize_index_contracts_current().unwrap();
             assert!(store.concept_contract_current().unwrap());
 
@@ -16530,14 +16465,12 @@ mod tests {
             assert!(!store.concept_contract_current().unwrap());
             store.finalize_index_contracts_current().unwrap();
             assert!(store.concept_contract_current().unwrap());
-            std::fs::remove_file(path).ok();
         }
     }
 
     #[test]
     fn concept_shadow_repair_and_dirty_rebuild_are_one_transaction() {
-        let path = tmp_db("concept_shadow_repair_atomic");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store.finalize_index_contracts_current().unwrap();
         store
             .conn
@@ -16564,13 +16497,11 @@ mod tests {
         assert!(!store.concept_contract_current().unwrap());
         store.finalize_index_contracts_current().unwrap();
         assert!(store.concept_contract_current().unwrap());
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn concept_schema_repair_retires_orphaned_fts_shadow_tables() {
-        let path = tmp_db("concept_orphan_shadows");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store.finalize_index_contracts_current().unwrap();
         store
             .conn
@@ -16599,7 +16530,6 @@ mod tests {
         assert!(!store.concept_contract_current().unwrap());
         store.finalize_index_contracts_current().unwrap();
         assert!(store.concept_contract_current().unwrap());
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -16634,10 +16564,9 @@ mod tests {
                  CREATE VIEW symbol_concepts_ai AS SELECT 1 AS value;",
             ),
         ] {
-            let path = tmp_db(&format!("concept_wrong_type_{name}"));
-            let store = Store::open(&path).unwrap();
+            let store = TestStore::new();
             store.finalize_index_contracts_current().unwrap();
-            store.conn.execute_batch(corruption).unwrap();
+            store.conn.execute_batch(corruption).expect(name);
             assert!(!store.concept_schema_objects_current().unwrap());
 
             store.ensure_concept_schema().unwrap();
@@ -16645,13 +16574,12 @@ mod tests {
             assert!(!store.concept_contract_current().unwrap());
             store.finalize_index_contracts_current().unwrap();
             assert!(store.concept_contract_current().unwrap());
-            std::fs::remove_file(path).ok();
         }
     }
 
     #[test]
     fn a_newer_schema_is_refused_without_dropping_the_graph() {
-        let path = tmp_db("newer_schema_refused");
+        let (_directory, path) = test_db_path();
         {
             let store = Store::open(&path).unwrap();
             store.upsert_file("src/lib.rs", 1, 1).unwrap();
@@ -16681,8 +16609,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!((symbols, version.as_str()), (1, "10"));
-        drop(raw);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -16717,7 +16643,7 @@ mod tests {
                 CONCEPT_NORMALIZATION_VERSION,
             ),
         ] {
-            let path = tmp_db(name);
+            let (_directory, path) = test_db_path();
             {
                 let store = Store::open(&path).unwrap();
                 store
@@ -16752,14 +16678,12 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!((symbols, kept.as_str()), (1, stored), "{name}");
-            drop(raw);
-            std::fs::remove_file(&path).ok();
         }
     }
 
     #[test]
     fn an_older_contract_still_opens_for_rebuild() {
-        let path = tmp_db("older_contract_opens");
+        let (_directory, path) = test_db_path();
         {
             let store = Store::open(&path).unwrap();
             store
@@ -16774,14 +16698,11 @@ mod tests {
         }
         let store = Store::open(&path).unwrap();
         assert!(!store.extractor_contract_current().unwrap());
-        drop(store);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn finalizing_records_the_newest_concept_contract() {
-        let path = tmp_db("newest_concept_contract");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store.finalize_index_contracts_current().unwrap();
         store.mark_concept_contract_dirty().unwrap();
         assert_eq!(
@@ -16791,27 +16712,22 @@ mod tests {
                 .as_deref(),
             Some(CONCEPT_NORMALIZATION_VERSION)
         );
-        drop(store);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn a_schema_missing_an_added_column_is_not_current() {
-        let path = tmp_db("added_column_missing");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         assert!(store.schema_current().unwrap());
         store
             .conn
             .execute_batch("ALTER TABLE fact_sources DROP COLUMN signature_value")
             .unwrap();
         assert!(!store.schema_current().unwrap());
-        drop(store);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn a_failed_column_migration_fails_the_open_and_keeps_the_old_schema() {
-        let path = tmp_db("failed_column_migration");
+        let (_directory, path) = test_db_path();
         {
             let store = Store::open(&path).unwrap();
             store.upsert_file("src/lib.rs", 1, 1).unwrap();
@@ -16838,13 +16754,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!((files, version.as_str()), (1, "8"));
-        drop(raw);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn a_live_snapshot_directory_is_registered_for_exit_cleanup() {
-        let path = tmp_db("snapshot_directory_registry");
+        let (_directory, path) = test_db_path();
         drop(Store::open(&path).unwrap());
         let snapshot = Store::open_read_only(&path).unwrap();
         let directory = snapshot
@@ -16858,26 +16772,22 @@ mod tests {
         assert!(registered());
         drop(snapshot);
         assert!(!registered() && !directory.exists());
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn opening_a_current_index_needs_no_write_lock() {
-        let path = tmp_db("current_open_without_write_lock");
+        let (_directory, path) = test_db_path();
         drop(Store::open(&path).unwrap());
         let writer = Connection::open(&path).unwrap();
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         let reopened = Store::open(&path);
         writer.execute_batch("ROLLBACK").unwrap();
         assert!(reopened.is_ok(), "{:?}", reopened.err());
-        drop(reopened);
-        drop(writer);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn opening_an_index_after_a_file_commit_needs_no_write_lock() {
-        let path = tmp_db("open_after_commit_without_write_lock");
+        let (_directory, path) = test_db_path();
         {
             let mut store = Store::open(&path).unwrap();
             store
@@ -16922,15 +16832,11 @@ mod tests {
                 ("tests/t.rs".to_string(), false)
             ]
         );
-        drop(reopened);
-        drop(writer);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn dependency_cycles_never_join_imports_across_languages() {
-        let path = tmp_db("dep_cycles_cross_language");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let python = store
             .insert_symbol("<module>", "module", "a.py", 1, 100, None, None)
             .unwrap();
@@ -16982,7 +16888,5 @@ mod tests {
             .unwrap();
         assert!(!truncated);
         assert_eq!(members, vec!["c.ts".to_string()]);
-        drop(store);
-        std::fs::remove_file(&path).ok();
     }
 }

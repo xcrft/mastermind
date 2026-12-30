@@ -6973,15 +6973,9 @@ pub fn project_map_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::test_support::{test_db_path, TestStore};
     use std::env;
     use std::path::PathBuf;
-
-    fn tmp_db(name: &str) -> PathBuf {
-        let mut p = env::temp_dir();
-        p.push(format!("mmcg-queries-{}-{}.db", std::process::id(), name));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
 
     #[test]
     fn search_batch_uses_one_snapshot_and_rejects_an_update_between_names() {
@@ -7258,8 +7252,7 @@ mod tests {
 
     #[test]
     fn dependency_queries_preserve_limitations_when_no_edges_are_found() {
-        let path = tmp_db("empty_dependency_precision");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let incoming = callers(&store, "missing", None, None, None).unwrap();
         let outgoing = callees(&store, "missing", None, None, None, None, None).unwrap();
         let affected = impact(&store, "missing", 2, None).unwrap();
@@ -7290,13 +7283,11 @@ mod tests {
             .precision_notes
             .iter()
             .any(|note| note == "unreferenced_candidates_are_not_proven_dead_code"));
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn dependency_queries_identify_calls_and_references_without_changing_defaults() {
-        let path = tmp_db("reference_query_precision");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let target = store
             .insert_symbol("callback", "function", "lib.rs", 1, 1, None, None)
             .unwrap();
@@ -7339,7 +7330,6 @@ mod tests {
             outgoing.edge_precision.unwrap().target_resolution,
             "name_based_candidates"
         );
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -7540,8 +7530,7 @@ mod tests {
 
     #[test]
     fn callees_bounds_candidates_without_hiding_an_exact_selection() {
-        let path = tmp_db("callees_response_limits");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for (name, file) in [
             ("process", "src/a.rs"),
             ("process", "src/b.rs"),
@@ -7605,7 +7594,6 @@ mod tests {
         assert_eq!(complete.total, 3);
         assert_eq!(complete.count, 3);
         assert!(!complete.truncated);
-        std::fs::remove_file(path).ok();
     }
 
     fn verified_concept_freshness() -> ConceptFreshness {
@@ -7852,8 +7840,7 @@ mod tests {
 
     #[test]
     fn concept_ranking_applies_exact_path_sort_before_limit() {
-        let path = tmp_db("concept_path_sort");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for index in (0..100).rev() {
             store
                 .insert_symbol(
@@ -7903,13 +7890,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rebuilt.candidates, response.candidates);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn concept_json_fields_preserve_repository_identity_for_serde_escaping() {
-        let path = tmp_db("concept_raw_json_fields");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let hostile_name = "handler](https://evil.example)<a>`\u{1b}\u{7}\u{202e}";
         let hostile_path = "src/](file://evil)/<b>`handler.rs";
         store
@@ -7946,13 +7931,11 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\\u001b"));
         assert!(json.contains("\\u0007"));
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn concept_snapshot_rejects_a_writer_after_the_freshness_token() {
-        let path = tmp_db("concept_snapshot_race");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .insert_symbol(
                 "ready_handler",
@@ -7967,7 +7950,7 @@ mod tests {
         store.finalize_index_contracts_current().unwrap();
         let expected_data_version = store.data_version().unwrap();
 
-        let writer = rusqlite::Connection::open(&path).unwrap();
+        let writer = rusqlite::Connection::open(store.db_path()).unwrap();
         writer
             .execute(
                 "INSERT INTO symbols(name, kind, file_path, line_start, line_end)
@@ -7985,13 +7968,11 @@ mod tests {
             verified_concept_freshness(),
         );
         assert_eq!(result, Err(ConceptError::SnapshotChanged));
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn concept_query_budget_interrupts_without_partial_candidates() {
-        let path = tmp_db("concept_budget");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for index in 0..2_000 {
             store
                 .insert_symbol(
@@ -8023,13 +8004,11 @@ mod tests {
             store.pop_work_budget();
             let _ = store.take_interrupt_source();
         }
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn impact_terminates_on_cycles_and_reports_truncation() {
-        let path = tmp_db("impact_cycle_termination");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let a = store
             .insert_symbol("a", "function", "x.py", 1, 2, None, None)
             .unwrap();
@@ -8050,15 +8029,13 @@ mod tests {
             .map(|entry| entry.symbol.name.as_str())
             .collect();
         assert!(names.contains(&"b"));
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn impact_reports_exact_limit_and_scopes_seed_kinds_by_language() {
         use crate::store::{PendingEdge, PendingFile, PendingSymbol};
 
-        let path = tmp_db("impact_exact_language_scope");
-        let mut store = Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         let symbol = |name: &str, kind: &str, line: u32| PendingSymbol {
             name: name.to_string(),
             kind: kind.to_string(),
@@ -8138,13 +8115,11 @@ mod tests {
         assert_eq!(overflow.total, 3);
         assert_eq!(overflow.count, 2);
         assert!(overflow.truncated);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn impact_max_depth_8_matches_advertised_contract() {
-        let path = tmp_db("impact_depth_8");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         // Chain: h1 calls seed, h2 calls h1, ..., h9 calls h8 — depth k
         // reaches exactly h1..=hk.
         let mut prev = "seed".to_string();
@@ -8171,7 +8146,6 @@ mod tests {
             !names.contains(&"h9"),
             "h9 is 9 hops away, beyond max_depth=8: {names:?}"
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -8183,8 +8157,7 @@ mod tests {
         assert!(normalize_map_path("C:\\src").is_err());
         assert!(normalize_map_path("src/\u{1b}bad").is_err());
 
-        let path = tmp_db("project_map_literal_scope");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in [
             "src/%dir/a.rs",
             "src/%directory/b.rs",
@@ -8239,13 +8212,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(underscore["files"]["total"], 1);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_is_deterministic_and_labels_entry_points() {
-        let path = tmp_db("project_map");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store.upsert_file("src/main.rs", 1, 1).unwrap();
         store.upsert_file("src/lib.rs", 1, 1).unwrap();
         store.upsert_file("src/app/mod.rs", 1, 1).unwrap();
@@ -8274,13 +8245,11 @@ mod tests {
         .unwrap();
         assert_eq!(file["scope"]["kind"], "file");
         assert_eq!(file["components"]["items"][0]["path"], "src/main.rs");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_labels_entry_point_output_limit() {
-        let path = tmp_db("project_map_entry_point_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for index in 0..=MAP_ENTRY_LIMIT {
             store
                 .upsert_file(&format!("src/app/n{index:02}/main.rs"), 1, 1)
@@ -8306,13 +8275,11 @@ mod tests {
             value["entry_points"]["truncation_reason"],
             "entry_point_limit"
         );
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_production_only_excludes_non_production_paths() {
-        let path = tmp_db("project_map_production_only");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in [
             "src/main.rs",
             "src/core/service.rs",
@@ -8415,13 +8382,11 @@ mod tests {
         assert!(rendered.contains("contests_control"));
         assert!(!rendered.contains("plural_rust_test"));
         assert!(!rendered.contains("plural_js_test"));
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_schema_v1_is_exact_and_components_are_relative() {
-        let path = tmp_db("project_map_schema");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in ["src/app/main.rs", "src/app/nested/lib.rs", "outside.rs"] {
             store.upsert_file(file, 1, 1).unwrap();
         }
@@ -8529,13 +8494,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(file["components"]["items"][0]["path"], "src/app/main.rs");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_reports_exact_top_and_top_probe_truthfully() {
-        let path = tmp_db("project_map_top_probe");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store.upsert_file("src/lib.rs", 1, 1).unwrap();
         store.upsert_file("outside.rs", 1, 1).unwrap();
         let caller = store
@@ -8572,13 +8535,11 @@ mod tests {
         assert_eq!(probed["hotspots"]["returned"], 2);
         assert_eq!(probed["hotspots"]["truncated"], true);
         assert_eq!(probed["hotspots"]["truncation_reason"], "top_probe");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_propagates_path_aggregation_truncation() {
-        let path = tmp_db("project_map_path_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .seed_files(
                 (0..=MAP_PATH_LIMIT).map(|index| format!("src/f{index:05}.rs")),
@@ -8595,13 +8556,11 @@ mod tests {
             assert_eq!(value[section]["truncated"], true);
             assert_eq!(value[section]["truncation_reason"], "path_work_limit");
         }
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_skips_cycles_when_scoped_edge_probe_overflows() {
-        let path = tmp_db("project_map_cycle_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let mut sources = Vec::new();
         for index in 0..225 {
             let file = format!("src/source{index:03}.rs");
@@ -8637,13 +8596,11 @@ mod tests {
             .unwrap()
             .iter()
             .any(|note| note["code"] == "work_limit"));
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_labels_cycle_count_and_membership_limits() {
-        let count_path = tmp_db("project_map_cycle_count_output_limit");
-        let count_store = Store::open(&count_path).unwrap();
+        let count_store = TestStore::new();
         for index in 0..=MAP_CYCLE_LIMIT {
             let left_file = format!("src/cycle{index:02}/left.rs");
             let right_file = format!("src/cycle{index:02}/right.rs");
@@ -8673,8 +8630,7 @@ mod tests {
         assert_eq!(count["cycles"]["truncated"], true);
         assert_eq!(count["cycles"]["truncation_reason"], "cycle_limit");
 
-        let member_path = tmp_db("project_map_cycle_membership_output_limit");
-        let member_store = Store::open(&member_path).unwrap();
+        let member_store = TestStore::new();
         let cycle_size = MAP_CYCLE_MEMBERSHIP_LIMIT + 1;
         let mut ids = Vec::with_capacity(cycle_size);
         let mut names = Vec::with_capacity(cycle_size);
@@ -8706,9 +8662,6 @@ mod tests {
             member["cycles"]["truncation_reason"],
             "cycle_membership_limit"
         );
-
-        std::fs::remove_file(&count_path).ok();
-        std::fs::remove_file(&member_path).ok();
     }
 
     #[test]
@@ -8741,8 +8694,8 @@ mod tests {
                 .unwrap()
         }
 
-        let first_path = tmp_db("project_map_stable_first");
-        let second_path = tmp_db("project_map_stable_second");
+        let (_first_directory, first_path) = test_db_path();
+        let (_second_directory, second_path) = test_db_path();
         let first = build(&first_path, false);
         let second_before = build(&second_path, true);
         assert_eq!(first, second_before);
@@ -8755,8 +8708,6 @@ mod tests {
             serde_json::to_value(project_map_with_options(&store, "src", 2, 20, false).unwrap())
                 .unwrap();
         assert_eq!(first, second_after);
-        std::fs::remove_file(&first_path).ok();
-        std::fs::remove_file(&second_path).ok();
     }
 
     #[test]
@@ -8789,8 +8740,8 @@ mod tests {
                 .unwrap()
         }
 
-        let first_path = tmp_db("project_map_semantic_ties_first");
-        let second_path = tmp_db("project_map_semantic_ties_second");
+        let (_first_directory, first_path) = test_db_path();
+        let (_second_directory, second_path) = test_db_path();
         let first = build(&first_path, false);
         let second_before = build(&second_path, true);
         assert_eq!(first, second_before);
@@ -8804,14 +8755,11 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(first, second_after);
-        std::fs::remove_file(&first_path).ok();
-        std::fs::remove_file(&second_path).ok();
     }
 
     #[test]
     fn project_map_large_out_of_scope_fixture_stays_within_fetch_caps() {
-        let path = tmp_db("project_map_out_of_scope");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .seed_files(
                 (0..100_000).map(|index| format!("vendor/f{index:06}.rs")),
@@ -8827,13 +8775,11 @@ mod tests {
         assert_eq!(value["files"]["total"], 2);
         assert_eq!(value["files"]["returned"], 2);
         assert_eq!(value["files"]["truncated"], false);
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_reports_component_top_limit() {
-        let path = tmp_db("project_map_component_top_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in ["alpha/lib.rs", "beta/lib.rs", "gamma/lib.rs"] {
             store.upsert_file(file, 1, 1).unwrap();
         }
@@ -8844,13 +8790,11 @@ mod tests {
         assert_eq!(value["components"]["returned"], 1);
         assert_eq!(value["components"]["truncated"], true);
         assert_eq!(value["components"]["truncation_reason"], "top_limit");
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_dot_component_boundaries_exclude_nested_and_work_at_root() {
-        let directory_path = tmp_db("project_map_dot_directory");
-        let directory_store = Store::open(&directory_path).unwrap();
+        let directory_store = TestStore::new();
         for file in ["src/app/lib.rs", "src/app/nested/lib.rs", "outside.rs"] {
             directory_store.upsert_file(file, 1, 1).unwrap();
         }
@@ -8904,8 +8848,7 @@ mod tests {
         assert_eq!(nested["boundaries"]["returned"], 1);
         assert_eq!(nested["boundaries"]["items"][0]["name"], "nested_target");
 
-        let root_path = tmp_db("project_map_dot_root");
-        let root_store = Store::open(&root_path).unwrap();
+        let root_store = TestStore::new();
         for file in ["root.rs", "root_caller.rs", "pkg/lib.rs", "pkg/caller.rs"] {
             root_store.upsert_file(file, 1, 1).unwrap();
         }
@@ -8966,14 +8909,11 @@ mod tests {
         assert_eq!(dot["boundaries"]["items"][0]["name"], "root_target");
         assert_eq!(package["boundaries"]["returned"], 1);
         assert_eq!(package["boundaries"]["items"][0]["name"], "nested_target");
-        std::fs::remove_file(&directory_path).ok();
-        std::fs::remove_file(&root_path).ok();
     }
 
     #[test]
     fn project_map_boundary_exact_cap_is_not_truncated() {
-        let path = tmp_db("project_map_boundary_exact_cap");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store.upsert_file("src/lib.rs", 1, 1).unwrap();
         store.upsert_file("outside.rs", 1, 1).unwrap();
         let caller = store
@@ -9005,13 +8945,11 @@ mod tests {
         assert_eq!(boundaries["returned"], MAP_BOUNDARY_LIMIT as u32);
         assert_eq!(boundaries["truncated"], false);
         assert!(boundaries.get("truncation_reason").is_none());
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn project_map_boundary_cap_plus_one_and_global_probe_are_truthful() {
-        let cap_path = tmp_db("project_map_boundary_cap_plus_one");
-        let cap_store = Store::open(&cap_path).unwrap();
+        let cap_store = TestStore::new();
         cap_store.upsert_file("src/lib.rs", 1, 1).unwrap();
         cap_store.upsert_file("outside.rs", 1, 1).unwrap();
         let cap_caller = cap_store
@@ -9044,8 +8982,7 @@ mod tests {
         assert_eq!(cap_boundaries["truncated"], true);
         assert_eq!(cap_boundaries["truncation_reason"], "top_probe");
 
-        let global_path = tmp_db("project_map_boundary_global_probe");
-        let global_store = Store::open(&global_path).unwrap();
+        let global_store = TestStore::new();
         global_store.upsert_file("outside.rs", 1, 1).unwrap();
         let global_caller = global_store
             .insert_symbol("caller", "function", "outside.rs", 1, 2, None, None)
@@ -9097,8 +9034,6 @@ mod tests {
             global_probe["boundaries"]["truncation_reason"],
             "global_probe_limit"
         );
-        std::fs::remove_file(&cap_path).ok();
-        std::fs::remove_file(&global_path).ok();
     }
 
     #[test]
@@ -9125,8 +9060,7 @@ mod tests {
 
     #[test]
     fn files_response_reports_bounded_inventory() {
-        let path = tmp_db("files_response_limit");
-        let mut store = Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         for (file, language) in [
             ("src/a.rs", "rust"),
             ("src/b.rs", "rust"),
@@ -9179,13 +9113,11 @@ mod tests {
         assert_eq!(complete.count, 3);
         assert_eq!(complete.row_limit, None);
         assert!(!complete.truncated);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn unreferenced_response_reports_exact_total_and_bounded_rows() {
-        let path = tmp_db("unreferenced_response_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for (name, file) in [
             ("alpha", "src/a.rs"),
             ("beta", "src/b.rs"),
@@ -9215,13 +9147,11 @@ mod tests {
         assert_eq!(complete.count, 3);
         assert_eq!(complete.row_limit, None);
         assert!(!complete.truncated);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn api_surface_response_reports_exact_total_and_bounded_rows() {
-        let path = tmp_db("api_surface_response_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let caller = store
             .insert_symbol("outside", "function", "src/main.rs", 1, 3, None, None)
             .unwrap();
@@ -9265,13 +9195,11 @@ mod tests {
         assert_eq!(complete.count, 3);
         assert_eq!(complete.row_limit, None);
         assert!(!complete.truncated);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn imported_by_response_reports_selector_precision_and_bounded_rows() {
-        let path = tmp_db("imported_by_response_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in ["src/a.rs", "src/b.rs", "src/c.rs"] {
             let module = store
                 .insert_symbol("<module>", "module", file, 1, 1, None, None)
@@ -9306,13 +9234,11 @@ mod tests {
 
         let normalized = imported_by(&store, "core", "unsupported", None, Some(2)).unwrap();
         assert_eq!(normalized.match_kind, "name");
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn callers_response_reports_exact_total_and_bounded_rows() {
-        let path = tmp_db("callers_response_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let target = store
             .insert_symbol("target", "function", "src/target.rs", 1, 2, None, None)
             .unwrap();
@@ -9350,13 +9276,11 @@ mod tests {
         assert_eq!(complete.count, 3);
         assert_eq!(complete.row_limit, None);
         assert!(!complete.truncated);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn imports_response_reports_exact_total_and_bounded_rows() {
-        let path = tmp_db("imports_response_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let module = store
             .insert_symbol("<module>", "module", "src/app.rs", 1, 1, None, None)
             .unwrap();
@@ -9389,13 +9313,11 @@ mod tests {
         assert_eq!(complete.count, 3);
         assert_eq!(complete.row_limit, None);
         assert!(!complete.truncated);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn symbols_in_file_response_reports_exact_total_and_bounded_rows() {
-        let path = tmp_db("symbols_in_file_response_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for (name, line) in [("alpha", 1), ("beta", 2), ("gamma", 3)] {
             store
                 .insert_symbol(name, "function", "src/app.rs", line, line, None, None)
@@ -9425,13 +9347,11 @@ mod tests {
         assert_eq!(complete.count, 3);
         assert_eq!(complete.row_limit, None);
         assert!(!complete.truncated);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn recent_changes_filters() {
-        let path = tmp_db("recent_changes_filters");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         // indexer stores indexed_at in ms — match that convention
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -9465,8 +9385,6 @@ mod tests {
         assert!(bounded.truncated);
         assert_eq!(bounded.row_limit, Some(1));
         assert_eq!(bounded.files[0].path, "file_a.py");
-
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -9551,8 +9469,7 @@ mod tests {
 
     #[test]
     fn outline_tree() {
-        let path = tmp_db("outline_tree");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         // Class Foo (line 1) with methods bar (5) and baz (10).
         let foo = store
             .insert_symbol("Foo", "class", "x.py", 1, 15, None, None)
@@ -9607,14 +9524,11 @@ mod tests {
         assert_eq!(bounded.nodes[0].name, "Foo");
         assert_eq!(bounded.nodes[0].children.len(), 2);
         assert!(!bounded.depth_limited);
-
-        std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn bounded_outline_discloses_depth_cutoff() {
-        let path = tmp_db("bounded_outline_depth");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         let mut parent = None;
         for depth in 0..=OUTLINE_MAX_DEPTH + 1 {
             parent = Some(
@@ -9643,8 +9557,6 @@ mod tests {
             .precision_notes
             .iter()
             .any(|note| note == "descendants_beyond_tree_depth_limit_are_omitted"));
-
-        std::fs::remove_file(path).ok();
     }
 
     fn mk_sym(name: &str, kind: &str, file: &str, line: u32, decorators: Option<&str>) -> Symbol {
@@ -9696,8 +9608,7 @@ mod tests {
 
     #[test]
     fn bounded_search_reports_exact_raw_total_without_partial_grouping() {
-        let path = tmp_db("bounded_search_raw_total");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for file in ["src/a.rs", "src/b.rs", "src/c.rs"] {
             store
                 .insert_symbol("shared", "function", file, 1, 2, None, None)
@@ -9713,13 +9624,11 @@ mod tests {
         assert_eq!(response.raw_work_limit, None);
         assert_eq!(response.raw_candidate_total, 3);
         assert_eq!(response.raw_candidates_examined, 2);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn bounded_partial_search_marks_group_total_unknown_at_work_cap() {
-        let path = tmp_db("bounded_search_work_limit");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for index in 0..=SEARCH_RAW_WORK_LIMIT {
             store
                 .insert_symbol(
@@ -9745,7 +9654,6 @@ mod tests {
         assert!(response.precision_notes.iter().any(|note| {
             note == "partial_type_groups_and_location_lists_may_be_incomplete_after_raw_work_limit"
         }));
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -9788,8 +9696,7 @@ mod tests {
 
     #[test]
     fn search_collapses_partial_types_only_within_the_same_namespace() {
-        let path = tmp_db("partial_namespace_identity");
-        let mut store = Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         for (file, namespace) in [
             ("AppA/One.cs", "AppA"),
             ("AppA/Two.cs", "AppA"),
@@ -9843,13 +9750,11 @@ mod tests {
             .map(|hit| hit.locations.as_ref().unwrap().len())
             .collect();
         assert_eq!(location_counts, vec![2, 1]);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
     fn search_uses_the_full_nested_namespace_identity_for_partials() {
-        let path = tmp_db("partial_nested_namespace_identity");
-        let mut store = Store::open(&path).unwrap();
+        let mut store = TestStore::new();
         for (file, outer) in [
             ("AppA/One.cs", "AppA"),
             ("AppA/Two.cs", "AppA"),
@@ -9912,7 +9817,6 @@ mod tests {
             .map(|hit| hit.locations.as_ref().unwrap().len())
             .collect::<Vec<_>>();
         assert_eq!(location_counts, vec![2, 1]);
-        std::fs::remove_file(path).ok();
     }
 
     fn impact_repo(name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -9957,17 +9861,15 @@ mod tests {
         std::fs::write(target, content).unwrap();
     }
 
-    fn index_impact(root: &Path, name: &str) -> Store {
-        let db = env::temp_dir().join(format!("mmcg-impact-db-{}-{name}.db", std::process::id()));
-        let _ = std::fs::remove_file(&db);
-        let mut store = Store::open(db).unwrap();
+    fn index_impact(root: &Path) -> TestStore {
+        let mut store = TestStore::new();
         crate::indexer::Indexer::new(root)
             .index_all(&mut store, true)
             .unwrap();
         store
     }
 
-    fn brief_repo(name: &str) -> (PathBuf, Store) {
+    fn brief_repo(name: &str) -> (PathBuf, TestStore) {
         let escaped_source_path = if cfg!(windows) {
             "src/é quoted.py"
         } else {
@@ -10005,7 +9907,7 @@ mod tests {
             escaped_source_path,
             "def unicode_target():\n    return 2\n",
         );
-        let store = index_impact(&root, name);
+        let store = index_impact(&root);
         (root, store)
     }
 
@@ -10233,7 +10135,7 @@ mod tests {
             "brief_no_change",
             &[("src/app.py", "def stable():\n    return 1\n")],
         );
-        let store = index_impact(&root, "brief_no_change");
+        let store = index_impact(&root);
         let packet = brief(
             &store,
             &root,
@@ -10560,7 +10462,7 @@ mod tests {
             "status_external_db",
             &[("src/app.py", "def current():\n    return 1\n")],
         );
-        let store = index_impact(&root, "status_external_db");
+        let store = index_impact(&root);
         assert!(!store.db_path().starts_with(&root));
 
         let response = crate::query_service::index_status(&store).unwrap();
@@ -10623,7 +10525,7 @@ mod tests {
             "src/app.py",
             "def target():\n    return 2\n\ndef caller():\n    return target()\n",
         );
-        let store = index_impact(&root, "body_edit");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         assert!(response
             .changes
@@ -10653,7 +10555,7 @@ mod tests {
             "tests/test_app.py",
             "def test_value():\n    assert 2 == 2\n",
         );
-        let store = index_impact(&root, "changed_test");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         let candidate = response
             .tests
@@ -10742,7 +10644,7 @@ fn unrelated_function() { run(); }
             ],
         );
         write_impact_file(&root, "core/src/task.rs", &source.replace('1', "2"));
-        let store = index_impact(&root, "rust_library");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 2, 100).unwrap();
         let linked: BTreeSet<_> = response
             .tests
@@ -10789,7 +10691,7 @@ fn local() { assert_eq!(api::task::run(), 2); }
             ],
         );
         write_impact_file(&root, "tests/local.rs", &suite.replace('1', "2"));
-        let store = index_impact(&root, "shadowed_crate");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 1, 100).unwrap();
         let direct: Vec<_> = response
             .tests
@@ -10946,7 +10848,7 @@ fn ordinary_and_cli() {
             "src/lib.rs",
             "pub fn emit() -> u8 { 2 }\npub fn inspect() -> u8 { 0 }\n",
         );
-        let store = index_impact(&root, "rust_child_cli");
+        let store = index_impact(&root);
         let impact = || change_impact(&store, &root, "HEAD", 1, 100);
         let tests = impact().unwrap().tests;
         let linked: Vec<_> = tests
@@ -11074,7 +10976,7 @@ fn conditional() { launch("conditional"); }
             ],
         );
         write_impact_file(&root, "src/lib.rs", &source.replace("{ 1 }", "{ 2 }"));
-        let store = index_impact(&root, "cli_method_owner");
+        let store = index_impact(&root);
         let tests = change_impact(&store, &root, "HEAD", 1, 100).unwrap().tests;
         let calls: Vec<_> = tests
             .items
@@ -11194,7 +11096,7 @@ fn no_flag() { Runner.start(&[]); }
             ],
         );
         write_impact_file(&root, "src/lib.rs", &baseline.replace("{ 1 }", "{ 2 }"));
-        let store = index_impact(&root, "cli_guard");
+        let store = index_impact(&root);
         let impact = |depth| change_impact(&store, &root, "HEAD", depth, 1).unwrap();
         assert!(impact(1).tests.items.is_empty());
         let response = impact(2);
@@ -11272,7 +11174,7 @@ fn main() {
         );
         write_impact_file(&root, "Cargo.toml", "[package]\nname='depot'\n");
         write_impact_file(&root, "src/lib.rs", "pub fn save() -> u8 { 2 }\n");
-        let store = index_impact(&root, "cli_paging");
+        let store = index_impact(&root);
         let page = |cursor| paged_test_impact(&store, &root, 1, cursor);
         let before = rust_cli::PARSES.get();
         let (first, cursor) = page(TestCursor::default()).unwrap();
@@ -11319,7 +11221,7 @@ fn invokes() {
             ],
         );
         write_impact_file(&root, "src/lib.rs", "pub fn save() -> u8 { 2 }\n");
-        let mut store = index_impact(&root, "cli_writes");
+        let mut store = index_impact(&root);
         let query = |store: &Store| change_impact(store, &root, "HEAD", 1, 100);
         assert_eq!(query(&store).unwrap().tests.total, Some(0));
         let cold = rust_cli::PARSES.get();
@@ -11376,7 +11278,7 @@ fn invokes() {
         );
         let root = impact_repo("cli_limit", &files);
         write_impact_file(&root, "src/lib.rs", "pub fn save() -> u8 { 2 }\n");
-        let store = index_impact(&root, "cli_limit");
+        let store = index_impact(&root);
         let (response, cursor) =
             paged_test_impact(&store, &root, 1, TestCursor::default()).unwrap();
         assert_eq!(response.tests.total, None);
@@ -11415,7 +11317,7 @@ fn spec_call() { task_core::spec::run(); }
             ],
         );
         write_impact_file(&root, "src/task.rs", "pub fn run() -> u8 { 2 }\n");
-        let store = index_impact(&root, "rust_manifest");
+        let store = index_impact(&root);
         let linked = || {
             change_impact(&store, &root, "HEAD", 1, 100)
                 .unwrap()
@@ -11486,7 +11388,7 @@ fn nested_call() { crate::nested::helpers::other(); }
                 "mod helpers {\n    pub use self::other as added;",
             ),
         );
-        let store = index_impact(&root, "module_seeds");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         let test = |name| {
             response
@@ -11523,7 +11425,7 @@ fn nested_call() { crate::nested::helpers::other(); }
                 "mod helpers {\n    pub use self::other as exported;",
             ),
         );
-        let both = index_impact(&root, "both_module_seeds");
+        let both = index_impact(&root);
         let response = change_impact(&both, &root, "HEAD", 3, 100).unwrap();
         let sources = |name| {
             response
@@ -11581,7 +11483,7 @@ fn across_modules() { unrelated(); }
             ],
         );
         write_impact_file(&root, "src/local.rs", &local.replace("{ 1 }", "{ 2 }"));
-        let store = index_impact(&root, "private_tree");
+        let store = index_impact(&root);
         let (page, next) = paged_test_impact(&store, &root, 3, TestCursor::default()).unwrap();
         assert_eq!(page.tests.total, Some(3));
         assert!(next.is_none());
@@ -11644,7 +11546,7 @@ mod tests {
             ],
         );
         write_impact_file(&root, "src/lib.rs", &source.replace("{ 1 }", "{ 2 }"));
-        let store = index_impact(&root, "rust_call_shape");
+        let store = index_impact(&root);
         let tests = change_impact(&store, &root, "HEAD", 1, 100).unwrap().tests;
         let linked: BTreeSet<_> = tests
             .items
@@ -11707,7 +11609,7 @@ fn local() { backend::Connection::open(); }
         );
         write_impact_file(&root, "Cargo.toml", manifest);
         write_impact_file(&root, "src/lib.rs", &source.replace('1', "2"));
-        let store = index_impact(&root, "rust_imported_types");
+        let store = index_impact(&root);
         let impact = || {
             change_impact(&store, &root, "HEAD", 1, 100)
                 .unwrap()
@@ -11797,7 +11699,7 @@ fn via_trait() {
             ],
         );
         write_impact_file(&root, "src/reader.rs", &source.replace("{ 1 }", "{ 2 }"));
-        let store = index_impact(&root, "rust_owners");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 2, 100).unwrap();
         let seeds = |name| {
             response
@@ -11890,7 +11792,7 @@ mod uncertain {
             ],
         );
         write_impact_file(&root, "src/reader.rs", &reader.replace("{ 1 }", "{ 2 }"));
-        let store = index_impact(&root, "parent_imports");
+        let store = index_impact(&root);
         let (page, next) = paged_test_impact(&store, &root, 3, TestCursor::default()).unwrap();
         assert!(next.is_none());
         let depths: BTreeMap<_, _> = page
@@ -11995,7 +11897,7 @@ mod real {
             ],
         );
         write_impact_file(&root, "src/active.rs", &source.replace('1', "2"));
-        let store = index_impact(&root, "scoped_callers");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         let linked: BTreeSet<_> = response
             .tests
@@ -12036,7 +11938,7 @@ fn uses_native_dispatch() { assert!(dispatch() > 0); }
 "#;
         let root = impact_repo("cfg_dispatch", &[("src/lib.rs", baseline)]);
         write_impact_file(&root, "src/lib.rs", &baseline.replace('1', "3"));
-        let store = index_impact(&root, "cfg_dispatch");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 1, 100).unwrap();
         let [test] = response.tests.items.as_slice() else {
             panic!("expected one test")
@@ -12080,7 +11982,7 @@ mod checks {
             "src/lib.rs",
             &baseline.replacen("    1\n", "    2\n", 1),
         );
-        let store = index_impact(&root, "inline_rust_tests");
+        let store = index_impact(&root);
 
         for depth in [1, 2] {
             let response = change_impact(&store, &root, "HEAD", depth, 100).unwrap();
@@ -12187,7 +12089,7 @@ mod checks {
             "src/lib.rs",
             &baseline.replace("let observed = 1;", "let observed = 2;"),
         );
-        let store = index_impact(&root, "changed_inline_test");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         assert!(response
             .changes
@@ -12225,7 +12127,7 @@ mod checks {
         ] {
             let root = impact_repo(label, &[("src/lib.rs", before)]);
             write_impact_file(&root, "src/lib.rs", after);
-            let store = index_impact(&root, label);
+            let store = index_impact(&root);
             let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
             assert_eq!(response.changes.symbols.items.len(), 1);
             let changed = &response.changes.symbols.items[0];
@@ -12272,7 +12174,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "src/lib.rs",
             &baseline.replace("\"before\"", "\"after\""),
         );
-        let store = index_impact(&root, "attribute_arguments");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         assert_eq!(response.changes.symbols.items.len(), 1);
         assert_eq!(response.changes.symbols.items[0].name, "value");
@@ -12311,7 +12213,7 @@ fn checks_value() { assert_eq!(value(), 1); }
         ] {
             let root = impact_repo(label, &[("tests/test_values.py", before)]);
             write_impact_file(&root, "tests/test_values.py", after);
-            let store = index_impact(&root, label);
+            let store = index_impact(&root);
             let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
             assert_eq!(response.changes.symbols.items.len(), 1);
             let changed = &response.changes.symbols.items[0];
@@ -12360,7 +12262,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "src/app.py",
             &baseline.replace("timeout=1", "timeout=2"),
         );
-        let store = index_impact(&root, "python_decorator_callers");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         assert_eq!(response.changes.symbols.items.len(), 1);
         assert_eq!(response.changes.symbols.items[0].name, "value");
@@ -12402,7 +12304,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "tests/test_values.py",
             &baseline.replace("[1]", "[2]"),
         );
-        let store = index_impact(&root, "python_method_decorator");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         let seeds = &response.changes.symbols.items;
         assert!(seeds.iter().any(|s| s.name == "test_value"
@@ -12460,7 +12362,7 @@ fn checks_value() { assert_eq!(value(), 1); }
         ] {
             let root = impact_repo(label, &[("tests/test_scopes.py", baseline)]);
             write_impact_file(&root, "tests/test_scopes.py", &current);
-            let store = index_impact(&root, label);
+            let store = index_impact(&root);
             let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
             let changed = response
                 .changes
@@ -12512,7 +12414,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "tests/test_scopes.py",
             "class TestB:\n    def test_run(self):\n        assert 2 > 0\n",
         );
-        let store = index_impact(&root, "removed_scoped_test");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         assert!(response
             .changes
@@ -12548,7 +12450,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "root_stale",
             &[("src/app.py", "def value():\n    return 1\n")],
         );
-        let store = index_impact(&root, "root_stale");
+        let store = index_impact(&root);
         store.set_meta("index_root", "/definitely/wrong").unwrap();
         assert_eq!(
             change_impact(&store, &root, "HEAD", 3, 100).unwrap_err(),
@@ -12563,7 +12465,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "same_mtime",
             &[("src/app.py", "def value():\n    return 1\n")],
         );
-        let store = index_impact(&root, "same_mtime");
+        let store = index_impact(&root);
         write_impact_file(&root, "src/app.py", "def value():\n    return 2\n");
         assert_eq!(
             change_impact(&store, &root, "HEAD", 3, 100).unwrap_err(),
@@ -12576,7 +12478,7 @@ fn checks_value() { assert_eq!(value(), 1); }
     fn change_impact_normalizes_subdirectory_root() {
         let root = impact_repo("subdir", &[("src/app.py", "def value():\n    return 1\n")]);
         write_impact_file(&root, "src/app.py", "def value():\n    return 2\n");
-        let store = index_impact(&root, "subdir");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root.join("src"), "HEAD", 3, 100).unwrap();
         assert_eq!(response.scope.repository_relative_root, "src");
         assert!(response
@@ -12595,7 +12497,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "backslash_subdir",
             &[("src/app.py", "def value():\n    return 1\n")],
         );
-        let store = index_impact(&root, "backslash_subdir");
+        let store = index_impact(&root);
         let aliased_scope = root.join(r"src\scope");
         std::fs::create_dir(&aliased_scope).unwrap();
 
@@ -12616,7 +12518,7 @@ fn checks_value() { assert_eq!(value(), 1); }
         }
         let root = impact_repo("seed_overflow", &[("src/many.py", &baseline)]);
         write_impact_file(&root, "src/many.py", &current);
-        let store = index_impact(&root, "seed_overflow");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         assert!(response.impact.truncated);
         assert_eq!(
@@ -12650,7 +12552,7 @@ fn checks_value() { assert_eq!(value(), 1); }
     fn change_impact_never_claims_focused_tests_replace_full_gate() {
         let root = impact_repo("caveat", &[("src/app.py", "def value():\n    return 1\n")]);
         write_impact_file(&root, "src/app.py", "def value():\n    return 2\n");
-        let store = index_impact(&root, "caveat");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         assert!(response.impact.items.is_empty());
         assert!(response
@@ -12698,7 +12600,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "core/test_core.py",
             "from core.app import target, helper\n\ndef test_direct():\n    assert target() == 2\n    return target()\n\ndef test_transitive():\n    return helper()\n\ndef test_heuristic():\n    return True\n",
         );
-        let store = index_impact(&root, "non_empty_golden");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         let mut full = serde_json::to_string_pretty(&response).unwrap();
         full.push('\n');
@@ -12733,8 +12635,7 @@ fn checks_value() { assert_eq!(value(), 1); }
         assert!(precision
             .iter()
             .any(|value| value == "targets:name_based_candidates"));
-        let path = tmp_db("impact_collision");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         store
             .insert_symbol("same", "function", "a.rs", 1, 2, None, None)
             .unwrap();
@@ -12742,7 +12643,6 @@ fn checks_value() { assert_eq!(value(), 1); }
             .insert_symbol("same", "function", "b.rs", 1, 2, None, None)
             .unwrap();
         assert_eq!(store.definition_count("same").unwrap(), 2);
-        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -12770,7 +12670,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "src/second.py",
             "def shared():\n    return 2\n\ndef second_caller():\n    return shared()\n",
         );
-        let store = index_impact(&root, "same_named_seeds");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
 
         assert!(response.precision_notes.iter().any(|note| {
@@ -12835,7 +12735,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "src/app.py",
             "def target():\n    return 2\n\ndef helper():\n    return target()\n",
         );
-        let store = index_impact(&root, "classifications");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         let classes = response
             .tests
@@ -12874,7 +12774,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             &[("src/app.py", "def value():\n    return 1\n")],
         );
         write_impact_file(&root, "src/app.py", "def value():\n    return 2\n");
-        let store = index_impact(&root, "unguarded_local_graph_limit");
+        let store = index_impact(&root);
         for index in 0..256 {
             let caller = store
                 .insert_symbol(
@@ -12929,7 +12829,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             &[("src/app.py", "def value():\n    return 1\n")],
         );
         write_impact_file(&root, "src/app.py", "def value():\n    return 2\n");
-        let store = index_impact(&root, "data_version_race");
+        let store = index_impact(&root);
         let db = store.db_path().to_path_buf();
         let _hook =
             install_impact_test_hook(ImpactTestStage::BeforeDataVersionRecheck, move || {
@@ -12955,7 +12855,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             &[("src/app.py", "def value():\n    return 1\n")],
         );
         write_impact_file(&root, "src/app.py", "def value():\n    return 2\n");
-        let store = index_impact(&root, "same_status_race");
+        let store = index_impact(&root);
         let changed = root.join("src/app.py");
         let _hook =
             install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
@@ -12981,7 +12881,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             &[("src/app.py", "def value():\n    return 1\n")],
         );
         write_impact_file(&root, "src/app.py", "def value():\n    return 2\n");
-        let store = index_impact(&root, "non_utf8_changed_path");
+        let store = index_impact(&root);
         let invalid_name = OsString::from_vec(b"untracked-\xff.bin".to_vec());
         std::fs::write(root.join(invalid_name), b"unrepresented").unwrap();
 
@@ -13026,7 +12926,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             &[("src/app.py", "def value():\n    return 1\n")],
         );
         write_impact_file(&root, "src/app.py", "def value():\n    return 2\n");
-        let store = index_impact(&root, "head_race");
+        let store = index_impact(&root);
         let commit_root = root.clone();
         let _hook =
             install_impact_test_hook(ImpactTestStage::BeforeGitSnapshotRecheck, move || {
@@ -13052,8 +12952,7 @@ fn checks_value() { assert_eq!(value(), 1); }
 
     #[test]
     fn test_heuristics_are_scoped_in_sql_and_skip_on_probe_overflow() {
-        let path = tmp_db("heuristic_scope");
-        let store = Store::open(&path).unwrap();
+        let store = TestStore::new();
         for index in 0..501 {
             store
                 .insert_symbol(
@@ -13085,13 +12984,12 @@ fn checks_value() { assert_eq!(value(), 1); }
         assert!(rows
             .iter()
             .all(|symbol| symbol.file_path.starts_with("src/")));
-        std::fs::remove_file(path).ok();
     }
 
-    fn heuristic_engine_fixture(name: &str) -> (PathBuf, Store) {
+    fn heuristic_engine_fixture(name: &str) -> (PathBuf, TestStore) {
         let root = impact_repo(name, &[("src/app.py", "def target():\n    return 1\n")]);
         write_impact_file(&root, "src/app.py", "def target():\n    return 2\n");
-        let store = index_impact(&root, name);
+        let store = index_impact(&root);
         // These rows have no files behind them. Restoring the recorded commit
         // keeps them out of the source check, so the test measures the caps.
         let bound = store.indexed_commit().unwrap().expect("a recorded commit");
@@ -13136,7 +13034,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             &[("src/app.py", "def target():\n    return 1\n")],
         );
         write_impact_file(&root, "src/app.py", "def target():\n    return 2\n");
-        let store = index_impact(&root, "heuristic_symbol_bounds");
+        let store = index_impact(&root);
         let connection = rusqlite::Connection::open(store.db_path()).unwrap();
         let insert = |start: u32, end: u32| {
             connection
@@ -13413,7 +13311,7 @@ fn checks_value() { assert_eq!(value(), 1); }
             "src/test_impact.py",
             "from src.app import target\n\ndef test_direct():\n    assert target() == 2\n    return target()\n",
         );
-        let store = index_impact(&root, "precedence");
+        let store = index_impact(&root);
         let response = change_impact(&store, &root, "HEAD", 3, 100).unwrap();
         let candidate = response
             .tests

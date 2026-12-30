@@ -105,7 +105,8 @@ mastermind verification run .mastermind/tasks/001-feature/spec.md --id unit --js
 
 | Declaration | Contract |
 |---|---|
-| `argv` | Run directly with null stdin and the inherited environment, except `MASTERMIND_RUNTIME_KEY` and `MASTERMIND_RUNTIME_NONCE`. These identify the cached runner and are removed before launching the declared command. Shell syntax needs an explicit shell executable |
+| `argv` | Run directly with null stdin. Shell syntax needs an explicit shell executable |
+| Environment | Checks inherit the environment except for the runner's cache identifiers (`MASTERMIND_RUNTIME_KEY`, `MASTERMIND_RUNTIME_NONCE`) and npm launcher settings (`MASTERMIND_INSTALL_MODE`, `MASTERMIND_VERSION`, `MASTERMIND_PACKAGE`, `MASTERMIND_SHARE_DIR`, `MASTERMIND_INSTALLER_JS`, `MASTERMIND_LAUNCHER_JS`, `MASTERMIND_NODE`). This lets a check use the project's pinned `mmcg` version |
 | `cmd` | Must equal the displayed argv. Simple arguments stay bare, others use single quotes with `'\''` for an apostrophe. Preflight prints the required `cmd` on a mismatch |
 | Executable lookup | Absolute `PATH` entries only |
 | Runs per spec | 32 |

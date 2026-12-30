@@ -492,6 +492,14 @@ fn cached_verification_keeps_runtime_admission_out_of_independent_children() {
         "test \"${MASTERMIND_RUNTIME_KEY+x}\" != x || exit 31\n\
          test \"${MASTERMIND_RUNTIME_NONCE+x}\" != x || exit 32\n\
          test \"$MMCG_TEST_MARKER\" = inherited || exit 33\n\
+         test \"${MASTERMIND_VERSION+x}\" != x || exit 34\n\
+         test \"${MASTERMIND_PACKAGE+x}\" != x || exit 35\n\
+         test \"${MASTERMIND_INSTALL_MODE+x}\" != x || exit 36\n\
+         test \"${MASTERMIND_SHARE_DIR+x}\" != x || exit 37\n\
+         test \"${MASTERMIND_INSTALLER_JS+x}\" != x || exit 38\n\
+         test \"${MASTERMIND_LAUNCHER_JS+x}\" != x || exit 39\n\
+         test \"${MASTERMIND_NODE+x}\" != x || exit 40\n\
+         test \"$MASTERMIND_WORKFLOW_HOME\" = \"$HOME/workflows\" || exit 41\n\
          exec \"$MMCG_TEST_INDEPENDENT_NATIVE\" --version\n",
     )
     .unwrap();
@@ -535,6 +543,14 @@ fn cached_verification_keeps_runtime_admission_out_of_independent_children() {
         .current_dir(&repo)
         .env("MASTERMIND_RUNTIME_KEY", prepared["key"].as_str().unwrap())
         .env("MASTERMIND_RUNTIME_NONCE", NONCE)
+        .env("MASTERMIND_VERSION", "5.1.0")
+        .env("MASTERMIND_PACKAGE", "@xcraftmind/mastermind")
+        .env("MASTERMIND_INSTALL_MODE", "project")
+        .env("MASTERMIND_SHARE_DIR", "/parent/share")
+        .env("MASTERMIND_INSTALLER_JS", "/parent/bin/install.js")
+        .env("MASTERMIND_LAUNCHER_JS", "/parent/bin/mastermind.js")
+        .env("MASTERMIND_NODE", "/parent/bin/node")
+        .env("MASTERMIND_WORKFLOW_HOME", f.temp.path().join("workflows"))
         .env("MMCG_TEST_MARKER", "inherited")
         .env("MMCG_TEST_INDEPENDENT_NATIVE", &f.source)
         .args(["verification", "run", spec, "--id", "unit", "--json"])

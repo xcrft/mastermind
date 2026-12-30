@@ -263,7 +263,14 @@ struct Context {
     root: RootCapability,
     spec: ParsedSpec,
     binding: Binding,
+    initial: Option<crate::task_worktree::InitialWorktree>,
     directory: PathBuf,
+}
+
+impl Context {
+    fn same_task(&self, other: &Self) -> bool {
+        self.binding == other.binding && self.initial == other.initial
+    }
 }
 
 fn context(spec_path: &Path, repo_root: &Path, deadline: Instant) -> Result<Context, String> {
@@ -344,6 +351,7 @@ fn context(spec_path: &Path, repo_root: &Path, deadline: Instant) -> Result<Cont
         root,
         spec,
         binding,
+        initial: state.initial_worktree,
         directory,
     })
 }
@@ -606,10 +614,9 @@ fn recheck_inspection_context(
     root: &Path,
     deadline: Instant,
 ) -> Result<(), String> {
-    if context(spec_path, root, deadline)
+    if !context(spec_path, root, deadline)
         .map_err(|_| "verification_context_unavailable")?
-        .binding
-        != current.binding
+        .same_task(current)
     {
         return Err("receipt_task_changed".into());
     }
@@ -931,11 +938,28 @@ fn snapshot(
     spec: &ParsedSpec,
     deadline: Instant,
 ) -> Result<String, SnapshotFailure> {
+    snapshot_with_check(root, baseline, spec, deadline, |_| Ok(()))
+}
+
+fn snapshot_with_check(
+    root: &RootCapability,
+    baseline: &str,
+    spec: &ParsedSpec,
+    deadline: Instant,
+    check: impl FnOnce(&BTreeSet<String>) -> Result<(), SnapshotFailure>,
+) -> Result<String, SnapshotFailure> {
     let first = snapshot_once(root, baseline, spec, deadline, SNAPSHOT_TOTAL_LIMIT)?;
+    check(&first.symlinks)?;
     if snapshot_once(root, baseline, spec, deadline, SNAPSHOT_TOTAL_LIMIT)? != first {
         return Err(SnapshotFailure::changed("verification_snapshot_changed"));
     }
-    Ok(first)
+    Ok(first.digest)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Snapshot {
+    digest: String,
+    symlinks: BTreeSet<String>,
 }
 
 fn snapshot_once(
@@ -944,7 +968,7 @@ fn snapshot_once(
     spec: &ParsedSpec,
     deadline: Instant,
     total_limit: u64,
-) -> Result<String, SnapshotFailure> {
+) -> Result<Snapshot, SnapshotFailure> {
     let repo = root.canonical_root();
     let baseline_commit = git(
         repo,
@@ -1119,7 +1143,10 @@ fn snapshot_once(
     }
     root.verify()
         .map_err(|error| SnapshotFailure::read(error, "verification_snapshot_root_unavailable"))?;
-    Ok(crate::hex::encode(&digest.finalize()))
+    Ok(Snapshot {
+        digest: crate::hex::encode(&digest.finalize()),
+        symlinks,
+    })
 }
 
 fn snapshot_file(
@@ -1414,21 +1441,38 @@ fn run_with_bound_fix(
     // Revoke the earlier success before preparation or spawn can fail/crash.
     write_receipt(&context, &receipt)?;
     let prepare = || -> Result<(String, Executable, PathBuf), SnapshotFailure> {
-        let snapshot = snapshot(
+        let snapshot = snapshot_with_check(
             &context.root,
             &context.binding.baseline_oid,
             &context.spec,
             deadline,
+            |symlinks| {
+                crate::audit_spec::check_removals_before_run(
+                    &context.spec,
+                    &context.root,
+                    &context.binding.baseline_oid,
+                    context.initial.as_ref(),
+                    deadline,
+                    &interrupted,
+                    symlinks,
+                )
+                .map_err(|reason| {
+                    let mut reason = crate::terminal::escape(&reason);
+                    if reason.len() > 1024 {
+                        reason.truncate(reason.floor_char_boundary(1024));
+                        reason.push('…');
+                    }
+                    SnapshotFailure::preparation(reason, deadline)
+                })
+            },
         )?;
         let executable = resolve_executable(&context.root, declaration, deadline)
             .map_err(|reason| SnapshotFailure::preparation(reason, deadline))?;
         let cwd = cwd(&context.root, declaration)
             .map_err(|reason| SnapshotFailure::preparation(reason, deadline))?;
-        if self::context(spec_path, repo_root, deadline)
-            .map_err(|reason| SnapshotFailure::preparation(reason, deadline))?
-            .binding
-            != context.binding
-        {
+        let current = self::context(spec_path, repo_root, deadline)
+            .map_err(|reason| SnapshotFailure::preparation(reason, deadline))?;
+        if !current.same_task(&context) {
             return Err(SnapshotFailure::changed("verification_task_changed"));
         }
         Ok((snapshot, executable, cwd))
@@ -1471,7 +1515,7 @@ fn run_with_bound_fix(
             let changed = receipt.snapshot_before.as_ref() != Some(&after)
                 || current
                     .as_ref()
-                    .is_ok_and(|current| current.binding != context.binding)
+                    .is_ok_and(|current| !current.same_task(&context))
                 || executable_after
                     .as_ref()
                     .is_ok_and(|current| current != &executable);
@@ -1961,7 +2005,7 @@ mod tests {
         .unwrap();
         std::fs::write(directory.path().join("source.txt"), "original\n!").unwrap();
         let reason = snapshot().err().map(|failure| failure.reason).unwrap();
-        assert_eq!(exact.unwrap(), production);
+        assert_eq!(exact.unwrap().digest, production);
         // The last file read overflows the budget, so the error names it.
         assert!(
             reason.starts_with("verification_snapshot_total_byte_limit: `source.txt` has 10 bytes")
@@ -2013,6 +2057,7 @@ mod tests {
             root,
             spec: crate::spec::parse_str("spec.md", ""),
             binding: binding.clone(),
+            initial: None,
             directory: directory.path().join("verification"),
         };
         let declaration = RunDeclaration {

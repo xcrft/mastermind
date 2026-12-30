@@ -664,6 +664,21 @@ pub(crate) fn symbols_changed_in_worktree_with_declarations(
     )
 }
 
+fn parse_worktree_symbols(
+    path: &str,
+    bytes: Option<&[u8]>,
+) -> Result<Vec<crate::store::PendingSymbol>, WorkingTreeDiffError> {
+    let (Some(bytes), Some(extractor)) = (bytes, extractor_for_path(Path::new(path))) else {
+        return Ok(Vec::new());
+    };
+    match parse_blob(path, bytes, 0, extractor.as_ref()) {
+        Ok(file) => Ok(file.symbols),
+        // Both sides must match the indexer, which omits binary and oversized files.
+        Err(crate::indexer::IndexError::Skipped(_)) => Ok(Vec::new()),
+        Err(_) => Err(WorkingTreeDiffError::IndexStale),
+    }
+}
+
 pub(crate) fn symbols_changed_in_worktree_with_task(
     store: &Store,
     repo_root: &Path,
@@ -699,12 +714,132 @@ pub(crate) fn symbols_changed_in_worktree_with_task(
         deadline,
         interrupted,
     )?;
+    let ComparedFiles {
+        added,
+        removed,
+        signature_changed,
+        body_changed,
+        declarations,
+    } = compare_worktree_files(
+        CurrentSource::Indexed {
+            store,
+            prove_additions,
+        },
+        repo_root,
+        &baseline_oid,
+        &files,
+        task,
+        ReadControl {
+            deadline,
+            interrupted,
+        },
+    )?;
+    let files_in_diff = files.iter().map(|file| file.path.clone()).collect();
+    let files_returned = files.len() as u32;
+    Ok((
+        WorkingTreeSymbolDiff {
+            git_ref: git_ref.to_string(),
+            baseline_oid,
+            head_oid,
+            includes_worktree: true,
+            includes_untracked: true,
+            files_total,
+            files_returned,
+            files_truncated,
+            skipped_non_utf8_paths,
+            files,
+            diff: SymbolDiff {
+                git_ref: git_ref.to_string(),
+                files_in_diff,
+                added,
+                removed,
+                signature_changed,
+                errors: Vec::new(),
+                truncated: files_truncated,
+            },
+            body_changed,
+            snapshot_token,
+        },
+        declarations,
+    ))
+}
+
+#[cfg(unix)]
+pub(crate) fn removals_before_run(
+    repo: &Path,
+    baseline: &str,
+    task: Option<&crate::task_worktree::Comparison>,
+    symlinks: &BTreeSet<String>,
+    control: ReadControl<'_>,
+) -> Result<DeclarationChanges, WorkingTreeDiffError> {
+    let legacy_files;
+    let files = if let Some(task) = task {
+        &task.files
+    } else {
+        legacy_files = crate::git::complete_worktree_paths_controlled(
+            repo,
+            baseline,
+            Some(".mastermind"),
+            control.deadline,
+            control.interrupted,
+        )?
+        .ok_or(WorkingTreeDiffError::GitOutputLimit)?;
+        &legacy_files
+    };
+    let changes = compare_worktree_files(
+        CurrentSource::Live { symlinks },
+        repo,
+        baseline,
+        files,
+        task,
+        control,
+    )?;
+    Ok(changes.declarations)
+}
+
+enum CurrentSource<'a> {
+    Indexed {
+        store: &'a Store,
+        prove_additions: bool,
+    },
+    #[cfg(unix)]
+    Live { symlinks: &'a BTreeSet<String> },
+}
+
+struct ComparedFiles {
+    added: Vec<SymbolRef>,
+    removed: Vec<SymbolRef>,
+    signature_changed: Vec<SignatureChange>,
+    body_changed: Vec<SymbolRef>,
+    declarations: DeclarationChanges,
+}
+
+fn compare_worktree_files(
+    source: CurrentSource<'_>,
+    repo_root: &Path,
+    baseline_oid: &str,
+    files: &[WorkingTreeChangedFile],
+    task: Option<&crate::task_worktree::Comparison>,
+    control: ReadControl<'_>,
+) -> Result<ComparedFiles, WorkingTreeDiffError> {
+    let (store, prove_additions, symlinks) = match source {
+        CurrentSource::Indexed {
+            store,
+            prove_additions,
+        } => (Some(store), prove_additions, None::<&BTreeSet<String>>),
+        #[cfg(unix)]
+        CurrentSource::Live { symlinks } => (None, false, Some(symlinks)),
+    };
+    let ReadControl {
+        deadline,
+        interrupted,
+    } = control;
     let paths = files
         .iter()
         .filter(|file| extractor_for_path(Path::new(&file.path)).is_some())
         .map(|file| file.path.clone())
         .collect::<Vec<_>>();
-    if !paths.is_empty() {
+    if let Some(store) = store.filter(|_| !paths.is_empty()) {
         require_current_extractor(store)?;
     }
     let mut old_blobs = files
@@ -713,13 +848,13 @@ pub(crate) fn symbols_changed_in_worktree_with_task(
         .collect::<BTreeMap<_, _>>();
     old_blobs.extend(baseline_blobs_for_paths_controlled(
         repo_root,
-        &baseline_oid,
+        baseline_oid,
         &paths,
         deadline,
         interrupted,
     )?);
     if let Some(task) = task {
-        for file in &files {
+        for file in files {
             if let Some(bytes) = task.preimages.get(&file.path) {
                 old_blobs.insert(file.path.clone(), bytes.clone());
             }
@@ -730,7 +865,6 @@ pub(crate) fn symbols_changed_in_worktree_with_task(
     let mut removed = Vec::new();
     let mut signature_changed = Vec::new();
     let mut body_changed = Vec::new();
-    let mut errors = Vec::new();
     let mut declarations = DeclarationChanges::default();
     // A deleted file whose exact bytes reappear at a changed, indexed code path
     // moved. Its declarations still exist there, so deleting the old path
@@ -743,35 +877,58 @@ pub(crate) fn symbols_changed_in_worktree_with_task(
     let mut move_destinations: HashMap<&[u8], usize> = HashMap::new();
     let mut deleted_removals = Vec::new();
 
-    for file in &files {
+    for file in files {
         let rel = &file.path;
-        let new_symbols = store
-            .symbols_in_file(rel)
-            .map_err(|_| WorkingTreeDiffError::IndexStale)?;
+        if store.is_none() && extractor_for_path(Path::new(rel)).is_none() {
+            continue;
+        }
+        let current_bytes =
+            if file.status == "deleted" || symlinks.is_some_and(|links| links.contains(rel)) {
+                None
+            } else {
+                match read_repository_file(
+                    repo_root,
+                    Path::new(rel),
+                    MAX_INDEXABLE_FILE_SIZE,
+                    MAX_INDEXABLE_FILE_SIZE,
+                    control,
+                ) {
+                    Ok(file) => Some(file.bytes),
+                    // The indexer skips a source over the cap, so it has no
+                    // current symbols to compare.
+                    Err(crate::bounded_fs::BoundedReadError::TooLarge { .. }) => None,
+                    Err(error) => return Err(working_tree_read_error(error)),
+                }
+            };
         let old_blob = old_blobs.get(rel).and_then(|v| v.as_deref());
-        let old_symbols = match (old_blob, extractor_for_path(Path::new(rel))) {
-            (Some(bytes), Some(extractor)) => match parse_blob(rel, bytes, 0, extractor.as_ref()) {
-                // The index left out opaque enums that another file
-                // defines, so the old version leaves them out too.
-                Ok(parsed) => without_left_out_opaque_enums(store, rel, parsed.symbols)
-                    .map_err(|_| WorkingTreeDiffError::IndexStale)?,
-                // A binary or oversized baseline has no symbols, as the
-                // indexer gives the same file.
-                Err(crate::indexer::IndexError::Skipped(_)) => Vec::new(),
-                Err(_) => return Err(WorkingTreeDiffError::IndexStale),
-            },
-            _ => Vec::new(),
-        };
+        let mut old_symbols = parse_worktree_symbols(rel, old_blob)?;
+        if let Some(store) = store.filter(|_| !old_symbols.is_empty()) {
+            // The index left out opaque enums that another file
+            // defines, so the old version leaves them out too.
+            old_symbols = without_left_out_opaque_enums(store, rel, old_symbols)
+                .map_err(|_| WorkingTreeDiffError::IndexStale)?;
+        }
 
         if file.status != "deleted" && extractor_for_path(Path::new(rel)).is_some() {
             declarations.current_files.insert(rel.clone());
         }
         let old_declarations = pending_declarations(&old_symbols);
-        let new_declarations =
-            indexed_declarations(&new_symbols).map_err(|_| WorkingTreeDiffError::IndexStale)?;
+        let indexed = store
+            .map(|store| store.symbols_in_file(rel))
+            .transpose()
+            .map_err(|_| WorkingTreeDiffError::IndexStale)?;
+        let current;
+        let new_declarations = match &indexed {
+            Some(symbols) => {
+                indexed_declarations(symbols).map_err(|_| WorkingTreeDiffError::IndexStale)?
+            }
+            None => {
+                current = parse_worktree_symbols(rel, current_bytes.as_deref())?;
+                pending_declarations(&current)
+            }
+        };
         let matches = match_declarations(&old_declarations, &new_declarations)
             .map_err(|_| WorkingTreeDiffError::IndexStale)?;
-        let per_file = compare_declarations(rel, &old_declarations, &new_declarations, &matches);
         if !matches.removed.is_empty() {
             declarations
                 .removed
@@ -784,40 +941,17 @@ pub(crate) fn symbols_changed_in_worktree_with_task(
             .filter(|&&index| !is_function_local(language, &old_declarations, index))
             .map(|&index| (index, old_declarations[index].symbol_ref(rel)))
             .collect::<Vec<_>>();
-        for &index in &matches.added {
-            if matches.uncertain_added.contains(&index) {
-                declarations.uncertain_added.insert(new_symbols[index].id);
-            } else {
-                declarations.added.insert(new_symbols[index].id);
+        if let Some(new_symbols) = &indexed {
+            for &index in &matches.added {
+                if matches.uncertain_added.contains(&index) {
+                    declarations.uncertain_added.insert(new_symbols[index].id);
+                } else {
+                    declarations.added.insert(new_symbols[index].id);
+                }
             }
         }
-        added.extend(per_file.added);
-        removed.extend(per_file.removed);
-        signature_changed.extend(per_file.signature_changed);
-
-        let current_bytes = if file.status == "deleted" {
-            None
-        } else {
-            let control = ReadControl {
-                deadline,
-                interrupted,
-            };
-            match read_repository_file(
-                repo_root,
-                Path::new(rel),
-                MAX_INDEXABLE_FILE_SIZE,
-                MAX_INDEXABLE_FILE_SIZE,
-                control,
-            ) {
-                Ok(file) => Some(file.bytes),
-                // The indexer skips a source over the cap, so it has no
-                // current symbols to compare.
-                Err(crate::bounded_fs::BoundedReadError::TooLarge { .. }) => None,
-                Err(error) => return Err(working_tree_read_error(error)),
-            }
-        };
         let indexed_code =
-            declarations.current_files.contains(rel.as_str()) && !new_symbols.is_empty();
+            declarations.current_files.contains(rel.as_str()) && !new_declarations.is_empty();
         if let Some(content) = current_bytes
             .as_deref()
             .filter(|_| indexed_code)
@@ -829,6 +963,13 @@ pub(crate) fn symbols_changed_in_worktree_with_task(
             Some(old) if file.status == "deleted" => deleted_removals.push((old, rel, api_removal)),
             _ => declarations.record_api_removal(rel, api_removal),
         }
+        if store.is_none() {
+            continue;
+        }
+        let per_file = compare_declarations(rel, &old_declarations, &new_declarations, &matches);
+        added.extend(per_file.added);
+        removed.extend(per_file.removed);
+        signature_changed.extend(per_file.signature_changed);
         if prove_additions && !matches.added.is_empty() {
             if let Some(extractor) = extractor_for_path(Path::new(rel)) {
                 for (bytes, reason) in [
@@ -891,36 +1032,14 @@ pub(crate) fn symbols_changed_in_worktree_with_task(
     signature_changed.sort_by(|a, b| {
         (&a.file, a.new_line, &a.name, &a.kind).cmp(&(&b.file, b.new_line, &b.name, &b.kind))
     });
-    errors.sort();
 
-    let files_in_diff = files.iter().map(|file| file.path.clone()).collect();
-    let files_returned = files.len() as u32;
-    Ok((
-        WorkingTreeSymbolDiff {
-            git_ref: git_ref.to_string(),
-            baseline_oid,
-            head_oid,
-            includes_worktree: true,
-            includes_untracked: true,
-            files_total,
-            files_returned,
-            files_truncated,
-            skipped_non_utf8_paths,
-            files,
-            diff: SymbolDiff {
-                git_ref: git_ref.to_string(),
-                files_in_diff,
-                added,
-                removed,
-                signature_changed,
-                errors,
-                truncated: files_truncated,
-            },
-            body_changed,
-            snapshot_token,
-        },
+    Ok(ComparedFiles {
+        added,
+        removed,
+        signature_changed,
+        body_changed,
         declarations,
-    ))
+    })
 }
 
 fn line_chunks(bytes: &[u8]) -> Vec<&[u8]> {

@@ -126,9 +126,12 @@ esac
                 .unwrap();
             assert_eq!(stats.files_failed, 0);
         }
-        fn prepare(&self) {
+        fn preflight(&self) {
             let pre = self.run(&["run-task", SPEC, "--pre-only"]);
             assert!(pre.status.success(), "{pre:?}");
+        }
+        fn prepare(&self) {
+            self.preflight();
             fs::write(self.path("service.py"), "def keep():\n    return 2\n").unwrap();
             self.refresh();
         }
@@ -272,6 +275,127 @@ esac
             "a changed receipt must require new audit: {resumed:?}"
         );
         assert_eq!(fixture.state()["status"], "audit_required");
+    }
+
+    #[test]
+    fn committed_removal_stops_verification_before_spawn_and_revokes_success() {
+        let fixture = Fixture::new("success", 10);
+        fixture.prepare();
+        assert!(fixture.verify().0.status.success());
+        fs::remove_file(fixture.path(".mastermind/ran")).unwrap();
+        fs::write(fixture.path("service.py"), "def other(): pass\n").unwrap();
+        fs::write(fixture.path("moved.py"), "def keep(): return 2\n").unwrap();
+        let commit = Fixture::git_command(fixture.root())
+            .args(["commit", "-qam", "Move keep out of the service"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "{commit:?}");
+
+        let (output, receipt) = fixture.verify();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(!fixture.path(".mastermind/ran").exists());
+        assert_eq!(receipt["status"], "unavailable");
+        assert_eq!(receipt["attempt"], 2);
+        assert!(receipt["exit_code"].is_null());
+        let reason = receipt["reason"].as_str().unwrap();
+        for expected in ["removed_symbol_not_acknowledged", "keep", "service.py"] {
+            assert!(reason.contains(expected), "{reason}");
+        }
+        let stored: Value =
+            serde_json::from_slice(&fs::read(fixture.path(RECEIPT)).unwrap()).unwrap();
+        assert_eq!(stored, receipt);
+    }
+
+    #[test]
+    fn verification_checks_the_acknowledged_baseline_signature_before_launch() {
+        for (signature, allowed) in [("def keep()", true), ("def keep(flag)", false)] {
+            let fixture = Fixture::new("success", 10);
+            let spec = fs::read_to_string(fixture.path(SPEC)).unwrap();
+            let header = format!(
+                "---\nbreaking_changes:\n  removed_symbols:\n    - name: keep\n      file: service.py\n      signature: '{signature}'\n"
+            );
+            fs::write(fixture.path(SPEC), spec.replacen("---\n", &header, 1)).unwrap();
+            fixture.preflight();
+            fs::write(fixture.path("service.py"), "def other(): pass\n").unwrap();
+            let (output, receipt) = fixture.verify();
+            assert_eq!(output.status.success(), allowed, "{receipt}");
+            assert_eq!(fixture.path(".mastermind/ran").exists(), allowed);
+            if !allowed {
+                assert!(
+                    receipt["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("signature_mismatch"),
+                    "{receipt}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verification_allows_an_intact_file_move_without_acknowledgements() {
+        let fixture = Fixture::new("success", 10);
+        fixture.preflight();
+        fs::rename(fixture.path("service.py"), fixture.path("moved.py")).unwrap();
+        let (output, receipt) = fixture.verify();
+        assert!(output.status.success(), "{receipt}");
+        assert!(fixture.path(".mastermind/ran").exists());
+    }
+
+    #[test]
+    fn a_tracked_source_link_cannot_supply_a_removed_declaration() {
+        let fixture = Fixture::new("success", 10);
+        fixture.preflight();
+        fs::rename(fixture.path("service.py"), fixture.path("source.txt")).unwrap();
+        symlink("source.txt", fixture.path("service.py")).unwrap();
+        let staged = Fixture::git_command(fixture.root())
+            .args(["add", "service.py", "source.txt"])
+            .output()
+            .unwrap();
+        assert!(staged.status.success(), "{staged:?}");
+
+        let (output, receipt) = fixture.verify();
+        assert_eq!(output.status.code(), Some(1), "{receipt}");
+        assert!(!fixture.path(".mastermind/ran").exists());
+        let reason = receipt["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("removed_symbol_not_acknowledged"),
+            "{reason}"
+        );
+        assert!(reason.contains("service.py"), "{reason}");
+    }
+
+    #[test]
+    fn verification_compares_prior_edits_with_the_approved_copy() {
+        let fixture = Fixture::new("success", 10);
+        fs::write(
+            fixture.path("service.py"),
+            "def keep(): pass\ndef earlier(): pass\n",
+        )
+        .unwrap();
+        let commit = Fixture::git_command(fixture.root())
+            .args(["commit", "-qam", "Add the original helper"])
+            .output()
+            .unwrap();
+        assert!(commit.status.success(), "{commit:?}");
+        fs::write(
+            fixture.path("service.py"),
+            "def keep(): pass\ndef local(): pass\n",
+        )
+        .unwrap();
+        fixture.refresh();
+        fixture.preflight();
+        assert!(fixture.verify().0.status.success());
+        fs::remove_file(fixture.path(".mastermind/ran")).unwrap();
+        fs::write(fixture.path("service.py"), "def keep():\n    return 1\n").unwrap();
+        let output = fixture.run(&["verification", "run", SPEC, "--id", "unit"]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(!fixture.path(".mastermind/ran").exists());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.contains("removed_symbol_not_acknowledged") && text.contains("local"),
+            "{text}"
+        );
     }
 
     #[test]

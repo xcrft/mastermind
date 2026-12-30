@@ -3206,7 +3206,9 @@ fn run_cli_inner(
         }) => {
             let index_root = root.canonicalize().unwrap_or_else(|_| root.clone());
             let index_path = index_path_for_root(index_override.as_deref(), &index_root);
-            commands::verify_spec(&spec, root, json, require_index, strict, &index_path)?;
+            if !commands::verify_spec(&spec, root, json, require_index, strict, &index_path)? {
+                std::process::exit(1);
+            }
         }
         Cmd::AuditSpec(AuditSpecArgs {
             spec,
@@ -3218,7 +3220,7 @@ fn run_cli_inner(
         }) => {
             let index_root = root.canonicalize().unwrap_or_else(|_| root.clone());
             let index_path = index_path_for_root(index_override.as_deref(), &index_root);
-            commands::audit_spec(
+            if !commands::audit_spec(
                 &spec,
                 &since,
                 root,
@@ -3226,7 +3228,9 @@ fn run_cli_inner(
                 &index_path,
                 executor_report.as_deref(),
                 bundle.as_deref(),
-            )?;
+            )? {
+                std::process::exit(1);
+            }
         }
         Cmd::Audit(AuditCmd::Verify {
             bundle,

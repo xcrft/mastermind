@@ -20,6 +20,9 @@ pub fn dispatch(
             "Verification {}: {:?} (exit {:?}, {} ms). Local runner record; not independent attestation.",
             receipt.check_id, receipt.status, receipt.exit_code, receipt.duration_ms
         );
+        if let Some(reason) = &receipt.reason {
+            println!("{reason}");
+        }
     }
     Ok(receipt.passed())
 }

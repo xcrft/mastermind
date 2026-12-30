@@ -103,6 +103,18 @@ verify:
 mastermind verification run .mastermind/tasks/001-feature/spec.md --id unit --json
 ```
 
+Before starting the command, the runner compares changed source files with
+the [approved worktree](#initial-worktree-ownership). It checks removals
+without requiring a fresh index, an executor report or earlier receipts.
+Moving a function into another file removes its old declaration. An exact
+move of a whole source file preserves its declarations.
+
+If the runner reports `removed_symbol_not_acknowledged`, restore the
+declaration or add the [removal acknowledgement](spec-and-report.md#spec-snapshots-and-removals)
+to the spec. Get approval for the revised spec and repeat preflight before
+rerunning its checks. A blocked attempt replaces any earlier success for
+that check. Postflight still audits the complete change.
+
 | Declaration | Contract |
 |---|---|
 | `argv` | Run directly with null stdin. Shell syntax needs an explicit shell executable |

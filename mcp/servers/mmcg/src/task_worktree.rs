@@ -394,13 +394,34 @@ pub(crate) fn compare(
     initial: &InitialWorktree,
     deadline: Instant,
 ) -> Result<Comparison, String> {
+    let capability = RootCapability::open(root).map_err(|e| e.to_string())?;
+    let mut changes = attributed_changes(&capability, spec, initial, deadline)?;
+    for file in &changes.raw_files {
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            changes.current_paths.entry(file.path.clone())
+        {
+            entry.insert(state(&capability, &file.path, deadline)?.0);
+        }
+    }
+    capability
+        .verify()
+        .map_err(|_| "initial_worktree_root_changed")?;
+    Ok(changes)
+}
+
+pub(crate) fn attributed_changes(
+    capability: &RootCapability,
+    spec: &Path,
+    initial: &InitialWorktree,
+    deadline: Instant,
+) -> Result<Comparison, String> {
     initial.validate(&initial.baseline_oid)?;
     // An older manifest stays readable for status and history, but cannot be
     // compared with an inventory that sees more.
     if initial.schema_version < INITIAL_WORKTREE_SCHEMA_VERSION {
         return Err("initial_worktree_schema_outdated: start a new task".into());
     }
-    let capability = RootCapability::open(root).map_err(|e| e.to_string())?;
+    let root = capability.requested_root();
     let raw_files = inventory(root, &initial.baseline_oid, deadline)?;
     let mut selected = raw_files
         .iter()
@@ -413,7 +434,7 @@ pub(crate) fn compare(
     let mut unchanged_prior_files = Vec::new();
     let mut current_paths = BTreeMap::new();
     for entry in &initial.entries {
-        let current = state(&capability, &entry.path, deadline)?.0;
+        let current = state(capability, &entry.path, deadline)?.0;
         current_paths.insert(entry.path.clone(), current.clone());
         if current == entry.state {
             selected.remove(&entry.path);
@@ -430,13 +451,6 @@ pub(crate) fn compare(
                     }
                     .into(),
                 });
-        }
-    }
-    for file in &raw_files {
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            current_paths.entry(file.path.clone())
-        {
-            entry.insert(state(&capability, &file.path, deadline)?.0);
         }
     }
     capability

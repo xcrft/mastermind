@@ -441,6 +441,110 @@ fn render_finding(f: &Finding) -> String {
     }
 }
 
+fn check_removals(
+    spec: &ParsedSpec,
+    declarations: &diff::DeclarationChanges,
+    removal_plan: Option<&spec_removals::Plan>,
+    findings: &mut Vec<Finding>,
+) {
+    if let Some(plan) = removal_plan {
+        for error in &plan.errors {
+            findings.push(Finding::RemovalAcknowledgementUnresolved {
+                symbol: error.name.clone(),
+                file: error.file.clone(),
+                reason: error.error.reason.to_string(),
+                matches: error.error.matches,
+            });
+        }
+    }
+
+    // Structured acknowledgements refer to exact baseline parser ordinals.
+    // Keep the legacy prose heuristic only for specs without frontmatter.
+    let scoped_remaining = match removal_plan.map(|plan| plan.unacknowledged()) {
+        Some(Ok(remaining)) => Some(remaining),
+        Some(Err(error)) => {
+            findings.push(Finding::RemovalAcknowledgementUnresolved {
+                symbol: "<baseline removals>".into(),
+                file: None,
+                reason: error.reason.to_string(),
+                matches: error.matches,
+            });
+            None
+        }
+        None => None,
+    };
+    if let Some(remaining) = scoped_remaining {
+        for (file, symbol) in remaining {
+            findings.push(Finding::RemovedSymbolNotAcknowledged { symbol, file });
+        }
+    } else {
+        let prose = (spec.frontmatter.is_none() && spec.frontmatter_error.is_none()).then(|| {
+            spec.sections
+                .values()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_lowercase()
+        });
+        for removed in &declarations.api_removed_symbols {
+            if removed.kind != "module"
+                && !prose
+                    .as_ref()
+                    .is_some_and(|text| text.contains(&removed.name.to_lowercase()))
+            {
+                findings.push(Finding::RemovedSymbolNotAcknowledged {
+                    symbol: removed.name.clone(),
+                    file: removed.file.clone(),
+                });
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn check_removals_before_run(
+    spec: &ParsedSpec,
+    root: &crate::bounded_fs::RootCapability,
+    baseline: &str,
+    initial: Option<&crate::task_worktree::InitialWorktree>,
+    deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
+    symlinks: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let task = initial
+        .map(|initial| {
+            crate::task_worktree::attributed_changes(root, Path::new(&spec.path), initial, deadline)
+        })
+        .transpose()?;
+    let repo = root.canonical_root();
+    let declarations = diff::removals_before_run(
+        repo,
+        baseline,
+        task.as_ref(),
+        symlinks,
+        crate::bounded_fs::ReadControl {
+            deadline: Some(deadline),
+            interrupted: Some(interrupted),
+        },
+    )
+    .map_err(|error| format!("verification_diff_unavailable: {error}"))?;
+    let plan = spec_removals::Plan::build_with_preimages(
+        spec,
+        repo,
+        baseline,
+        &declarations,
+        deadline,
+        true,
+        task.as_ref().map(|task| &task.preimages),
+    );
+    let mut findings = Vec::new();
+    check_removals(spec, &declarations, plan.as_ref(), &mut findings);
+    if let Some(finding) = findings.first() {
+        return Err(render_finding(finding));
+    }
+    Ok(())
+}
+
 fn run_internal(
     spec: &ParsedSpec,
     store: &Store,
@@ -535,17 +639,6 @@ fn run_internal(
         symbol_diff.errors.is_empty(),
         task.as_ref().map(|task| &task.preimages),
     );
-    if let Some(plan) = &removal_plan {
-        for error in &plan.errors {
-            findings.push(Finding::RemovalAcknowledgementUnresolved {
-                symbol: error.name.clone(),
-                file: error.file.clone(),
-                reason: error.error.reason.to_string(),
-                matches: error.error.matches,
-            });
-        }
-    }
-
     // With explicit scope, a path quoted in prose may be a file to leave alone.
     // Exclude local task records even when CI fixtures track them.
     let spec_files_owned: Vec<_> = crate::declared_files::paths(spec)
@@ -615,46 +708,7 @@ fn run_internal(
         }
     }
 
-    // Structured acknowledgements refer to exact baseline parser ordinals.
-    // Keep the legacy prose heuristic only for specs without frontmatter.
-    let spec_body_lower = spec
-        .sections
-        .values()
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .to_lowercase();
-    let scoped_remaining = match removal_plan.as_ref().map(|plan| plan.unacknowledged()) {
-        Some(Ok(remaining)) => Some(remaining),
-        Some(Err(error)) => {
-            findings.push(Finding::RemovalAcknowledgementUnresolved {
-                symbol: "<baseline removals>".into(),
-                file: None,
-                reason: error.reason.to_string(),
-                matches: error.matches,
-            });
-            None
-        }
-        None => None,
-    };
-    if let Some(remaining) = scoped_remaining {
-        for (file, symbol) in remaining {
-            findings.push(Finding::RemovedSymbolNotAcknowledged { symbol, file });
-        }
-    } else {
-        for removed in &declarations.api_removed_symbols {
-            if removed.kind != "module"
-                && (spec.frontmatter.is_some()
-                    || spec.frontmatter_error.is_some()
-                    || !spec_body_lower.contains(&removed.name.to_lowercase()))
-            {
-                findings.push(Finding::RemovedSymbolNotAcknowledged {
-                    symbol: removed.name.clone(),
-                    file: removed.file.clone(),
-                });
-            }
-        }
-    }
+    check_removals(spec, &declarations, removal_plan.as_ref(), &mut findings);
 
     if let Some(tests_body) = crate::spec::section_body(spec, "Tests Plan") {
         let planned = extract_planned_test_names(tests_body);

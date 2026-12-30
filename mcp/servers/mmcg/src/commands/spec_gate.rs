@@ -82,7 +82,7 @@ pub fn verify(
     require_index: bool,
     strict: bool,
     index_path: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     let (root, spec) = gate_paths(spec, root)?;
     let parsed =
         mmcg::spec::parse_file(&spec).map_err(|e| format!("parse {}: {e}", spec.display()))?;
@@ -118,10 +118,7 @@ pub fn verify(
     } else {
         print!("{}", report.render_text());
     }
-    if report.has_failures() {
-        std::process::exit(1);
-    }
-    Ok(())
+    Ok(!report.has_failures())
 }
 
 pub fn audit(
@@ -132,7 +129,7 @@ pub fn audit(
     index_path: &Path,
     executor_report_path: Option<&Path>,
     bundle_path: Option<&Path>,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     let (root, spec) = gate_paths(spec, root)?;
     let parsed =
         mmcg::spec::parse_file(&spec).map_err(|e| format!("parse {}: {e}", spec.display()))?;
@@ -186,10 +183,7 @@ pub fn audit(
         Err(e) => eprintln!("  warning: lessons append failed: {e}"),
         _ => {}
     }
-    if report.has_failures() {
-        std::process::exit(1);
-    }
-    Ok(())
+    Ok(!report.has_failures())
 }
 
 #[cfg(test)]

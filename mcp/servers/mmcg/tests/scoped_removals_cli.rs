@@ -72,13 +72,23 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_mmcg"))
+        let scratch = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_mmcg"))
             .current_dir(self.root())
             .args(["--index", "graph.db"])
             .args(args)
             .env("MMCG_QUERY_BUDGET_MS", "60000")
+            .env("TMPDIR", scratch.path())
+            .env("TMP", scratch.path())
+            .env("TEMP", scratch.path())
             .output()
-            .unwrap()
+            .unwrap();
+        assert!(
+            scratch.path().read_dir().unwrap().next().is_none(),
+            "{args:?} left temporary files after exit {:?}",
+            output.status.code()
+        );
+        output
     }
 
     fn audit(&self, path: &Path, success: bool) -> Value {
@@ -89,7 +99,11 @@ impl Fixture {
             "baseline",
             "--json",
         ]);
-        assert_eq!(output.status.success(), success, "{output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(if success { 0 } else { 1 }),
+            "{output:?}"
+        );
         serde_json::from_slice(&output.stdout).unwrap()
     }
 }
@@ -611,7 +625,7 @@ fn ci_accepts_acknowledged_file_deletion_without_weakening_preflight() {
             "--require-index",
             "--json",
         ]);
-        assert!(!verify.status.success(), "{verify:?}");
+        assert_eq!(verify.status.code(), Some(1), "{verify:?}");
         let preflight: Value = serde_json::from_slice(&verify.stdout).unwrap();
         assert!(preflight["errors"]
             .as_array()

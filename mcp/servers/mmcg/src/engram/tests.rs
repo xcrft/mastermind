@@ -181,6 +181,7 @@ fn an_entry_with_a_secret_looking_value_is_left_out_whole() {
         "- **Triggers:** `command:curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789'`\n",
         "- **Anchors:** `ghp_abcdefghijklmnopqrstuvwxyz0123456789`\n",
         "- **Observed:** API_KEY=sk-privatevalue1234567890\n",
+        "- **Observed:** Set `os.getenv('DEPLOY_TOKEN', default='DemoValue7')` here.\n",
     ] {
         let body = format!(
             "{}{}",
@@ -457,6 +458,35 @@ fn index(root: &Path) -> Store {
         .index_all(&mut store, true)
         .unwrap();
     store
+}
+
+#[test]
+fn getenv_default_refuses_both_anchor_kinds_outside_the_call() {
+    let path = "src/settings.py";
+    let function = "def unrelated(): pass";
+    let safe = format!("{function}\ntoken = os.getenv('FIELD')\n");
+    let root = repository(&[(path, &safe)]);
+    let store = index(root.path());
+    for fragment in ["L1-L1", "unrelated"] {
+        let raw = format!("{path}#{fragment}");
+        let target = parse_target(&raw).unwrap();
+        let correct = anchor_for(root.path(), Some(&store), &target).unwrap();
+        let wrong = parse_anchor(&format!("{raw}@0000000000000000")).unwrap();
+        for lookup in [
+            "token = os.getenv('FIELD', 'DemoValue7')",
+            "x = os.getenv(\n    'API_KEY',\n    default='DemoValue7',\n)",
+        ] {
+            fs::write(root.path().join(path), format!("{function}\n{lookup}\n")).unwrap();
+            let mut checker = AnchorChecker::new(Some(root.path()), Some(&store));
+            assert_eq!(checker.check(&correct), AnchorStatus::Unchecked);
+            assert_eq!(checker.check(&wrong), AnchorStatus::Unchecked);
+            assert_eq!(
+                anchor_for(root.path(), Some(&store), &target),
+                Err("engram_anchor_path_refused")
+            );
+        }
+        fs::write(root.path().join(path), &safe).unwrap();
+    }
 }
 
 #[test]

@@ -310,9 +310,19 @@ The same test guards lesson text and the titles and excerpt lines of
 - `password=` or `secret=` anywhere, an AWS access key, a bearer `Authorization` header, and a PEM private key block.
 - PEM armour in any spelling, `BEGIN` or `END` between runs of three or more dashes, as in `--- BEGIN RSA KEY ---`.
 - A key followed by `:`, `=` or `is` and a value. The keys are `token`, `secret`, `password`, `passwd`, `passphrase`, `apikey`, `api_key`, `api-key`, `api key`, `access key`, `secret key` and `private key`, also inside a longer name such as `SECRET_ACCESS_KEY` or `db_password`. The value counts when it looks generated (6 or more characters with letters and digits or symbols, or mixed case, or 16 or more hex digits), or when it is a plain word of 6 or more characters that ends the clause, as in `the password is swordfish.`. A placeholder such as `<token>` or `${DB_PASSWORD}` is not a value. A plain word followed by more prose is not one either, so `password: at least 12 characters` and `Never log the secret: always mask it` pass. A word that describes a state, such as `required`, `invalid`, `expired`, `stored` or `masked`, does not count when it ends the clause.
+- A nonempty quoted default in a direct `os.getenv` call when the assignment target or the quoted environment name ends in a credential name from the list above. The name must stand alone or follow a separator. For example, `DEPLOY_TOKEN` qualifies and `TOKEN_COUNT` does not. Both the second positional argument and `default=` count. An absent default, `None`, an empty string or a variable does not trigger this rule. Other secret checks still apply.
 - `user:password@` in a URL.
 - A run of 40 or more base64 characters with upper and lower case and either a digit or `+`, or letters whose case looks random. Hex digests and paths with a `/` every few characters do not count.
 - The same base64 split by spaces into 3 or more groups of 4 or more characters, most of them looking generated.
+
+Engram checks `os.getenv` across lines in anchor files and within each lesson
+line. It scans up to 16 KiB after `getenv` for the arguments and closing
+parenthesis. It handles quoted keys, simple variable names and grouping
+parentheses around the call or its arguments. A capitalized label before a
+colon can look like an annotated assignment, so Engram also checks the name
+after that label. It does not resolve aliases, evaluate expressions or read
+the environment. History checks each line separately, so a call split across
+excerpt lines can be missed.
 
 `query history` replaces each matching title or excerpt line with
 `[secret-like text redacted]` and reports the number in

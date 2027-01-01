@@ -553,6 +553,10 @@ fn write_lesson_fills_a_candidate_and_refuses_anything_else() {
             "Log in with token: hunter2hunter2 first.",
             "engram_lesson_secret_like",
         ),
+        (
+            "Example: token = os.getenv('FIELD', 'DemoValue7')",
+            "engram_lesson_secret_like",
+        ),
     ] {
         let error = write_lesson(&root.path(), id, text).unwrap_err();
         assert!(error.contains(code), "{text:?}: {error}");

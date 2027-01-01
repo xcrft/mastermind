@@ -2,6 +2,7 @@
 //! written or served, and on `query history` excerpts. A match withholds the
 //! whole engram entry, or the whole excerpt line in history.
 
+mod getenv;
 mod python;
 
 use std::ops::Range;
@@ -67,12 +68,17 @@ type Hit = (Candidate, Range<usize>);
 /// indexer.
 /// The rest are checks lesson and history text needs on top of those.
 pub(crate) fn secret_like(text: &str) -> bool {
-    secret_like_except(text, |_, _| false)
+    getenv::secret_default(text) || secret_like_except(text, |_, _| false)
 }
 
 pub(crate) fn anchor_file_secret(path: &str, text: &str) -> bool {
+    if getenv::secret_default(text) {
+        return true;
+    }
     if !path.ends_with(".py") {
-        return text.lines().any(secret_like);
+        return text
+            .lines()
+            .any(|line| secret_like_except(line, |_, _| false));
     }
 
     let mut hits = Vec::new();

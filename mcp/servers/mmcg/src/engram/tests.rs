@@ -176,11 +176,25 @@ fn entries_quoted_in_a_code_block_are_not_entries() {
 }
 
 #[test]
+fn lesson_fields_do_not_share_python_aliases() {
+    let body = entry(
+        "lesson-1",
+        "active",
+        "- **Observed:** from os import getenv as read\n- **Cause:** read('TOKEN', 'example')\n",
+    );
+    let parsed = parse(&body, Scope::Project);
+    assert_eq!(parsed.entries.len(), 1);
+    assert_eq!(parsed.omitted_secret, 0);
+}
+
+#[test]
 fn an_entry_with_a_secret_looking_value_is_left_out_whole() {
     for extra in [
         "- **Triggers:** `command:curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789'`\n",
         "- **Anchors:** `ghp_abcdefghijklmnopqrstuvwxyz0123456789`\n",
         "- **Observed:** API_KEY=sk-privatevalue1234567890\n",
+        "- **Observed:** import os as env; env.getenv('DB_PASSWORD', 'a' + 'b')\n",
+        "- **Observed:** Use `from os import getenv as read; read('DEPLOY_TOKEN') or 'fallback'`.\n",
         "- **Observed:** Set `os.getenv('DEPLOY_TOKEN', default='DemoValue7')` here.\n",
     ] {
         let body = format!(
@@ -474,6 +488,9 @@ fn getenv_default_refuses_both_anchor_kinds_outside_the_call() {
         let wrong = parse_anchor(&format!("{raw}@0000000000000000")).unwrap();
         for lookup in [
             "token = os.getenv('FIELD', 'DemoValue7')",
+            "from os import getenv as read\nx = read('API_' + 'KEY', 'a' 'b')",
+            "import os as env\nself.token = env.getenv(name) or 'example'",
+            "x = os.getenv('PASSWORD', fallback if ready else 'example')",
             "x = os.getenv(\n    'API_KEY',\n    default='DemoValue7',\n)",
         ] {
             fs::write(root.path().join(path), format!("{function}\n{lookup}\n")).unwrap();

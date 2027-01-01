@@ -307,6 +307,12 @@ fn parse_with_target(body: &str, scope: Scope, target: Option<&str>) -> Parsed {
             .iter()
             .any(|line| crate::secrets::secret_like(line))
             || crate::secrets::secret_like(heading)
+            || optional_field(&metadata, "Reusable lesson")
+                .flatten()
+                .is_some_and(|value| {
+                    let lesson = normalized_text(value);
+                    lesson != value && crate::secrets::secret_like(&lesson)
+                })
         {
             parsed.omitted_secret += 1;
             parsed.diagnose(

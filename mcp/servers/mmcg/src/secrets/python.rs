@@ -6,18 +6,12 @@ const MAX_BYTES: usize = 512 * 1024;
 const MAX_DEPTH: usize = 64;
 const MAX_PROGRESS_CHECKS: usize = 4_000;
 
-pub(super) fn parser_references(source: &str, mut hits: &[Hit]) -> bool {
-    if source.len() > MAX_BYTES {
-        return false;
-    }
+pub(super) fn parse(source: &str) -> Option<tree_sitter::Tree> {
     let mut parser = Parser::new();
-    if parser
+    parser
         .set_language(&tree_sitter_python::LANGUAGE.into())
-        .is_err()
-    {
-        return false;
-    }
-    let mut remaining = MAX_PROGRESS_CHECKS;
+        .ok()?;
+    let mut remaining = MAX_PROGRESS_CHECKS * source.len().div_ceil(MAX_BYTES).max(1);
     let mut budget = |_: &tree_sitter::ParseState| {
         if remaining == 0 {
             return ControlFlow::Break(());
@@ -25,11 +19,18 @@ pub(super) fn parser_references(source: &str, mut hits: &[Hit]) -> bool {
         remaining -= 1;
         ControlFlow::Continue(())
     };
-    let Some(tree) = parser.parse_with_options(
+    parser.parse_with_options(
         &mut |i, _| source.as_bytes().get(i..).unwrap_or_default(),
         None,
         Some(ParseOptions::new().progress_callback(&mut budget)),
-    ) else {
+    )
+}
+
+pub(super) fn parser_references(source: &str, mut hits: &[Hit]) -> bool {
+    if source.len() > MAX_BYTES {
+        return false;
+    }
+    let Some(tree) = parse(source) else {
         return false;
     };
     let root = tree.root_node();

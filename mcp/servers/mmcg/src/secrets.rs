@@ -321,7 +321,18 @@ fn spaced_base64(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{secret_like, secret_path};
+    use super::{anchor_file_secret, secret_like, secret_path};
+
+    #[test]
+    fn anchors_check_getenv_aliases_across_lines_before_file_specific_rules() {
+        for (path, prefix) in [("parser.py", "token = self._curr\n"), ("guide.md", "")] {
+            let source = |key: &str| {
+                format!("{prefix}from os import getenv as read\n\nx = read('{key}', 'a' + 'b')\n")
+            };
+            assert!(anchor_file_secret(path, &source("TOKEN")), "{path}");
+            assert!(!anchor_file_secret(path, &source("MODE")), "{path}");
+        }
+    }
 
     #[test]
     fn anchors_may_not_point_at_secret_files() {

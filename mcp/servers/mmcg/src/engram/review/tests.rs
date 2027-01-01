@@ -300,6 +300,25 @@ fn unknown_and_secret_bearing_entries_are_never_edited() {
 }
 
 #[test]
+fn review_never_displays_raw_or_normalized_getenv_defaults() {
+    let id = "lesson-eeeeeeeeeeeeeeee";
+    for lesson in [
+        "from os import getenv as read; read('PASSWORD') or 'example'",
+        "Example: import os as env; env.getenv('TOKEN', 'a' + 'b')",
+        "Use `os.get\u{7}env('API_KEY', 'exam' + 'ple')` here.",
+    ] {
+        let before = entry(id, "candidate", "", lesson);
+        let root = repository(&before, &[]);
+        assert_eq!(
+            describe(&root.path(), id).err().as_deref(),
+            Some("engram_not_found_or_invalid")
+        );
+        assert!(run(&root, id, Action::Reject).is_err());
+        assert_eq!(lessons(&root), before);
+    }
+}
+
+#[test]
 fn a_reviewer_name_that_could_break_the_field_is_refused() {
     let (root, id) = anchored("candidate");
     for name in ["", "a`b", "token: abcdefgh"] {
@@ -552,6 +571,14 @@ fn write_lesson_fills_a_candidate_and_refuses_anything_else() {
         (
             "Log in with token: hunter2hunter2 first.",
             "engram_lesson_secret_like",
+        ),
+        (
+            "Set `from os import getenv as read; read('PASSWORD', 'a' + 'b')`.",
+            "engram_lesson_secret_like",
+        ),
+        (
+            "os.get\u{7}env('API_KEY', 'exam' + 'ple')",
+            "engram_review_would_invalidate_entry",
         ),
         (
             "Example: token = os.getenv('FIELD', 'DemoValue7')",

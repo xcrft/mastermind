@@ -555,6 +555,37 @@ fn every_hashed_anchor_must_be_verified() {
 }
 
 #[test]
+fn mixed_python_source_withholds_the_anchor_and_blocks_an_earlier_verdict() {
+    let source = "token_type = self._curr.token_type";
+    let hash = super::super::super::hash_lines(&[source]);
+    let repo = Repo::new(&entry(
+        ID,
+        "candidate",
+        "042-limits",
+        &format!("- **Anchors:** `parser.py#L1@{hash}`\n"),
+        "Check the token type before advancing.",
+    ));
+    let file = repo.root().join("parser.py");
+    fs::write(&file, source).unwrap();
+    let packet = repo.packet(ID);
+    assert!(packet.gate_failures.is_empty(), "{packet:?}");
+    let verdict = verdict_for(&packet, "accept");
+    let mixed = format!("{source}; token = 'DemoValue7'");
+    let current_hash = super::super::super::hash_lines(&[&mixed]);
+    fs::write(&file, mixed).unwrap();
+    let blocked = repo.packet(ID);
+    assert_eq!(blocked.gate_failures, ["anchor_path_refused"]);
+    assert!(blocked.anchors.is_empty() && blocked.token.is_none() && blocked.nonce.is_none());
+    let shown = serde_json::to_string(&blocked).unwrap();
+    assert!(
+        !shown.contains(&current_hash) && !shown.contains(source) && !shown.contains("DemoValue7")
+    );
+    fs::write(file, format!("{source}\npassword = 'DemoValue8'")).unwrap();
+    assert_eq!(blocked, repo.packet(ID));
+    assert_eq!(repo.refused(ID, &verdict), ["anchor_path_refused"]);
+}
+
+#[test]
 fn a_lesson_anchored_on_a_plain_text_file_is_accepted() {
     let guide = [
         "Run the limits check before a release.",

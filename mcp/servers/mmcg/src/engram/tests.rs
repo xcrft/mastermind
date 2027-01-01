@@ -460,6 +460,59 @@ fn index(root: &Path) -> Store {
 }
 
 #[test]
+fn python_parser_anchors_track_changes_but_never_confirm_guesses_in_a_refused_file() {
+    let path = "src/parser.py";
+    let code = "def parse(self):\r\n    π = 1; token = self._curr\r\n";
+    let root = repository(&[(path, code)]);
+    let store = index(root.path());
+    let mut anchors = Vec::new();
+    for fragment in ["L1-L2", "parse"] {
+        let target = parse_target(&format!("{path}#{fragment}")).unwrap();
+        let anchor = anchor_for(root.path(), Some(&store), &target).unwrap();
+        let hash = hash_lines(&["def parse(self):", "    π = 1; token = self._curr"]);
+        assert_eq!(anchor.render(), format!("{path}#{fragment}@{hash}"));
+        anchors.push((target, anchor));
+    }
+
+    for (source, expected) in [
+        (code.to_owned(), AnchorStatus::Verified),
+        (code.replace("_curr", "_prev"), AnchorStatus::Changed),
+        (
+            format!("{code}token = 'DemoValue7'\n"),
+            AnchorStatus::Unchecked,
+        ),
+        (
+            format!("{code}if (password := 'DemoValue7'): pass\n"),
+            AnchorStatus::Unchecked,
+        ),
+        (
+            format!("{code}message = f\"{{(password := 'DemoValue7')}}\"\n"),
+            AnchorStatus::Unchecked,
+        ),
+    ] {
+        fs::write(root.path().join(path), source).unwrap();
+        let mut checker = AnchorChecker::new(Some(root.path()), Some(&store));
+        for (target, anchor) in &anchors {
+            assert_eq!(checker.check(anchor), expected);
+            if expected == AnchorStatus::Unchecked {
+                let mut wrong = anchor.clone();
+                match &mut wrong {
+                    Anchor::Lines { hash, .. } | Anchor::Symbol { hash, .. } => {
+                        *hash = "0".repeat(16)
+                    }
+                    Anchor::Selector { .. } => unreachable!(),
+                }
+                assert_eq!(checker.check(&wrong), AnchorStatus::Unchecked);
+                assert_eq!(
+                    anchor_for(root.path(), Some(&store), target),
+                    Err("engram_anchor_path_refused")
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn project_lessons_are_read_live_and_symbol_anchors_track_edits() {
     let root = repository(&[
         ("src/lib.rs", "pub fn rate_limit() -> u32 {\n    10\n}\n"),

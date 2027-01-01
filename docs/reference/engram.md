@@ -125,6 +125,14 @@ refuse a target, and both come before any hash is compared:
   slip past the ignore rules and count against a different cap. Secret
   paths are matched without regard to ASCII case.
 
+For `.py` anchors, `token = self._curr` and `tokens: list[TokenType] | None = None`
+can be parser code. When the text check flags a token key, Engram parses the
+whole file and checks each match against its assignment, argument or parameter,
+including the full value or default. A match in a string or comment, an
+unsupported expression, a parse error or a syntax budget limit still refuses
+the file. All other checks, including the Base64 check, still apply to every
+line. This exception does not apply to lesson text or other file types.
+
 `engram anchor` refuses either target with `engram_anchor_path_refused`. On
 read such an anchor is `unchecked`, and the gate fails it with
 `anchor_path_refused`. The answer is the same whatever the file's other lines

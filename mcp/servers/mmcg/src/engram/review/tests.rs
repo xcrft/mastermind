@@ -445,6 +445,37 @@ fn explicit_selector_survives_anchoring_the_same_file() {
 }
 
 #[test]
+fn a_python_anchor_can_be_accepted_only_while_the_whole_file_is_safe() {
+    let id = "lesson-6666666666666666";
+    let body = entry(
+        id,
+        "candidate",
+        "",
+        "Check the token type before advancing.",
+    );
+    let source = "def parse(tokens: list[TokenType] | None = None):\n    return tokens\n";
+    let root = repository(&body, &[("parser.py", source)]);
+    add_anchor(&root.path(), None, id, "parser.py#L2").unwrap();
+    let before = lessons(&root);
+    fs::write(
+        root.path().join("parser.py"),
+        source.replace("= None", "= 'DemoValue7'"),
+    )
+    .unwrap();
+    assert_eq!(
+        add_anchor(&root.path(), None, id, "parser.py#L1").unwrap_err(),
+        "engram_anchor_path_refused"
+    );
+    assert!(run(&root, id, Action::Accept)
+        .unwrap_err()
+        .contains("engram_anchor_unchecked"));
+    assert_eq!(lessons(&root), before);
+    assert!(!root.accepted(id));
+    fs::write(root.path().join("parser.py"), source).unwrap();
+    assert!(run(&root, id, Action::Accept).unwrap().served);
+}
+
+#[test]
 fn add_anchor_writes_the_hash_into_the_entry_and_refuses_secret_files() {
     let body = format!(
         "# Project lessons\n{}",

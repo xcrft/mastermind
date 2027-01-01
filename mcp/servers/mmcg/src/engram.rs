@@ -829,7 +829,7 @@ impl<'a> AnchorChecker<'a> {
                     Ok(file) => match String::from_utf8(file.bytes) {
                         Ok(text)
                             if text.contains('\0')
-                                || text.lines().any(crate::secrets::secret_like) =>
+                                || crate::secrets::anchor_file_secret(path, &text) =>
                         {
                             FileState::Refused
                         }

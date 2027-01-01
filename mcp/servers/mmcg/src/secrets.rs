@@ -2,6 +2,10 @@
 //! written or served, and on `query history` excerpts. A match withholds the
 //! whole engram entry, or the whole excerpt line in history.
 
+mod python;
+
+use std::ops::Range;
+
 /// Key words whose value after `:`, `=` or `is` is treated as a credential.
 const SECRET_KEYS: [&str; 12] = [
     "token",
@@ -55,10 +59,35 @@ const BASE64_RUN: usize = 40;
 /// indexer.
 /// The rest are checks lesson and history text needs on top of those.
 pub(crate) fn secret_like(text: &str) -> bool {
+    secret_like_except(text, |_| false)
+}
+
+pub(crate) fn anchor_file_secret(path: &str, text: &str) -> bool {
+    if !path.ends_with(".py") {
+        return text.lines().any(secret_like);
+    }
+
+    let mut hits = Vec::new();
+    for line in text.lines() {
+        let offset = line.as_ptr().addr() - text.as_ptr().addr();
+        if secret_like_except(line, |key| {
+            if hits.len() == 128 {
+                return false;
+            }
+            hits.push(offset + key.start..offset + key.end);
+            true
+        }) {
+            return true;
+        }
+    }
+    !hits.is_empty() && !python::parser_references(text, &hits)
+}
+
+fn secret_like_except(text: &str, mut except_token: impl FnMut(Range<usize>) -> bool) -> bool {
     crate::miner::feedback::looks_secret(text)
         || crate::indexer::credential_material_like(text)
         || text.lines().any(|line| {
-            key_value_secret(line)
+            key_value_secret(line, &mut except_token)
                 || url_credentials(line)
                 || token_prefix(line)
                 || pem_armour(line)
@@ -85,7 +114,7 @@ pub(crate) fn secret_path(path: &str) -> bool {
 /// wherever they appear in prose. A placeholder such as `<token>` is not a
 /// value. A plain word followed by more prose is not one either, as in
 /// `password: at least 12 characters`.
-fn key_value_secret(line: &str) -> bool {
+fn key_value_secret(line: &str, except_token: &mut impl FnMut(Range<usize>) -> bool) -> bool {
     let lower = line.to_ascii_lowercase();
     for key in SECRET_KEYS {
         for (index, _) in lower.match_indices(key) {
@@ -98,8 +127,9 @@ fn key_value_secret(line: &str) -> bool {
             }
             // `lower` has the same byte offsets as `line`. The key may run on
             // as an identifier, as in `SECRET_ACCESS_KEY` or `db_password`.
-            let rest = line[index + key.len()..]
-                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            let suffix = line[index + key.len()..]
+                .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            let rest = suffix
                 .trim_start_matches(['"', '\'', '`', '*'])
                 .trim_start();
             let value = if let Some(value) = rest.strip_prefix([':', '=']) {
@@ -129,7 +159,9 @@ fn key_value_secret(line: &str) -> bool {
             let plain = value.chars().count() >= 6
                 && value.chars().any(|c| c.is_ascii_alphabetic())
                 && !(word && description);
-            if credential_shaped(value) || (ends_clause && plain) {
+            if (credential_shaped(value) || (ends_clause && plain))
+                && (key != "token" || !except_token(index..line.len() - suffix.len()))
+            {
                 return true;
             }
         }

@@ -125,13 +125,21 @@ refuse a target, and both come before any hash is compared:
   slip past the ignore rules and count against a different cap. Secret
   paths are matched without regard to ASCII case.
 
-For `.py` anchors, `token = self._curr` and `tokens: list[TokenType] | None = None`
-can be parser code. When the text check flags a token key, Engram parses the
-whole file and checks each match against its assignment, argument or parameter,
-including the full value or default. A match in a string or comment, an
-unsupported expression, a parse error or a syntax budget limit still refuses
-the file. All other checks, including the Base64 check, still apply to every
-line. This exception does not apply to lesson text or other file types.
+For `.py` anchors, Engram parses the whole file to check two kinds of matches.
+
+- A token key can be parser code, as in `token = self._curr` or
+  `tokens: list[TokenType] | None = None`. Engram checks the assignment,
+  argument or parameter, including the full value or default.
+- The Base64 check can flag a character pool. Engram allows the exact ASCII
+  sequence `0–9`, then `A–Z`, then `a–z` as the entire single- or double-quoted
+  value of a plain module-level assignment to `CHAR_POOL` or `RANDSTR_CHAR_POOL`.
+  String prefixes, concatenation and nested assignments still fail.
+
+Every match needs its own syntax check. More than 128 matches in total, a
+parse error, a syntax budget limit or any other secret signal refuses the
+whole file. URL paths, other Base64 runs and spaced Base64 still go through
+the usual checks. Neither exception applies to lesson text, history or other
+file types.
 
 `engram anchor` refuses either target with `engram_anchor_path_refused`. On
 read such an anchor is `unchecked`, and the gate fails it with

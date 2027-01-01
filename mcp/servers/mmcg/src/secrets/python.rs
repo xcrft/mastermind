@@ -1,3 +1,4 @@
+use super::{Candidate, Hit};
 use std::ops::{ControlFlow, Range};
 use tree_sitter::{Node, ParseOptions, Parser};
 
@@ -5,7 +6,7 @@ const MAX_BYTES: usize = 512 * 1024;
 const MAX_DEPTH: usize = 64;
 const MAX_PROGRESS_CHECKS: usize = 4_000;
 
-pub(super) fn parser_references(source: &str, mut hits: &[Range<usize>]) -> bool {
+pub(super) fn parser_references(source: &str, mut hits: &[Hit]) -> bool {
     if source.len() > MAX_BYTES {
         return false;
     }
@@ -42,14 +43,14 @@ fn check_bindings<'tree>(
     source: &str,
     node: Node<'tree>,
     function: Option<Node<'tree>>,
-    hits: &mut &[Range<usize>],
+    hits: &mut &[Hit],
     depth: usize,
 ) -> bool {
     if depth > MAX_DEPTH
         || (matches!(node.kind(), "string" | "comment")
             && hits
                 .first()
-                .is_some_and(|hit| node.byte_range().contains(&hit.start)))
+                .is_some_and(|(_, hit)| node.byte_range().contains(&hit.start)))
     {
         return false;
     }
@@ -100,21 +101,50 @@ fn check_bindings<'tree>(
                 return false;
             }
         }
-        if hits
-            .first()
-            .is_some_and(|hit| key.start_byte() <= hit.start && key.end_byte() == hit.end)
-        {
-            if !parser_candidate
-                || key.kind() != "identifier"
-                || !parser_binding(source, node, name, value, function)
+        match hits.first() {
+            Some((Candidate::TokenKey, hit))
+                if key.start_byte() <= hit.start && key.end_byte() == hit.end =>
             {
-                return false;
+                if !parser_candidate
+                    || key.kind() != "identifier"
+                    || !parser_binding(source, node, name, value, function)
+                {
+                    return false;
+                }
+                *hits = &hits[1..];
             }
-            *hits = &hits[1..];
+            Some((Candidate::Alphabet, hit))
+                if matches!(name, "CHAR_POOL" | "RANDSTR_CHAR_POOL")
+                    && key.kind() == "identifier"
+                    && value.is_some_and(|rhs| module_pool(node, rhs, hit)) =>
+            {
+                *hits = &hits[1..];
+            }
+            _ => {}
         }
     }
     node.named_children(&mut node.walk())
         .all(|child| check_bindings(source, child, function, hits, depth + 1))
+}
+
+fn module_pool(node: Node<'_>, rhs: Node<'_>, hit: &Range<usize>) -> bool {
+    let Some(statement) = node.parent() else {
+        return false;
+    };
+    let start = statement.start_position();
+    node.kind() == "assignment"
+        && node.child_count() == 3
+        && rhs.kind() == "string"
+        && rhs.start_byte() + 1 == hit.start
+        && rhs.end_byte() == hit.end + 1
+        && statement.kind() == "expression_statement"
+        && statement
+            .parent()
+            .is_some_and(|parent| parent.kind() == "module")
+        && (start.column == 0
+            || statement
+                .prev_sibling()
+                .is_some_and(|prev| prev.kind() == ";" && prev.end_position().row == start.row))
 }
 
 fn lexer_punctuation(source: &str, name: &str, rhs: Node<'_>) -> bool {
@@ -323,6 +353,57 @@ fn token_set(source: &str, node: Node<'_>, depth: usize) -> bool {
 mod tests {
     use crate::secrets::{anchor_file_secret, secret_like};
 
+    const POOL: &str =
+        r#"RANDSTR_CHAR_POOL = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz""#;
+
+    #[test]
+    fn ordered_pools_and_token_keys_share_the_python_syntax_budget() {
+        assert!(secret_like(POOL));
+        assert!(anchor_file_secret("parser.pyi", POOL));
+        let short = POOL.replace("RANDSTR_", "");
+        let code = format!("{POOL}; token = self._curr\r\nπ = 1; token = self._prev; {short}");
+        assert!(!anchor_file_secret("parser.py", &code));
+        let at_limit = format!("{}{POOL}", "token = self._prev\n".repeat(127));
+        assert!(!anchor_file_secret("parser.py", &at_limit));
+        assert!(anchor_file_secret(
+            "parser.py",
+            &format!("{at_limit}\n{POOL}")
+        ));
+        let large = format!("{POOL}\n{}", "#\n".repeat(super::MAX_BYTES / 2));
+        assert!(anchor_file_secret("parser.py", &large));
+    }
+
+    #[test]
+    fn each_pool_must_be_a_complete_literal_in_a_module_assignment() {
+        for other in [
+            POOL.replace("789A", "78A9"),
+            POOL.replace("xyz", "xyz="),
+            POOL.replace("RANDSTR_CHAR_POOL", "OTHER"),
+            POOL.replace("RANDSTR", "randstr"),
+            POOL.replace("RANDSTR", "PRIVATE_KEY"),
+            POOL.replace("RANDSTR", "ACCESS_TOKEN"),
+            POOL.replace("RANDSTR", "API_KEY"),
+            POOL.replace("= ", "= r"),
+            POOL.replace(" = ", ": str = "),
+            POOL.replace('"', "\"\"\""),
+            format!("    {POOL}"),
+            format!("{POOL} 'extra'"),
+            format!("{POOL} + suffix"),
+            format!("alias = {POOL}"),
+            format!("obj.{POOL}"),
+            format!("def f({POOL}): pass"),
+            format!("call({POOL})"),
+            format!("class C:\n    {POOL}"),
+            format!("def f():\n    {POOL}"),
+            format!("# {POOL}"),
+            format!("text = '''\n{POOL}\n'''"),
+            "if :".to_owned(),
+        ] {
+            let code = format!("{POOL}\n{other}");
+            assert!(anchor_file_secret("parser.py", &code), "{other}");
+        }
+    }
+
     #[test]
     fn only_a_python_anchor_uses_parser_context() {
         for code in [
@@ -445,13 +526,19 @@ mod tests {
             "db_password = 'DemoValue7'",
             "# token = self._prev",
             "s = 'https://reader:demo@example.invalid/'",
+            "# https://docs.example.invalid/reference/Example-Documentation-Title-Syntax-Guide/April-2026/Database-Access-Examples",
             "s = '-----BEGIN PRIVATE KEY-----'",
             "s = 'npm_abcdefghijklmnop'",
             "s = 'dGhpcyBpcyBhIHN5bnRoZXRpYyB0ZXN0IGZpeHR1cmU='",
             "# dGhp cyBp cyBh IHNl Y3Jl dCBi bG9i IHRo YXQg aXMg bG9u Zw==",
         ] {
-            let code = format!("token = self._curr; {marker}");
-            assert!(anchor_file_secret("parser.py", &code), "{marker}");
+            for code in [
+                format!("token = self._curr; {marker}"),
+                format!("{POOL}; {marker}"),
+                format!("{marker}\n{POOL}"),
+            ] {
+                assert!(anchor_file_secret("parser.py", &code), "{marker}");
+            }
         }
     }
 

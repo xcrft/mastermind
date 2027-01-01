@@ -53,13 +53,21 @@ const DESCRIPTIONS: [&str; 24] = [
 const TOKEN_PREFIXES: [&str; 4] = ["npm_", "pypi-", "hf_", "dop_v1_"];
 /// Shortest run of base64 characters treated as an encoded blob.
 const BASE64_RUN: usize = 40;
+const ORDERED_ALPHABET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+enum Candidate {
+    TokenKey,
+    Alphabet,
+}
+
+type Hit = (Candidate, Range<usize>);
 
 /// Known key prefixes and PEM armour (`-----BEGIN`) come from the transcript
 /// miner's markers, and private keys, AWS keys and bearer headers from the
 /// indexer.
 /// The rest are checks lesson and history text needs on top of those.
 pub(crate) fn secret_like(text: &str) -> bool {
-    secret_like_except(text, |_| false)
+    secret_like_except(text, |_, _| false)
 }
 
 pub(crate) fn anchor_file_secret(path: &str, text: &str) -> bool {
@@ -70,28 +78,29 @@ pub(crate) fn anchor_file_secret(path: &str, text: &str) -> bool {
     let mut hits = Vec::new();
     for line in text.lines() {
         let offset = line.as_ptr().addr() - text.as_ptr().addr();
-        if secret_like_except(line, |key| {
+        if secret_like_except(line, |kind, range| {
             if hits.len() == 128 {
                 return false;
             }
-            hits.push(offset + key.start..offset + key.end);
+            hits.push((kind, offset + range.start..offset + range.end));
             true
         }) {
             return true;
         }
     }
+    hits.sort_unstable_by_key(|(_, range)| range.start);
     !hits.is_empty() && !python::parser_references(text, &hits)
 }
 
-fn secret_like_except(text: &str, mut except_token: impl FnMut(Range<usize>) -> bool) -> bool {
+fn secret_like_except(text: &str, mut defer: impl FnMut(Candidate, Range<usize>) -> bool) -> bool {
     crate::miner::feedback::looks_secret(text)
         || crate::indexer::credential_material_like(text)
         || text.lines().any(|line| {
-            key_value_secret(line, &mut except_token)
+            key_value_secret(line, &mut |key| defer(Candidate::TokenKey, key))
                 || url_credentials(line)
                 || token_prefix(line)
                 || pem_armour(line)
-                || base64_blob(line)
+                || base64_blob(line, |run| defer(Candidate::Alphabet, run))
                 || spaced_base64(line)
         })
 }
@@ -234,8 +243,14 @@ fn pem_armour(line: &str) -> bool {
 /// `+`, or a run of letters only whose case looks random, as in a PEM body
 /// line without digits. Hex digests and ordinary paths, with a `/`
 /// every few characters, do not qualify.
-fn base64_blob(line: &str) -> bool {
-    line.split(|c: char| !is_base64(c)).any(base64_run)
+fn base64_blob(line: &str, mut defer_alphabet: impl FnMut(Range<usize>) -> bool) -> bool {
+    line.split(|c: char| !is_base64(c)).any(|run| {
+        if run != ORDERED_ALPHABET {
+            return base64_run(run);
+        }
+        let start = run.as_ptr().addr() - line.as_ptr().addr();
+        !defer_alphabet(start..start + run.len())
+    })
 }
 
 fn is_base64(c: char) -> bool {

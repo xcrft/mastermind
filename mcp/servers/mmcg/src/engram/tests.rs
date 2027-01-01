@@ -462,14 +462,19 @@ fn index(root: &Path) -> Store {
 #[test]
 fn python_parser_anchors_track_changes_but_never_confirm_guesses_in_a_refused_file() {
     let path = "src/parser.py";
-    let code = "def parse(self):\r\n    π = 1; token = self._curr\r\n";
-    let root = repository(&[(path, code)]);
+    let pool =
+        "RANDSTR_CHAR_POOL = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'";
+    let code = format!("def parse(self):\r\n    π = 1; token = self._curr\r\n{pool}\r\n");
+    let root = repository(&[(path, &code)]);
     let store = index(root.path());
     let mut anchors = Vec::new();
-    for fragment in ["L1-L2", "parse"] {
+    let body = ["def parse(self):", "    π = 1; token = self._curr"];
+    for (fragment, hash) in [
+        ("L1-L3", hash_lines(&[body[0], body[1], pool])),
+        ("parse", hash_lines(&body)),
+    ] {
         let target = parse_target(&format!("{path}#{fragment}")).unwrap();
         let anchor = anchor_for(root.path(), Some(&store), &target).unwrap();
-        let hash = hash_lines(&["def parse(self):", "    π = 1; token = self._curr"]);
         assert_eq!(anchor.render(), format!("{path}#{fragment}@{hash}"));
         anchors.push((target, anchor));
     }
@@ -477,6 +482,7 @@ fn python_parser_anchors_track_changes_but_never_confirm_guesses_in_a_refused_fi
     for (source, expected) in [
         (code.to_owned(), AnchorStatus::Verified),
         (code.replace("_curr", "_prev"), AnchorStatus::Changed),
+        (format!("{code}# {pool}\n"), AnchorStatus::Unchecked),
         (
             format!("{code}token = 'DemoValue7'\n"),
             AnchorStatus::Unchecked,

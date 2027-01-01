@@ -259,6 +259,202 @@ mod tests {
     }
 
     #[test]
+    fn only_a_mapping_value_or_a_written_item_inherits_its_credential_key() {
+        for source in [
+            "{'password': os.getenv('FIELD', 'sample') if enabled else None}",
+            "{'api_' + 'key': (os.getenv('FIELD') or 'sample')}",
+            "settings['db']['token'] = os.getenv('FIELD', 'sample')",
+            "from os import getenv as read; cfg['db_password']: str = read(key='X', default='a'+'b')",
+            "Use `from os import getenv as read; d = {'token': read('X', 'sample')}` here.",
+        ] {
+            assert!(super::secret_default(source), "{source}");
+        }
+        for source in [
+            "{os.getenv('FIELD', 'sample'): 'password'}",
+            "{'password': None, 'mode': os.getenv('FIELD', 'sample')}",
+            "{'token': wrap(os.getenv('FIELD', 'sample'))}",
+            "{'token': (os.getenv('FIELD', 'sample'),)}",
+            "{'token': a if os.getenv('FIELD', 'sample') else b}",
+            "{'token': os.getenv('FIELD', '')}",
+            "cfg[os.getenv('FIELD', 'sample')]['password'] = other",
+            "cfg['token']['mode'] = os.getenv('FIELD', 'sample')",
+            "cfg['token', 0] = os.getenv('FIELD', 'sample')",
+            "cfg['token',] = os.getenv('FIELD', 'sample')",
+            "cfg['token'].mode = os.getenv('FIELD', 'sample')",
+            "cfg['password'], mode = a, os.getenv('FIELD', 'sample')",
+            "cfg['password'] = os.getenv('FIELD')",
+            "cfg['token_count'] = os.getenv('FIELD', 'sample')",
+        ] {
+            assert!(!super::secret_default(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn local_strings_supply_the_name_and_nonempty_fallback_of_one_lookup() {
+        for source in [
+            "key = 'API_' + 'KEY'\nvalue = 'sample'\nx = os.getenv((key), value)",
+            "from os import getenv as read; name = 'PASSWORD'; read(name, 'sample')",
+            "def f():\n    default: str = 'sample'\n    return os.getenv('TOKEN', default=default)",
+            "key = 'TOKEN'\nkey: str\n# test\nπ = os.getenv(key, 'sample')",
+            "value = 'sample'\nx = os.getenv('TOKEN') or value",
+            "name = 'TOKEN'\nd = {k: os.getenv(name, 'sample') for k in items}",
+            "name = 'TOKEN'\nif (x := os.getenv(name, 'sample')): pass",
+        ] {
+            assert!(super::secret_default(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn local_strings_do_not_cross_rebindings_scopes_or_independent_calls() {
+        for body in [
+            "key = other\nos.getenv(key, 'sample')",
+            "key += '_COUNT'\nos.getenv(key, 'sample')",
+            "key, x = values\nos.getenv(key, 'sample')",
+            "from stuff import *\nos.getenv(key, 'sample')",
+            "x = [(key := other) for other in values]\nos.getenv(key, 'sample')",
+            "del key\nos.getenv(key, 'sample')",
+            "from other import key\nos.getenv(key, 'sample')",
+            "if check:\n    key = other\nos.getenv(key, 'sample')",
+            "def f(): return os.getenv(key, 'sample')",
+            "f = lambda key: os.getenv(key, 'sample')",
+            "[os.getenv(key, 'sample') for key in ks]",
+            "x = (key := other, os.getenv(key, 'sample'))",
+            "os.getenv('TOKEN', (key := None)) or key",
+            "os.getenv(default=(key := other), key=key) or 'sample'",
+            "os.getenv(key); os.getenv('OTHER', 'sample')",
+            "os.getenv(key, os.getenv('FIELD', 'sample'))",
+            "value = ''\nos.getenv(key, value)",
+            "value = read_settings()\nos.getenv(key, value)",
+            "alias = key\nos.getenv(alias, 'sample')",
+            "from os import getenv as read\nread = fake\nread(key, 'sample')",
+        ] {
+            let source = format!("key = 'TOKEN'\n{body}");
+            assert!(!super::secret_default(&source), "{source}");
+        }
+        assert!(!super::secret_default(
+            "if check:\n    key = 'TOKEN'\nos.getenv(key, 'sample')"
+        ));
+    }
+
+    #[test]
+    fn assignment_targets_see_the_rhs_and_earlier_writes_in_order() {
+        for body in [
+            "cfg[os.getenv(key, 'sample')] = (key := 'PUBLIC')",
+            "cfg[os.getenv('API_KEY', key)] = (key := '')",
+            "key = cfg[os.getenv(key, 'sample')] = 'PUBLIC'",
+            "key, cfg[os.getenv(key, 'sample')] = 'PUBLIC', 123",
+            "[x, (key, cfg[os.getenv(key, 'sample')])] = values",
+        ] {
+            assert!(
+                !super::secret_default(&format!("key = 'TOKEN'\n{body}")),
+                "{body}"
+            );
+        }
+        for body in [
+            "cfg[os.getenv(key, 'sample')] = 123",
+            "cfg[os.getenv(key, 'sample')], key = 123, 'PUBLIC'",
+            "cfg[os.getenv(key, 'sample')] += (key := 'PUBLIC')",
+            "read = os.getenv\ncfg[read(key, 'sample')] = 123",
+        ] {
+            assert!(
+                super::secret_default(&format!("key = 'TOKEN'\n{body}")),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn comprehension_targets_shadow_local_strings_only_inside_the_comprehension() {
+        for expression in [
+            "[None for key in []]",
+            "{None for key in []}",
+            "{v: key for v, key in []}",
+            "(None for key in [])",
+            "[(x, y) for key in [] for y in []]",
+        ] {
+            let source = format!("key = 'TOKEN'\ng = {expression}\nos.getenv(key, 'sample')");
+            assert!(super::secret_default(&source), "{expression}");
+        }
+    }
+
+    #[test]
+    fn only_immediate_comprehension_reads_use_visible_local_strings() {
+        for body in [
+            "g = (os.getenv(key, 'sample') for x in xs)\nkey = 'PUBLIC'\nlist(g)",
+            "g = (x for x in xs if os.getenv(key, 'sample'))",
+            "g = (y for x in xs for y in os.getenv(key, 'sample'))",
+            "key = 'PUBLIC'\nclass C:\n    key = 'TOKEN'\n    xs = [os.getenv(key, 'sample') for x in xs]",
+            "xs = [None for key in xs if os.getenv(key, 'sample')]",
+        ] {
+            assert!(!super::secret_default(&format!("key = 'TOKEN'\n{body}")), "{body}");
+        }
+        for body in [
+            "g = (key for key in os.getenv(key, 'sample'))",
+            "class C:\n    key = 'TOKEN'\n    xs = [x for x in os.getenv(key, 'sample')]",
+            "xs = [x for x in xs if os.getenv(key, 'sample')]",
+        ] {
+            assert!(
+                super::secret_default(&format!("key = 'TOKEN'\n{body}")),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_writes_can_replace_later_local_assignments() {
+        for source in [
+            "g = ((key := 'MODE') for x in xs)\nkey = 'TOKEN'\nnext(g)\nos.getenv(key, 'sample')",
+            "g = ((value := '') for x in xs)\nvalue = 'sample'\nlist(g)\nos.getenv('TOKEN', value)",
+            "g = (x for x in xs if (key := 'MODE'))\nkey = 'TOKEN'\nnext(g)\nos.getenv(key, 'sample')",
+            "gs = [((k := 'MODE') for x in xs) for _ in ys]\nk = 'TOKEN'\nnext(gs[0])\nos.getenv(k, 'sample')",
+            "if enabled: g = ((k := 'MODE') for x in xs)\nk = 'TOKEN'\nconsume(g)\nos.getenv(k, 'sample')",
+        ] {
+            assert!(!super::secret_default(source), "{source}");
+        }
+        for source in [
+            "g = ((k := 'MODE') for x in xs)\nname = 'TOKEN'\nnext(g)\nos.getenv(name, 'sample')",
+            "xs = [(k := 'MODE') for x in xs]\nk = 'TOKEN'\nos.getenv(k, 'sample')",
+            "def f(): return ((k := 'MODE') for x in xs)\nk = 'TOKEN'\nlist(f())\nos.getenv(k, 'sample')",
+            "g = ((lambda: (k := 'MODE')) for x in xs)\nk = 'TOKEN'\nnext(g)()\nos.getenv(k, 'sample')",
+        ] {
+            assert!(super::secret_default(source), "{source}");
+        }
+    }
+
+    #[test]
+    fn deferred_write_overflow_disables_only_local_string_evidence() {
+        let mut source = (0..257)
+            .map(|n| format!("g{n} = ((k{n} := 'MODE') for x in xs)\n"))
+            .collect::<String>();
+        source.push_str("k256 = 'TOKEN'\nnext(g256)\nos.getenv(k256, 'sample')\n");
+        assert!(!super::secret_default(&source));
+        for lookup in [
+            "os.getenv('TOKEN', 'sample')",
+            "read = os.getenv\nread('TOKEN', 'sample')",
+            "cfg['token'] = os.getenv('FIELD', 'sample')",
+        ] {
+            assert!(
+                super::secret_default(&format!("{source}{lookup}")),
+                "{lookup}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_external_literals_do_not_disable_later_direct_checks() {
+        let value = " ".repeat(super::MAX_CALL_BYTES);
+        for source in [
+            format!("value = '{value}'\nos.getenv('TOKEN', value)"),
+            format!("cfg['{value}TOKEN'] = os.getenv('FIELD', 'sample')"),
+        ] {
+            assert!(!super::secret_default(&source));
+            assert!(super::secret_default(&format!(
+                "{source}\nos.getenv('TOKEN', 'sample')"
+            )));
+        }
+    }
+
+    #[test]
     fn dynamic_values_and_unrelated_literals_stay_separate() {
         for source in [
             "read('PASSWORD', f'{value}')",

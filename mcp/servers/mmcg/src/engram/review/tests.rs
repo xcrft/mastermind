@@ -303,6 +303,8 @@ fn unknown_and_secret_bearing_entries_are_never_edited() {
 fn review_never_displays_raw_or_normalized_getenv_defaults() {
     let id = "lesson-eeeeeeeeeeeeeeee";
     for lesson in [
+        "name = 'API_KEY'; os.getenv(name, 'sample')",
+        "Use `d = {'token': os.getenv('FIELD', 'sample')}` here.",
         "from os import getenv as read; read('PASSWORD') or 'example'",
         "Example: import os as env; env.getenv('TOKEN', 'a' + 'b')",
         "Use `os.get\u{7}env('API_KEY', 'exam' + 'ple')` here.",
@@ -570,6 +572,14 @@ fn write_lesson_fills_a_candidate_and_refuses_anything_else() {
         ),
         (
             "Log in with token: hunter2hunter2 first.",
+            "engram_lesson_secret_like",
+        ),
+        (
+            "value = 'sample'; os.getenv('TOKEN', value)",
+            "engram_lesson_secret_like",
+        ),
+        (
+            "settings['token'] = os.getenv('FIELD', 'sample')",
             "engram_lesson_secret_like",
         ),
         (

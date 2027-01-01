@@ -7123,6 +7123,12 @@ mod tests {
                     body: "Deploy from main.\nThe password is swordfish\nDeploy token npm_abcdefghijklmnopqrstuvwx1234 for staging.".into(),
                 },
                 crate::store::ProjectHistoryEntry {
+                    path: "docs/settings.md".into(),
+                    kind: "doc".into(),
+                    title: "name = 'DEPLOY_TOKEN'; os.getenv(name, 'hidden_title')".into(),
+                    body: "cfg['deploy_token'] = os.getenv('FIELD', 'hidden_line')\nname = 'TOKEN'\nos.getenv(name, 'visible_line')".into(),
+                },
+                crate::store::ProjectHistoryEntry {
                     path: "docs/deploy.md".into(),
                     kind: "doc".into(),
                     title: "Deploy api key is 0123456789abcdef0123".into(),
@@ -7140,13 +7146,16 @@ mod tests {
         for secret in [
             "swordfish",
             "npm_abcdefghijklmnopqrstuvwx1234",
+            "hidden_title",
+            "hidden_line",
             "0123456789abcdef0123",
         ] {
             assert!(!text.contains(secret), "{secret} in {text}");
         }
         assert!(text.contains("at least 12 characters"), "{text}");
-        assert!(response.secret_lines_redacted >= 3, "{text}");
-        assert_eq!(response.count, 2);
+        assert!(text.contains("visible_line"), "{text}");
+        assert_eq!(response.secret_lines_redacted, 5, "{text}");
+        assert_eq!(response.count, 3);
     }
 
     #[test]

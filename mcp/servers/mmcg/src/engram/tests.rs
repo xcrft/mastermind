@@ -193,6 +193,8 @@ fn an_entry_with_a_secret_looking_value_is_left_out_whole() {
         "- **Triggers:** `command:curl -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789'`\n",
         "- **Anchors:** `ghp_abcdefghijklmnopqrstuvwxyz0123456789`\n",
         "- **Observed:** API_KEY=sk-privatevalue1234567890\n",
+        "- **Observed:** name = 'API_KEY'; os.getenv(name, 'sample')\n",
+        "- **Observed:** settings['token'] = os.getenv('FIELD', 'sample')\n",
         "- **Observed:** import os as env; env.getenv('DB_PASSWORD', 'a' + 'b')\n",
         "- **Observed:** Use `from os import getenv as read; read('DEPLOY_TOKEN') or 'fallback'`.\n",
         "- **Observed:** Set `os.getenv('DEPLOY_TOKEN', default='DemoValue7')` here.\n",
@@ -487,6 +489,10 @@ fn getenv_default_refuses_both_anchor_kinds_outside_the_call() {
         let correct = anchor_for(root.path(), Some(&store), &target).unwrap();
         let wrong = parse_anchor(&format!("{raw}@0000000000000000")).unwrap();
         for lookup in [
+            "name = 'API_KEY'\nx = os.getenv(name, 'sample')",
+            "value = 'sample'\nx = os.getenv('PASSWORD', value)",
+            "settings['token'] = os.getenv('FIELD', 'sample')",
+            "settings = {'token': os.getenv('FIELD', 'sample')}",
             "token = os.getenv('FIELD', 'DemoValue7')",
             "from os import getenv as read\nx = read('API_' + 'KEY', 'a' 'b')",
             "import os as env\nself.token = env.getenv(name) or 'example'",

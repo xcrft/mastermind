@@ -513,6 +513,34 @@ fn getenv_default_refuses_both_anchor_kinds_outside_the_call() {
 }
 
 #[test]
+fn typed_api_key_anchors_stop_verifying_when_another_line_contains_a_secret() {
+    let path = "src/client.py";
+    let safe = "def connect(api_key: str):\n    return Client(api_key=api_key)\n";
+    let root = repository(&[(path, safe)]);
+    let store = index(root.path());
+    for fragment in ["L2-L2", "connect"] {
+        let raw = format!("{path}#{fragment}");
+        let target = parse_target(&raw).unwrap();
+        let correct = anchor_for(root.path(), Some(&store), &target).unwrap();
+        let wrong = parse_anchor(&format!("{raw}@0000000000000000")).unwrap();
+        let mut checker = AnchorChecker::new(Some(root.path()), Some(&store));
+        assert_eq!(checker.check(&correct), AnchorStatus::Verified);
+        assert_eq!(checker.check(&wrong), AnchorStatus::Changed);
+        for extra in ["# npm_abcdefghijklmnop", "config = {'password': load('x')}"] {
+            fs::write(root.path().join(path), format!("{safe}{extra}\n")).unwrap();
+            let mut checker = AnchorChecker::new(Some(root.path()), Some(&store));
+            assert_eq!(checker.check(&correct), AnchorStatus::Unchecked);
+            assert_eq!(checker.check(&wrong), AnchorStatus::Unchecked);
+            assert_eq!(
+                anchor_for(root.path(), Some(&store), &target),
+                Err("engram_anchor_path_refused")
+            );
+        }
+        fs::write(root.path().join(path), safe).unwrap();
+    }
+}
+
+#[test]
 fn python_parser_anchors_track_changes_but_never_confirm_guesses_in_a_refused_file() {
     let path = "src/parser.py";
     let pool =

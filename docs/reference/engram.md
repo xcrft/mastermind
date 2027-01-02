@@ -125,11 +125,26 @@ refuse a target, and both come before any hash is compared:
   slip past the ignore rules and count against a different cap. Secret
   paths are matched without regard to ASCII case.
 
-For `.py` anchors, Engram parses the whole file to check two kinds of matches.
+For `.py` anchors, Engram parses the whole file to check these matches.
 
 - A token key can be parser code, as in `token = self._curr` or
   `tokens: list[TokenType] | None = None`. Engram checks the assignment,
   argument or parameter, including the full value or default.
+- A function can declare `api_key` as `str`, `str | None` or `Optional[str]`,
+  with no default or with `None`, and forward it as `api_key=api_key` in its
+  own body. An inline guard such as `if not api_key: return` must have a
+  single bare return. The function's syntax tree must fit in 2,048 nodes.
+  Engram also recognises `api_key = api_key or os.getenv('API_KEY')`
+  with one or two lookups joined by `or`. The right side must fit in 256 bytes.
+  Each lookup needs a plain `import os` at module level and one argument,
+  either `'API_KEY'` or a name like `'PROVIDER_API_KEY'`. The prefix must start
+  with an uppercase ASCII letter and contain only uppercase ASCII letters,
+  digits and underscores. The call must use the exact spelling above, without
+  extra spaces. Double quotes also work. Elsewhere in the file, `os.getenv`
+  and `os.environ.get` must also take one plain uppercase name, such as
+  `'MODE'`, without a default or a trailing fallback. Shadowing `os`, using
+  `os.environ.get` for `api_key` or writing another value to `api_key`
+  still causes refusal.
 - The Base64 check can flag a character pool. Engram allows the exact ASCII
   sequence `0–9`, then `A–Z`, then `a–z` as the entire single- or double-quoted
   value of a plain module-level assignment to `CHAR_POOL` or `RANDSTR_CHAR_POOL`.
@@ -138,7 +153,7 @@ For `.py` anchors, Engram parses the whole file to check two kinds of matches.
 Every match needs its own syntax check. More than 128 matches in total, a
 parse error, a syntax budget limit or any other secret signal refuses the
 whole file. URL paths, other Base64 runs and spaced Base64 still go through
-the usual checks. Neither exception applies to lesson text, history or other
+the usual checks. These exceptions do not apply to lesson text, history or other
 file types.
 
 `engram anchor` refuses either target with `engram_anchor_path_refused`. On

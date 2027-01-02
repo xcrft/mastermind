@@ -497,6 +497,30 @@ fn a_python_anchor_can_be_accepted_only_while_the_whole_file_is_safe() {
 }
 
 #[test]
+fn a_hidden_literal_blocks_writing_and_accepting_a_provider_anchor() {
+    let id = "lesson-6666666666666666";
+    let body = entry(id, "candidate", "", "Check the provider configuration.");
+    let source = "import os\ndef connect(api_key: str):\n    api_key = api_key or os.getenv('API_KEY')\n    return Client(api_key=api_key)\n";
+    let root = repository(&body, &[("client.py", source)]);
+    add_anchor(&root.path(), None, id, "client.py#L4").unwrap();
+    let before = lessons(&root);
+    let path = root.path().join("client.py");
+    fs::write(&path, format!("{source}api_key = load('x')\n")).unwrap();
+    assert_eq!(
+        add_anchor(&root.path(), None, id, "client.py#L2").unwrap_err(),
+        "engram_anchor_path_refused"
+    );
+    assert_eq!(lessons(&root), before);
+    assert!(run(&root, id, Action::Accept)
+        .unwrap_err()
+        .contains("engram_anchor_unchecked"));
+    assert_eq!(lessons(&root), before);
+    assert!(!root.accepted(id));
+    fs::write(path, source).unwrap();
+    assert!(run(&root, id, Action::Accept).unwrap().served);
+}
+
+#[test]
 fn add_anchor_writes_the_hash_into_the_entry_and_refuses_secret_files() {
     let body = format!(
         "# Project lessons\n{}",

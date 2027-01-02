@@ -58,6 +58,7 @@ const ORDERED_ALPHABET: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkl
 
 enum Candidate {
     TokenKey,
+    ApiKey,
     Alphabet,
 }
 
@@ -102,7 +103,7 @@ fn secret_like_except(text: &str, mut defer: impl FnMut(Candidate, Range<usize>)
     crate::miner::feedback::looks_secret(text)
         || crate::indexer::credential_material_like(text)
         || text.lines().any(|line| {
-            key_value_secret(line, &mut |key| defer(Candidate::TokenKey, key))
+            key_value_secret(line, &mut defer)
                 || url_credentials(line)
                 || token_prefix(line)
                 || pem_armour(line)
@@ -129,7 +130,7 @@ pub(crate) fn secret_path(path: &str) -> bool {
 /// wherever they appear in prose. A placeholder such as `<token>` is not a
 /// value. A plain word followed by more prose is not one either, as in
 /// `password: at least 12 characters`.
-fn key_value_secret(line: &str, except_token: &mut impl FnMut(Range<usize>) -> bool) -> bool {
+fn key_value_secret(line: &str, defer: &mut impl FnMut(Candidate, Range<usize>) -> bool) -> bool {
     let lower = line.to_ascii_lowercase();
     for key in SECRET_KEYS {
         for (index, _) in lower.match_indices(key) {
@@ -174,10 +175,16 @@ fn key_value_secret(line: &str, except_token: &mut impl FnMut(Range<usize>) -> b
             let plain = value.chars().count() >= 6
                 && value.chars().any(|c| c.is_ascii_alphabetic())
                 && !(word && description);
-            if (credential_shaped(value) || (ends_clause && plain))
-                && (key != "token" || !except_token(index..line.len() - suffix.len()))
-            {
-                return true;
+            if credential_shaped(value) || (ends_clause && plain) {
+                let range = index..line.len() - suffix.len();
+                let candidate = match key {
+                    "token" => Candidate::TokenKey,
+                    "api_key" if &line[range.clone()] == "api_key" => Candidate::ApiKey,
+                    _ => return true,
+                };
+                if !defer(candidate, range) {
+                    return true;
+                }
             }
         }
     }

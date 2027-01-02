@@ -4,6 +4,8 @@ use tree_sitter::{Node, ParseOptions, Parser};
 
 const MAX_BYTES: usize = 512 * 1024;
 const MAX_DEPTH: usize = 64;
+const MAX_FUNCTION_NODES: usize = 2_048;
+const MAX_LOOKUP_BYTES: usize = 256;
 const MAX_PROGRESS_CHECKS: usize = 4_000;
 
 pub(super) fn parse(source: &str) -> Option<tree_sitter::Tree> {
@@ -34,8 +36,13 @@ pub(super) fn parser_references(source: &str, mut hits: &[Hit]) -> bool {
         return false;
     };
     let root = tree.root_node();
+    let mut os_imported = false;
+    let api_key = hits
+        .iter()
+        .any(|(kind, _)| matches!(kind, Candidate::ApiKey));
     !root.has_error()
         && root.descendant_count() <= 100_000
+        && (!api_key || api_key_uses(source, root, None, &mut os_imported, 0))
         && check_bindings(source, root, None, &mut hits, 0)
         && hits.is_empty()
 }
@@ -71,6 +78,11 @@ fn check_bindings<'tree>(
             node.child_by_field_name("right"),
             node.kind() == "assignment",
         ),
+        "if_statement" => (
+            inline_api_key_return(source, node).map(|(key, _)| key),
+            None,
+            false,
+        ),
         "typed_parameter" => (node.named_child(0), None, true),
         "typed_default_parameter"
         | "default_parameter"
@@ -90,8 +102,14 @@ fn check_bindings<'tree>(
     };
     if let Some(key) = name {
         let name = &source[key.byte_range()];
+        let api_key = key.kind() == "identifier"
+            && name == "api_key"
+            && matches!(hits.first(), Some((Candidate::ApiKey, hit)) if key.byte_range() == *hit);
         // A call can hide a literal after the first word the prose detector sees.
-        if let Some(rhs) = value.filter(|v| source[v.byte_range()].contains(['\'', '"'])) {
+        if let Some(rhs) = value.filter(|v| {
+            !(api_key && node.kind() == "assignment")
+                && source[v.byte_range()].contains(['\'', '"'])
+        }) {
             let lower = name.to_ascii_lowercase();
             if super::SECRET_KEYS.iter().any(|&k| {
                 lower.contains(k)
@@ -103,6 +121,19 @@ fn check_bindings<'tree>(
             }
         }
         match hits.first() {
+            Some((Candidate::ApiKey, _))
+                if api_key
+                    && matches!(
+                        node.kind(),
+                        "typed_parameter"
+                            | "typed_default_parameter"
+                            | "assignment"
+                            | "if_statement"
+                            | "keyword_argument"
+                    ) =>
+            {
+                *hits = &hits[1..];
+            }
             Some((Candidate::TokenKey, hit))
                 if key.start_byte() <= hit.start && key.end_byte() == hit.end =>
             {
@@ -126,6 +157,199 @@ fn check_bindings<'tree>(
     }
     node.named_children(&mut node.walk())
         .all(|child| check_bindings(source, child, function, hits, depth + 1))
+}
+
+fn api_key_uses(
+    source: &str,
+    node: Node<'_>,
+    mut body: Option<usize>,
+    os_imported: &mut bool,
+    depth: usize,
+) -> bool {
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let text = |n: Node<'_>| &source[n.byte_range()];
+    let key = |n: Node<'_>| n.kind() == "identifier" && text(n) == "api_key";
+    let in_body = body.is_some_and(|start| start <= node.start_byte());
+    match node.kind() {
+        "block"
+            if !node
+                .named_children(&mut node.walk())
+                .any(|child| !child.is_extra()) =>
+        {
+            return false
+        }
+        "if_statement" => {
+            if let Some((_, block)) = inline_api_key_return(source, node) {
+                return in_body
+                    && node.named_child_count() == 2
+                    && block.child_count() == 1
+                    && block
+                        .named_child(0)
+                        .is_some_and(|stmt| stmt.child_count() == 1);
+            }
+        }
+        "function_definition" => {
+            let Some(params) = node.child_by_field_name("parameters") else {
+                return false;
+            };
+            body = None;
+            for param in params.named_children(&mut params.walk()) {
+                if !param.named_child(0).is_some_and(key) {
+                    continue;
+                }
+                if body.is_some()
+                    || node.descendant_count() > MAX_FUNCTION_NODES
+                    || !matches!(param.kind(), "typed_parameter" | "typed_default_parameter")
+                    || !param.child_by_field_name("type").is_some_and(|ty| {
+                        matches!(
+                            text(ty).replace(' ', "").as_str(),
+                            "str" | "str|None" | "Optional[str]"
+                        )
+                    })
+                    || param
+                        .child_by_field_name("value")
+                        .is_some_and(|v| v.kind() != "none")
+                {
+                    return false;
+                }
+                body = node.child_by_field_name("body").map(|n| n.start_byte());
+            }
+        }
+        "lambda"
+        | "class_definition"
+        | "generator_expression"
+        | "list_comprehension"
+        | "set_comprehension"
+        | "dictionary_comprehension" => body = None,
+        "typed_parameter" | "typed_default_parameter" if node.named_child(0).is_some_and(key) => {
+            return body.is_some();
+        }
+        "keyword_argument" if node.child_by_field_name("name").is_some_and(key) => {
+            return in_body && node.child_by_field_name("value").is_some_and(key);
+        }
+        "assignment" if node.child_by_field_name("left").is_some_and(key) => {
+            return in_body
+                && *os_imported
+                && node.child_count() == 3
+                && node
+                    .parent()
+                    .is_some_and(|p| p.kind() == "expression_statement")
+                && node
+                    .child_by_field_name("right")
+                    .is_some_and(|rhs| api_key_fallback(source, rhs));
+        }
+        "not_operator" | "comparison_operator"
+            if in_body
+                && matches!(
+                    text(node),
+                    "not api_key" | "api_key is None" | "api_key is not None"
+                ) =>
+        {
+            return true
+        }
+        "import_statement"
+            if text(node) == "import os" && node.parent().is_some_and(|p| p.kind() == "module") =>
+        {
+            *os_imported = true;
+            return true;
+        }
+        "call" if environment_read(text(node)).is_some() => {
+            return *os_imported && no_trailing_fallback(node);
+        }
+        "wildcard_import" => return false,
+        "identifier" => return text(node).is_ascii() && !matches!(text(node), "os" | "api_key"),
+        _ => {}
+    }
+    node.named_children(&mut node.walk())
+        .all(|child| api_key_uses(source, child, body, os_imported, depth + 1))
+}
+
+fn inline_api_key_return<'tree>(
+    source: &str,
+    node: Node<'tree>,
+) -> Option<(Node<'tree>, Node<'tree>)> {
+    let condition = node.child_by_field_name("condition")?;
+    let key = condition.child_by_field_name("argument")?;
+    let block = node.child_by_field_name("consequence")?;
+    let statement = block.named_child(0)?;
+    (condition.kind() == "not_operator"
+        && key.kind() == "identifier"
+        && &source[key.byte_range()] == "api_key"
+        && block.kind() == "block"
+        && statement.kind() == "return_statement"
+        && node.start_position().row == statement.start_position().row)
+        .then_some((key, block))
+}
+
+fn api_key_fallback(source: &str, mut node: Node<'_>) -> bool {
+    if node.byte_range().len() > MAX_LOOKUP_BYTES {
+        return false;
+    }
+    for _ in 0..2 {
+        if node.kind() != "boolean_operator"
+            || node.child_count() != 3
+            || node
+                .child_by_field_name("operator")
+                .is_none_or(|op| op.kind() != "or")
+            || !node
+                .child_by_field_name("right")
+                .is_some_and(|rhs| api_key_lookup(source, rhs))
+        {
+            return false;
+        }
+        let Some(left) = node.child_by_field_name("left") else {
+            return false;
+        };
+        if left.kind() == "identifier" && &source[left.byte_range()] == "api_key" {
+            return true;
+        }
+        node = left;
+    }
+    false
+}
+
+fn api_key_lookup(source: &str, node: Node<'_>) -> bool {
+    node.kind() == "call"
+        && environment_read(&source[node.byte_range()]).is_some_and(|(function, label)| {
+            function == "os.getenv" && (label == "API_KEY" || label.ends_with("_API_KEY"))
+        })
+}
+
+fn environment_read(call: &str) -> Option<(&str, &str)> {
+    if call.len() > MAX_LOOKUP_BYTES {
+        return None;
+    }
+    let (function, args) = call.split_once('(')?;
+    if !matches!(function, "os.getenv" | "os.environ.get") {
+        return None;
+    }
+    let label = args
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix("')"))
+        .or_else(|| args.strip_prefix('"').and_then(|s| s.strip_suffix("\")")))?;
+    (label.starts_with(|c: char| c.is_ascii_uppercase())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+    .then_some((function, label))
+}
+
+fn no_trailing_fallback(mut node: Node<'_>) -> bool {
+    for _ in 0..MAX_DEPTH {
+        let Some(parent) = node.parent() else {
+            return true;
+        };
+        match parent.kind() {
+            "parenthesized_expression" => {}
+            "boolean_operator" if parent.child_by_field_name("right") == Some(node) => {}
+            "boolean_operator" => return false,
+            _ => return true,
+        }
+        node = parent;
+    }
+    false
 }
 
 fn module_pool(node: Node<'_>, rhs: Node<'_>, hit: &Range<usize>) -> bool {
@@ -225,7 +449,7 @@ fn forwarded_parameter(source: &str, owner: Node<'_>, argument: Node<'_>, name: 
         return false;
     };
     if !name.is_ascii()
-        || owner.descendant_count() > 2_048
+        || owner.descendant_count() > MAX_FUNCTION_NODES
         || owner
             .child_by_field_name("body")
             .is_none_or(|body| argument.start_byte() < body.start_byte())
@@ -424,6 +648,178 @@ mod tests {
             assert!(anchor_file_secret("parser.pyi", code), "{code}");
             assert!(!anchor_file_secret("parser.py", code), "{code}");
         }
+    }
+
+    #[test]
+    fn typed_api_key_references_are_only_exempt_in_python_anchors() {
+        for source in [
+            "def f(api_key: Optional[str] = None): pass",
+            "def f(api_key: str): return Client(api_key=api_key)",
+            "import os\nclass Client:\n    def __init__(self, api_key: str | None = None):\n        api_key = api_key or os.getenv('PROVIDER_API_KEY')\n        if not api_key: raise ValueError\n        self.client = connect(api_key=api_key)",
+            "import os\ndef f(api_key: str):\n    api_key = api_key or os.getenv('API_KEY') or os.getenv(\"V2_API_KEY\")\n    if api_key is None: return\n    return connect(api_key=api_key)",
+        ] {
+            assert!(secret_like(source), "{source}");
+            assert!(anchor_file_secret("client.pyi", source), "{source}");
+            assert!(!anchor_file_secret("client.py", source), "{source}");
+        }
+    }
+
+    #[test]
+    fn only_a_bare_return_can_resolve_an_inline_api_key_guard_hit() {
+        let safe =
+            "def f(api_key: str):\n    if not api_key: return\n    return C(api_key=api_key)";
+        assert!(secret_like(safe));
+        for separator in [":", ": ", ":  "] {
+            let code = safe.replace(": return", &format!("{separator}return"));
+            assert!(!anchor_file_secret("client.py", &code), "{code}");
+            let value = code.replace("return\n", "return 'x'\n");
+            assert!(anchor_file_secret("client.py", &value), "{value}");
+        }
+        for other in [
+            safe.replace("api_key: str", "api_key"),
+            safe.replace("if not", "while not"),
+            safe.replace(": return", ": return('x')"),
+            safe.replace(": return", ": return; check()"),
+            safe.replace(": return", ": reveal()"),
+            safe.replace(": return", ": 'DemoValue7'"),
+            safe.replace("if not", "def inner():\n        if not"),
+            format!("{safe}\n# if not api_key: return"),
+        ] {
+            assert!(anchor_file_secret("client.py", &other), "{other}");
+        }
+    }
+
+    #[test]
+    fn api_key_forwarding_requires_one_typed_binding_in_the_same_body() {
+        for source in [
+            "def f(api_key): return C(api_key=api_key)",
+            "def f(api_key: int): return C(api_key=api_key)",
+            "def f(api_key: str = x): return C(api_key=api_key)",
+            "def f(api_key: str = load('x')): return C(api_key=api_key)",
+            "def f(api_key: str, api_key): return C(api_key=api_key)",
+            "def f(api_key: str, x=C(api_key=api_key)): pass",
+            "def f(api_key: str): return C(api_key=api_key or 'x')",
+            "def f(api_key: str): return C(api_key=other_key)",
+            "def f(api_key: str): return C(API_KEY=api_key)",
+            "def f(api_key: str): return C(my_api_key=api_key)",
+            "def f(api_key: str): return C(api_key_id=api_key)",
+            "def f(api_key: str): pass\ndef g(): return C(api_key=api_key)",
+            "def f(api_key: str):\n    def g(): return C(api_key=api_key)",
+            "def f(api_key: str): return lambda: C(api_key=api_key)",
+            "def f(api_key: str): return [C(api_key=api_key) for api_key in rows]",
+            "def f(api_key: str): api_key = x; return C(api_key=api_key)",
+            "def f(api_key: str): ａpi_key = x; return C(api_key=api_key)",
+            "def f(api_key: str):\n    for api_key in rows: C(api_key=api_key)",
+            "def f(api_key: str): return C(api_key=api_key) # api_key=api_key",
+            "def f(api_key: str): return f'{C(api_key=api_key)}'",
+            "def f(api_key: str): return C(api_key=api_key)\nif :",
+            "def f(api_key: str): return C(api_key=api_key)\nif True:\n",
+            "def f(api_key: str): return C(api_key=api_key)\ndef g():\n    # empty\n",
+        ] {
+            assert!(anchor_file_secret("client.py", source), "{source}");
+        }
+    }
+
+    #[test]
+    fn api_key_rebinding_requires_the_complete_unshadowed_lookup() {
+        let safe = "import os\ndef f(api_key: str):\n    api_key = api_key or os.getenv('API_KEY')\n    return C(api_key=api_key)";
+        let read = format!("{safe}\nmode = os.environ.get('MODE')");
+        assert!(!anchor_file_secret("client.py", &read));
+        for expr in [
+            "env.getenv('API_KEY')",
+            "os.environ.get('API_KEY')",
+            "os.getenv(name)",
+            "os.getenv('API_KEY', None)",
+            "os.getenv('API_KEY', default='x')",
+            "os.getenv('API_KEY') or 'x'",
+            "os.getenv('API_KEY') or fallback",
+            "os.getenv('API_KEY') or os.getenv('API_KEY') or os.getenv('API_KEY')",
+            "os.getenv(f'API_KEY')",
+            "os.getenv('API_' 'KEY')",
+            "os.getenv('API_\\x4bEY')",
+            "os.getenv('api_key')",
+            "os.getenv('OTHER_KEY')",
+            "os.getenv('XAPI_KEY')",
+        ] {
+            let code = safe.replace("os.getenv('API_KEY')", expr);
+            assert!(anchor_file_secret("client.py", &code), "{expr}");
+        }
+        for source in [
+            safe.replace("API_KEY", &format!("{}_API_KEY", "X".repeat(256))),
+            safe.replace("import os", ""),
+            safe.replace("import os", "import fake as os"),
+            safe.replace("api_key: str", "api_key: str, os"),
+            safe.replace("api_key: str", "api_key"),
+            safe.replace("api_key or", "other or"),
+            safe.replace("api_key or", "api_key and"),
+            safe.replace("api_key or", "api_key or fallback or"),
+            safe.replace("api_key = ", "alias = api_key = "),
+            safe.replace("api_key = ", "api_key = (\n        ")
+                .replace("KEY')", "KEY'))"),
+            format!("{safe}\nos = fake"),
+            format!("{safe}\nｏs = fake"),
+            format!("{safe}\nos.getenv = other"),
+            format!("{safe}\nos.environ.get = other"),
+            format!("{safe}\nmode = os.environ.get('MODE', {{'password': load('x')}})"),
+            format!("{safe}\nfrom fake import *"),
+            format!("{safe}\napi_key = load('x')"),
+            format!("{safe}\nconfig = {{'password': load('x')}}"),
+            format!("{safe}\n# npm_abcdefghijklmnop"),
+        ] {
+            assert!(anchor_file_secret("client.py", &source), "{source}");
+        }
+    }
+
+    #[test]
+    fn typed_api_key_files_require_plain_environment_reads_even_outside_the_function() {
+        for function in [
+            "def f(api_key: str): return C(api_key=api_key)",
+            "def f(api_key: str): api_key = api_key or os.getenv('API_KEY')",
+        ] {
+            let code = format!("import os\n{function}\ncache = ");
+            assert!(!anchor_file_secret(
+                "client.py",
+                &format!("{code}os.getenv(\"MODE\")")
+            ));
+            assert!(!anchor_file_secret(
+                "client.py",
+                &format!("{code}name or os.getenv('MODE')")
+            ));
+            for expr in [
+                "os.environ.get('API_KEY', 'sample')",
+                "os.getenv('API_KEY', load('x'))",
+                "os.environ.get('API_KEY') or 'sample'",
+                "(name or os.getenv('API_KEY')) or 'sample'",
+                "os.getenv('API_KEY', *['sample'])",
+                "os.getenv('API_KEY', **{'default': 'sample'})",
+                "os.environ.get('MODE', 'debug')",
+                "os.environ.get(name)",
+                "os.getenv('mode')",
+                "os.getenv(f'MODE')",
+                "os.getenv",
+            ] {
+                let source = format!("{code}{expr}");
+                assert!(anchor_file_secret("client.py", &source), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn api_key_hits_share_the_parser_limits() {
+        let code = "def f(api_key: str): return C(api_key=api_key)\n";
+        let at_limit = format!("{}{code}", "token = self._prev\n".repeat(127));
+        assert!(!anchor_file_secret("client.py", &at_limit));
+        assert!(anchor_file_secret(
+            "client.py",
+            &format!("{at_limit}{code}")
+        ));
+        let large = format!("{code}{}", "#\n".repeat(super::MAX_BYTES / 2));
+        assert!(anchor_file_secret("client.py", &large));
+        let large_owner = format!(
+            "def f(api_key: str):\n{}    return C(api_key=api_key)",
+            "    x = 1\n".repeat(1024)
+        );
+        assert!(anchor_file_secret("client.py", &large_owner));
     }
 
     #[test]

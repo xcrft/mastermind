@@ -1798,6 +1798,178 @@ fn follow_up_withholds_actionable_packets_for_missing_revoked_stale_or_historica
     }
 }
 
+fn resume_prompt(fixture: &Fixture, args: &[&str]) -> String {
+    let output = fixture.run(args);
+    assert_success(&output);
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .split_once("Paste into your coding client:\n\n")
+        .unwrap()
+        .1
+        .to_owned()
+}
+
+#[test]
+fn resume_tracks_interrupted_checks_without_running_them() {
+    let fixture = Fixture::new();
+    assert_success(&fixture.run(&["run-task", SPEC, "--pre-only"]));
+    let state = fixture.state();
+    let baseline = state["baseline_ref"].as_str().unwrap();
+    let resume = || resume_prompt(&fixture, &["resume"]);
+    fs::File::create(fixture.path("dependency.txt"))
+        .unwrap()
+        .set_len(5 * 1024 * 1024)
+        .unwrap();
+    let before = resume();
+    fixture.write("dependency.txt", "stable dependency\n");
+    assert!(
+        before.contains(&format!(
+            "Baseline {baseline} | iteration 1 | local HEAD {baseline}"
+        )),
+        "{before}"
+    );
+    assert!(before.contains("unit missing verification/unit.json"));
+    assert!(before.contains("integration missing verification/integration.json"));
+    assert!(!fixture.path(&format!("{TASK}/verification")).exists());
+
+    assert!(!fixture
+        .run(&["verification", "run", SPEC, "--id", "unit"])
+        .status
+        .success());
+    fixture.write("service.py", "def keep():\n    return 2\n");
+    assert!(resume().contains("unit recorded-failure verification/unit.json"));
+    assert_success(&fixture.run(&["verification", "run", SPEC, "--id", "unit"]));
+    let path = format!("{TASK}/verification/unit.json");
+    let bytes = fs::read(fixture.path(&path)).unwrap();
+    let receipt: Value = serde_json::from_slice(&bytes).unwrap();
+    let prompt = resume_prompt(&fixture, &["resume", "--task", "001-review"]);
+    assert!(prompt.contains("Run the Mastermind executor"));
+    assert!(prompt.contains("unit current verification/unit.json"));
+    assert!(prompt.contains("integration missing verification/integration.json"));
+    assert!(prompt.contains(&format!(
+        "Current snapshot {}",
+        receipt["snapshot_after"].as_str().unwrap()
+    )));
+    assert!(prompt.contains("Push, merge and CI unknown. Confirm externally before repeating a write. No release authorization."));
+    assert!(!prompt.contains(EXECUTABLE));
+    assert!(!prompt.contains("PRIVATE_REVIEW_CHECK_OUTPUT"));
+
+    fixture.write("dependency.txt", "new dependency\n");
+    let drifted = resume();
+    assert!(drifted.contains("unit stale verification/unit.json"));
+    assert!(!drifted.contains("Current snapshot"));
+    assert_eq!(fixture.state(), state);
+    assert_eq!(fs::read(fixture.path(&path)).unwrap(), bytes);
+    assert_eq!(
+        fs::read_to_string(fixture.path(".mastermind/check-runs")).unwrap(),
+        "unit\nunit\n"
+    );
+}
+
+#[test]
+fn resume_rejects_a_fifo_lock_without_waiting_for_a_writer() {
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::held();
+    let lock = fixture.path(&format!("{TASK}/verification/run.lock"));
+    fs::remove_file(&lock).unwrap();
+    assert_success(&fixture.command("mkfifo").arg(&lock).output().unwrap());
+
+    let stdout = fixture.home.join("resume.txt");
+    let mut child = fixture
+        .command(env!("CARGO_BIN_EXE_mmcg"))
+        .args(["--index", ".mastermind/index.db", "resume"])
+        .stdout(fs::File::create(&stdout).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            result => {
+                let kill = child.kill();
+                let wait = child.wait();
+                panic!("resume did not finish with a FIFO lock: {result:?}, {kill:?}, {wait:?}");
+            }
+        }
+    }
+    let text = fs::read_to_string(stdout).unwrap();
+    assert!(text.contains("Verification unavailable"), "{text}");
+    assert!(!text.contains(" current verification/"));
+}
+
+#[test]
+fn resume_refuses_busy_malformed_or_unbound_evidence() {
+    let fixture = Fixture::held();
+    let resume = || resume_prompt(&fixture, &["resume"]);
+    let lock = fs::File::open(fixture.path(&format!("{TASK}/verification/run.lock"))).unwrap();
+    lock.try_lock().unwrap();
+    let busy = resume();
+    assert!(busy.contains("Verification unavailable"), "{busy}");
+    assert!(!busy.contains(" current verification/"));
+    drop(lock);
+
+    let path = format!("{TASK}/verification/unit.json");
+    let mut pending: Value =
+        serde_json::from_slice(&fs::read(fixture.path(&path)).unwrap()).unwrap();
+    pending["status"] = json!("pending");
+    pending["reason"] = json!("UNTRUSTED_REASON");
+    fixture.write(&path, &pending.to_string());
+    let partial = resume();
+    assert!(partial.contains("unit pending verification/unit.json"));
+    assert!(partial.contains("integration current verification/integration.json"));
+    assert!(!partial.contains("UNTRUSTED_REASON"));
+    fixture.write(&path, "{");
+    assert!(resume().contains("unit unavailable verification/unit.json"));
+    fixture.edit_frontmatter(|fm| fm["verify"][0]["run"]["id"] = json!("OTHER_ID"));
+    let changed = resume();
+    assert!(changed.contains("Verification unavailable"));
+    assert!(!changed.contains(" current verification/"));
+    assert!(!changed.contains("OTHER_ID"));
+}
+
+#[test]
+fn resume_of_a_completed_task_binds_history_to_the_review_and_exact_receipts() {
+    let fixture = Fixture::held();
+    fixture.submit_positive();
+    assert_success(&fixture.run(&["run-task", SPEC]));
+    assert_eq!(fixture.state()["status"], "learned");
+    fixture.write("service.py", "def keep():\n    return 3\n");
+    let resume = || resume_prompt(&fixture, &["resume", "--task", "001-review"]);
+    let review = fs::read(fixture.path(REVIEW)).unwrap();
+    let record: Value = serde_json::from_slice(&review).unwrap();
+    let snapshot = record["target"]["verification_inputs_sha256"]
+        .as_str()
+        .unwrap();
+    let complete = resume();
+    assert!(
+        complete.contains(&format!(
+            "Historical snapshot {snapshot} (current inputs unchecked)"
+        )),
+        "{complete}"
+    );
+    assert!(complete.contains("unit historical verification/unit.json"));
+    assert!(complete.contains("integration historical verification/integration.json"));
+    assert!(!complete.contains(" current verification/"));
+
+    let path = fixture.path(&format!("{TASK}/verification/unit.json"));
+    let receipt = fs::read(&path).unwrap();
+    fs::write(&path, [receipt.as_slice(), b"\n"].concat()).unwrap();
+    let changed = resume();
+    assert!(!changed.contains("unit historical"));
+    assert!(changed.contains("unavailable"));
+    fs::write(&path, receipt).unwrap();
+    fs::write(fixture.path(REVIEW), [review.as_slice(), b"\n"].concat()).unwrap();
+    let unpinned = resume();
+    assert!(!unpinned.contains(" historical verification/"));
+    assert!(!unpinned.contains(" current verification/"));
+    assert!(unpinned.contains("reopen the pending review"));
+}
+
 #[test]
 fn next_and_resume_route_valid_unresolved_pins_to_follow_up() {
     let fixture = Fixture::held();

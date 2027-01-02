@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::terminal::{escape as escape_terminal, unsafe_character as unsafe_terminal_character};
 
+mod resume;
+
 const MAX_STATUS_TASKS: usize = 4_096;
 
 const MAX_TASK_STATE_BYTES: u64 = 1024 * 1024;
@@ -611,6 +613,7 @@ impl WorkflowStatus {
 
         out.push('\n');
 
+        let mut checkpoint = None;
         match crate::bounded_fs::read_regular_file(
             &self.root,
             &task.spec_path,
@@ -620,6 +623,7 @@ impl WorkflowStatus {
         ) {
             Ok(file) => match String::from_utf8(file.bytes) {
                 Ok(spec_text) => {
+                    checkpoint = resume::checkpoint(&self.root, task, &spec_text);
                     let goal_snippet = extract_section(&spec_text, "Goals");
                     if !goal_snippet.is_empty() {
                         out.push_str("Goal\n");
@@ -750,6 +754,12 @@ impl WorkflowStatus {
         out.push_str("Paste into your coding client:\n\n");
         for line in prompt.lines() {
             out.push_str(&format!("  {line}\n"));
+        }
+        if let Some(checkpoint) = checkpoint {
+            out.push('\n');
+            for line in checkpoint.lines() {
+                out.push_str(&format!("  {line}\n"));
+            }
         }
 
         out

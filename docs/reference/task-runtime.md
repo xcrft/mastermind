@@ -140,6 +140,36 @@ A `verify` entry without `run` keeps the weaker reported-result contract.
 | Pass after a failure | When the previous attempt exited non-zero and the worktree changed since, a `check_failed_then_passed` lesson candidate is added to `_lessons.md`. See [engram memory](engram.md#writes) |
 | Postflight | Needs the latest receipt of every observed check to be a current success |
 
+### Resume after an interruption
+
+Run `mastermind resume` from the repository root, or select a task with
+`mastermind resume --task 001-feature`. Use the folder name to inspect an
+already completed task. Follow the next step in the pasteable prompt.
+
+For a bound task with observed checks, the prompt shows the preflight baseline,
+iteration, local HEAD and each check's receipt path relative to the task folder.
+For example, after the first of two checks you might see these lines.
+
+```text
+unit current verification/unit.json
+integration missing verification/integration.json
+```
+
+| Result | What to do |
+|---|---|
+| `current` | The recorded pass matches the displayed local snapshot and executable. Continue with the remaining work and all required gates. |
+| `missing`, `stale` | Run the declared check against the intended inputs. |
+| `pending` | Check whether the runner is still active before starting another attempt. |
+| `recorded-failure` | Inspect the last unsuccessful attempt. Resume did not reproduce it. |
+| `historical` | The receipt matches the accepted review pinned by the completed task. Current inputs are unchecked. |
+| `unavailable` | Wait for any active runner, then retry. Check the task binding and receipt files. For declared acceptance criteria, use `mastermind acceptance status .mastermind/tasks/001-feature/spec.md --json` to investigate active checks. |
+
+Only the selected active task needs a worktree scan. A busy lock, unreadable
+inputs or a mismatched review can withhold the evidence. Keep the original
+records and follow the controller's recovery instructions. Resume runs no
+checks and makes no network requests. Confirm push, merge and CI status
+externally before repeating a write. Release still requires explicit approval.
+
 ### Diagnose a failed check locally
 
 The receipt keeps output hashes by default. To see which test failed, run the

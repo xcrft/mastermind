@@ -133,6 +133,24 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    fn matches_declaration(&self, binding: &Binding, command: &str, run: &RunDeclaration) -> bool {
+        &self.binding == binding
+            && self.check_id == run.id
+            && self.command == command
+            && self.declaration == *run
+            && self.declaration_sha256 == declaration_hash(command, run)
+    }
+
+    fn valid_streams(&self) -> bool {
+        [self.stdout.as_ref(), self.stderr.as_ref()]
+            .iter()
+            .all(|stream| {
+                stream.is_some_and(|stream| {
+                    stream.bytes <= 1024 * 1024 && crate::hex::is_lower(&stream.sha256, 64)
+                })
+            })
+    }
+
     pub fn passed(&self) -> bool {
         self.status == Status::Passed
             && self.exit_code == Some(0)
@@ -363,7 +381,6 @@ fn declaration_hash(command: &str, run: &RunDeclaration) -> String {
     crate::hex::sha256(serde_json::to_vec(&(command, run)).expect("serializable declaration"))
 }
 
-#[cfg(unix)]
 fn read_receipt(
     context: &Context,
     id: &str,
@@ -507,6 +524,7 @@ pub(crate) fn inspect_checks(
     deadline: Instant,
 ) -> Result<Vec<CheckEvidence>, String> {
     inspect_checks_with_mode(spec, root, baseline, deadline, InspectionMode::Audit)
+        .map(|(checks, _)| checks)
 }
 
 /// Inspect the same bound inputs for a bounded repair decision. Only a normal
@@ -519,6 +537,7 @@ pub(crate) fn inspect_repair_checks(
     deadline: Instant,
 ) -> Result<Vec<CheckEvidence>, String> {
     inspect_checks_with_mode(spec, root, baseline, deadline, InspectionMode::Repair)
+        .map(|(checks, _)| checks)
 }
 
 /// Bind all observed tracked and nonignored worktree inputs independently of
@@ -578,8 +597,9 @@ pub(crate) fn repair_executable_revisions(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum InspectionMode {
+enum InspectionMode<'a> {
     Audit,
+    Resume(&'a Binding),
     Repair,
 }
 
@@ -629,21 +649,10 @@ fn recheck_inspection_context(
         .map_err(|_| "verification_root_changed".into())
 }
 
-fn inspect_checks_with_mode(
-    spec: &ParsedSpec,
-    root: &Path,
-    baseline: &str,
-    deadline: Instant,
-    mode: InspectionMode,
-) -> Result<Vec<CheckEvidence>, String> {
-    validate_declarations(spec).map_err(|_| "verification_declarations_invalid")?;
-    if !has_observed(spec) {
-        return Ok(Vec::new());
-    }
-    let (spec_path, current) = inspection_context(spec, root, baseline, deadline)?;
+fn inspection_lock(current: &Context, deadline: Instant) -> Result<Option<std::fs::File>, String> {
     // An unrun task has no verification directory or lock. Observing that
     // absence must not create state. No receipt may be accepted without a lock.
-    let lock = match bounded_fs::inspect_path_kind_with_capability(
+    match bounded_fs::inspect_path_kind_with_capability(
         &current.root,
         &current.directory,
         ReadControl {
@@ -652,21 +661,67 @@ fn inspect_checks_with_mode(
         },
     ) {
         Ok(bounded_fs::BoundedPathKind::Directory) => {
-            Some(acquire_lock(&current, false).map_err(|reason| {
+            acquire_lock(current, false).map(Some).map_err(|reason| {
                 if reason == "verification_busy" {
                     reason
                 } else {
                     "verification_lock_unavailable".into()
                 }
-            })?)
+            })
         }
         Err(bounded_fs::BoundedReadError::Io(error))
             if error.kind() == std::io::ErrorKind::NotFound =>
         {
-            None
+            Ok(None)
         }
-        _ => return Err("verification_lock_unavailable".into()),
-    };
+        _ => Err("verification_lock_unavailable".into()),
+    }
+}
+
+pub(crate) fn inspect_resume(
+    spec: &ParsedSpec,
+    root: &Path,
+    binding: &Binding,
+    deadline: Instant,
+) -> Result<(Vec<CheckEvidence>, Option<String>), String> {
+    inspect_checks_with_mode(
+        spec,
+        root,
+        &binding.baseline_oid,
+        deadline,
+        InspectionMode::Resume(binding),
+    )
+}
+
+fn inspect_checks_with_mode(
+    spec: &ParsedSpec,
+    root: &Path,
+    baseline: &str,
+    deadline: Instant,
+    mode: InspectionMode<'_>,
+) -> Result<(Vec<CheckEvidence>, Option<String>), String> {
+    validate_declarations(spec).map_err(|_| "verification_declarations_invalid")?;
+    if !has_observed(spec) {
+        return Ok((Vec::new(), None));
+    }
+    let (spec_path, current) = inspection_context(spec, root, baseline, deadline)?;
+    let lock = inspection_lock(&current, deadline)?;
+    if let InspectionMode::Resume(binding) = mode {
+        if &current.binding != binding {
+            return Err("receipt_task_changed".into());
+        }
+        if lock.is_none() {
+            recheck_inspection_context(&current, &spec_path, root, deadline)?;
+            if inspection_lock(&current, deadline)?.is_some() {
+                return Err("verification_changed".into());
+            }
+            let missing = declarations(spec)
+                .into_iter()
+                .map(|(_, run)| missing_check(run))
+                .collect();
+            return Ok((missing, None));
+        }
+    }
     let snapshot =
         snapshot(&current.root, baseline, spec, deadline).map_err(|failure| failure.reason)?;
     let mut evidence = Vec::new();
@@ -687,7 +742,52 @@ fn inspect_checks_with_mode(
         )?);
     }
     recheck_inspection_context(&current, &spec_path, root, deadline)?;
-    Ok(evidence)
+    Ok((evidence, Some(snapshot)))
+}
+
+pub(crate) fn archived_passes(
+    spec: &ParsedSpec,
+    root: &Path,
+    binding: &Binding,
+    snapshot: &str,
+    deadline: Instant,
+) -> Result<BTreeMap<String, (String, String)>, String> {
+    let (spec_path, current) = inspection_context(spec, root, &binding.baseline_oid, deadline)?;
+    if &current.binding != binding {
+        return Err("receipt_task_changed".into());
+    }
+    let _lock = inspection_lock(&current, deadline)?.ok_or("verification_lock_unavailable")?;
+    let mut passes = BTreeMap::new();
+    for (command, run) in declarations(spec) {
+        let Some((receipt, digest)) = read_receipt(&current, &run.id, deadline)? else {
+            continue;
+        };
+        if receipt.passed()
+            && receipt.matches_declaration(binding, command, run)
+            && receipt.valid_streams()
+            && receipt
+                .executable
+                .as_ref()
+                .is_some_and(|exe| crate::hex::is_lower(&exe.sha256, 64))
+            && receipt.provenance == "local_runner_unsigned"
+            && crate::hex::is_lower(&receipt.run_id, 32)
+            && receipt.snapshot_after.as_deref() == Some(snapshot)
+        {
+            passes.insert(run.id.clone(), (digest, receipt.run_id));
+        }
+    }
+    recheck_inspection_context(&current, &spec_path, root, deadline)?;
+    Ok(passes)
+}
+
+fn missing_check(run: &RunDeclaration) -> CheckEvidence {
+    CheckEvidence {
+        id: run.id.clone(),
+        status: CheckEvidenceStatus::Missing,
+        receipt_revision: None,
+        run_id: None,
+        reason: Some("receipt_missing".into()),
+    }
 }
 
 fn inspect_receipt(
@@ -697,15 +797,10 @@ fn inspect_receipt(
     snapshot: &str,
     bytes: Option<&[u8]>,
     deadline: Instant,
-    mode: InspectionMode,
+    mode: InspectionMode<'_>,
 ) -> Result<CheckEvidence, String> {
-    let mut evidence = CheckEvidence {
-        id: run.id.clone(),
-        status: CheckEvidenceStatus::Missing,
-        receipt_revision: bytes.map(crate::hex::sha256),
-        run_id: None,
-        reason: Some("receipt_missing".into()),
-    };
+    let mut evidence = missing_check(run);
+    evidence.receipt_revision = bytes.map(crate::hex::sha256);
     let Some(bytes) = bytes else {
         return Ok(evidence);
     };
@@ -722,11 +817,7 @@ fn inspect_receipt(
         Some((CheckEvidenceStatus::Unavailable, "receipt_source_unknown"))
     } else if evidence.run_id.is_none() {
         Some((CheckEvidenceStatus::Unavailable, "receipt_run_id_invalid"))
-    } else if receipt.binding != context.binding
-        || receipt.check_id != run.id
-        || receipt.command != command
-        || receipt.declaration != *run
-        || receipt.declaration_sha256 != declaration_hash(command, run)
+    } else if !receipt.matches_declaration(&context.binding, command, run)
         || receipt.platform != std::env::consts::OS
         || receipt.runner_version != env!("CARGO_PKG_VERSION")
     {
@@ -784,15 +875,7 @@ fn inspect_receipt(
     } else {
         receipt.passed()
     };
-    if !valid_outcome
-        || [receipt.stdout.as_ref(), receipt.stderr.as_ref()]
-            .iter()
-            .any(|stream| {
-                stream.is_none_or(|stream| {
-                    stream.bytes > 1024 * 1024 || !crate::hex::is_lower(&stream.sha256, 64)
-                })
-            })
-    {
+    if !valid_outcome || !receipt.valid_streams() {
         evidence.status = CheckEvidenceStatus::Unavailable;
         evidence.reason = Some("receipt_outcome_invalid".into());
         return Ok(evidence);
@@ -1301,6 +1384,7 @@ fn acquire_lock(context: &Context, create: bool) -> Result<std::fs::File, String
         .write(create)
         .create(create)
         .mode(0o600)
+        .custom_flags(libc::O_NONBLOCK)
         .follow(FollowSymlinks::No);
     let lock = directory
         .open_with("run.lock", &options)

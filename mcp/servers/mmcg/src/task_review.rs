@@ -291,7 +291,7 @@ pub(crate) fn required(root: &Path, spec: &Path, state: &RunState) -> Result<boo
     Ok(crate::acceptance::declared(&parsed).is_some())
 }
 
-fn binding(state: &RunState) -> Result<Binding, String> {
+pub(crate) fn binding(state: &RunState) -> Result<Binding, String> {
     Ok(Binding {
         intake_revision: state.intake_revision.clone(),
         repository_identity: state
@@ -633,6 +633,74 @@ fn bound_record(root: &RootCapability, spec: &Path, state: &RunState) -> Result<
         )?;
     }
     Ok(record)
+}
+
+pub(crate) fn accepted_history(
+    root: &RootCapability,
+    spec_path: &Path,
+    state: &RunState,
+    spec: &crate::spec::ParsedSpec,
+    deadline: Instant,
+) -> Result<(String, Vec<String>), String> {
+    let record = bound_record(root, spec_path, state)?;
+    let target = &record.target;
+    let snapshot = &target.verification_inputs_sha256;
+    let repository = root.requested_root();
+    let paths = crate::verification_receipts::history_paths(spec, repository, spec_path)?;
+    if state.status != "learned"
+        || !record.accepted
+        || crate::acceptance::declared(spec) != Some(target.criteria.as_slice())
+        || !crate::hex::is_lower(snapshot, 64)
+        || !crate::hex::is_lower(&target.history_snapshot_sha256, 64)
+        || target
+            .evidence
+            .get("worktree")
+            .is_none_or(|item| item.sha256 != *snapshot)
+        || target
+            .evidence
+            .keys()
+            .filter(|key| key.starts_with("check:"))
+            .count()
+            != paths.len()
+    {
+        return Err("semantic_review_history_mismatch".into());
+    }
+    let passes = crate::verification_receipts::archived_passes(
+        spec,
+        repository,
+        &target.binding,
+        snapshot,
+        deadline,
+    )?;
+    let mut ids = Vec::new();
+    for path in paths {
+        let id = path
+            .file_stem()
+            .and_then(|id| id.to_str())
+            .ok_or("semantic_review_check_path_unavailable")?;
+        let (digest, run_id) = passes.get(id).ok_or("semantic_review_check_unavailable")?;
+        let expected = Evidence {
+            path: Some(relative(root, &path)?),
+            sha256: digest.clone(),
+            run_id: Some(run_id.clone()),
+        };
+        if target.evidence.get(&format!("check:{id}")) != Some(&expected) {
+            return Err("semantic_review_check_mismatch".into());
+        }
+        ids.push(id.to_owned());
+    }
+    if crate::hex::sha256(read(
+        root,
+        &record_path(repository, spec_path),
+        RECORD_LIMIT,
+    )?) != state
+        .semantic_review_sha256
+        .as_deref()
+        .ok_or("semantic_review_missing")?
+    {
+        return Err("semantic_review_pin_mismatch".into());
+    }
+    Ok((target.verification_inputs_sha256.clone(), ids))
 }
 
 /// Cheap workflow projection of a valid pin, not a current-input observation.
